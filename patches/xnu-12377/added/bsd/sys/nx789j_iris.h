@@ -71,6 +71,7 @@
 #define IRIS_FRAME_DRAIN                0x08u
 #define IRIS_FRAME_POLL                 0x10u
 #define IRIS_FRAME_MORE_READY           0x20u   /* Out: additional decoded frame(s) queued in kernel FIFO */
+#define IRIS_FRAME_SYNC                 0x40u   /* In: synchronous VT decode (extended bounded wait before NEED_MORE) */
 
 /* Encoder frame input flags */
 #define IRIS_ENC_FLAG_FORCE_KEYFRAME    0x01u

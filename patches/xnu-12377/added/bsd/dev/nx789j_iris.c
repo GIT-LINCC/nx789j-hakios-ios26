@@ -176,6 +176,11 @@ iris_validate_open_params(const struct iris_session_params *params, int *err_out
 		if (err_out != NULL) *err_out = EINVAL;
 		return false;
 	}
+	if (params->domain == IRIS_DOMAIN_DECODER &&
+	    (params->width < IRIS_DEC_MIN_DIM || params->height < IRIS_DEC_MIN_DIM)) {
+		if (err_out != NULL) *err_out = EOPNOTSUPP;
+		return false;
+	}
 	if (params->domain == IRIS_DOMAIN_ENCODER) {
 		if ((uint64_t)params->width * (uint64_t)params->height > 4096ULL * 2160ULL) {
 			if (err_out != NULL) *err_out = EINVAL;
@@ -549,17 +554,21 @@ iris_format_diag(char *buf, size_t cap)
 	uint64_t enc_frames = 0, enc_avg_us = 0, dec_frames = 0, dec_avg_us = 0;
 	uint32_t enc_max_us = 0, dec_max_us = 0, enc_sess = 0, dec_sess = 0;
 	uint32_t mc0_kbps = 0, bringup_us = 0, rpmh_drops = 0, reaped = 0, cmdq_bp = 0;
-	bool fw = false, hw = false, rpmh_act = false;
+	uint32_t rec = 0, rec_fail = 0, fault_code = 0;
+	bool fw = false, hw = false, rpmh_act = false, uc_nc = false;
+	char sfr_copy[96];
 	int last_err = 0;
 	int n;
 
 	if (buf == NULL || cap == 0) {
 		return 0;
 	}
+	sfr_copy[0] = '\0';
 	iris_lock_acquire();
 	fw = g_iris.fw_present;
 	hw = g_iris.hw_ready;
 	rpmh_act = g_iris.rpmh_active;
+	uc_nc = g_iris.uc_nc_ready;
 	enc_sess = g_iris.enc_sessions_opened;
 	dec_sess = g_iris.dec_sessions_opened;
 	enc_frames = g_iris.enc_frames_total;
@@ -574,6 +583,11 @@ iris_format_diag(char *buf, size_t cap)
 	rpmh_drops = g_iris.rpmh_drops;
 	reaped = g_iris.reap_count;
 	cmdq_bp = g_iris.cmdq_backpressure;
+	rec = g_iris.recovery_count;
+	rec_fail = g_iris.recovery_fail_count;
+	fault_code = g_iris.last_fault_code;
+	memcpy(sfr_copy, g_iris.last_sfr, sizeof(sfr_copy));
+	sfr_copy[sizeof(sfr_copy) - 1u] = '\0';
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		if (g_iris.sessions[i].active) {
 			active++;
@@ -583,12 +597,14 @@ iris_format_diag(char *buf, size_t cap)
 	iris_lock_release();
 
 	n = snprintf(buf, cap,
-	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d dec_avg_us=%llu dec_max_us=%u rpmh_active=%u dma_live=%u mc0_kbps=%u bringup_us=%u rpmh_drops=%u reaped=%u cmdq_bp=%u",
+	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d dec_avg_us=%llu dec_max_us=%u rpmh_active=%u dma_live=%u mc0_kbps=%u bringup_us=%u rpmh_drops=%u reaped=%u cmdq_bp=%u uc_nc=%u rec=%u rec_fail=%u fault_code=0x%x sfr=%s",
 	    fw ? 1u : 0u, hw ? 1u : 0u, active, enc_sess,
 	    (unsigned long long)enc_frames, (unsigned long long)enc_avg_us, enc_max_us,
 	    dec_sess, (unsigned long long)dec_frames, last_err,
 	    (unsigned long long)dec_avg_us, dec_max_us, rpmh_act ? 1u : 0u, dma_live,
-	    mc0_kbps, bringup_us, rpmh_drops, reaped, cmdq_bp);
+	    mc0_kbps, bringup_us, rpmh_drops, reaped, cmdq_bp,
+	    uc_nc ? 1u : 0u, rec, rec_fail, fault_code,
+	    sfr_copy[0] != '\0' ? sfr_copy : "none");
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0;
@@ -606,7 +622,8 @@ iris_format_stats(char *buf, size_t cap)
 	uint32_t smmu_tables = 0, smmu_l3_batches = 0, smmu_tlb_syncs = 0, smmu_tlb_fails = 0;
 	uint64_t smmu_pages_mapped = 0, dma_pool_hits = 0;
 	uint32_t mc0_kbps = 0, cmdq_bp = 0, msgq_drops = 0, reaped = 0;
-	bool fw = false, hw = false, rpmh_act = false;
+	uint32_t rec = 0, rec_fail = 0;
+	bool fw = false, hw = false, rpmh_act = false, uc_nc = false;
 	int last_err = 0;
 	int n;
 
@@ -617,6 +634,7 @@ iris_format_stats(char *buf, size_t cap)
 	fw = g_iris.fw_present;
 	hw = g_iris.hw_ready;
 	rpmh_act = g_iris.rpmh_active;
+	uc_nc = g_iris.uc_nc_ready;
 	enc_sess = g_iris.enc_sessions_opened;
 	dec_sess = g_iris.dec_sessions_opened;
 	p010_sess = g_iris.p010_sessions_opened;
@@ -629,6 +647,8 @@ iris_format_stats(char *buf, size_t cap)
 	timeouts = g_iris.timeout_count;
 	oob_drops = g_iris.oob_drop_count;
 	corrupt_frames = g_iris.corrupt_frame_count;
+	rec = g_iris.recovery_count;
+	rec_fail = g_iris.recovery_fail_count;
 	smmu_tables = g_iris.table_count;
 	smmu_l3_batches = g_iris.smmu_l3_batches;
 	smmu_pages_mapped = g_iris.smmu_pages_mapped;
@@ -649,7 +669,7 @@ iris_format_stats(char *buf, size_t cap)
 	iris_lock_release();
 
 	n = snprintf(buf, cap,
-	    "fw=%u hw=%u active=%u enc_sess=%u dec_sess=%u p010_sess=%u enc_frames=%llu dec_frames=%llu p010_enc=%llu p010_dec=%llu faults=%u hangs=%u timeouts=%u oob_drops=%u corrupt_frames=%u smmu_tables=%u smmu_l3_batches=%u smmu_pages_mapped=%llu smmu_tlb_syncs=%u smmu_tlb_fails=%u dma_live=%u rpmh_active=%u mc0_kbps=%u cmdq_bp=%u msgq_drops=%u reaped=%u last_err=%d dma_pool_hits=%llu",
+	    "fw=%u hw=%u active=%u enc_sess=%u dec_sess=%u p010_sess=%u enc_frames=%llu dec_frames=%llu p010_enc=%llu p010_dec=%llu faults=%u hangs=%u timeouts=%u oob_drops=%u corrupt_frames=%u smmu_tables=%u smmu_l3_batches=%u smmu_pages_mapped=%llu smmu_tlb_syncs=%u smmu_tlb_fails=%u dma_live=%u rpmh_active=%u mc0_kbps=%u cmdq_bp=%u msgq_drops=%u reaped=%u last_err=%d dma_pool_hits=%llu uc_nc=%u rec=%u rec_fail=%u",
 	    fw ? 1u : 0u, hw ? 1u : 0u, active, enc_sess, dec_sess, p010_sess,
 	    (unsigned long long)enc_frames, (unsigned long long)dec_frames,
 	    (unsigned long long)p010_enc, (unsigned long long)p010_dec,
@@ -657,7 +677,7 @@ iris_format_stats(char *buf, size_t cap)
 	    smmu_tables, smmu_l3_batches, (unsigned long long)smmu_pages_mapped,
 	    smmu_tlb_syncs, smmu_tlb_fails, dma_live, rpmh_act ? 1u : 0u,
 	    mc0_kbps, cmdq_bp, msgq_drops, reaped, last_err,
-	    (unsigned long long)dma_pool_hits);
+	    (unsigned long long)dma_pool_hits, uc_nc ? 1u : 0u, rec, rec_fail);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0;
@@ -671,7 +691,7 @@ static int
 sysctl_nx789j_iris_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[448];
+	char buf[640];
 
 	(void)iris_format_diag(buf, sizeof(buf));
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
@@ -684,7 +704,7 @@ static int
 sysctl_nx789j_iris_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[512];
+	char buf[640];
 
 	(void)iris_format_stats(buf, sizeof(buf));
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);

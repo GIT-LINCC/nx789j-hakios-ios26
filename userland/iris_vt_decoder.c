@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef IRIS_VT_HOST_TEST
@@ -113,6 +114,11 @@ iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg)
 #define IRIS_DEC_CM_PROP_NOT_FOUND          ((OSStatus)-12784)
 #define IRIS_DEC_CM_PROP_NOT_SUPPORTED      ((OSStatus)-12787)
 #define IRIS_DEC_PENDING_MAX                32u
+#define IRIS_DEC_ASYNC_Q_MAX                32u
+#define IRIS_DEC_DROPPED_SYNC_MAX           32u
+#define IRIS_DEC_ASYNC_ENQUEUE_WAIT_MS      50u
+#define IRIS_DEC_FLAG_ASYNC                 (1u << 0) /* kVTDecodeFrame_EnableAsynchronousDecompression */
+#define IRIS_DEC_INFO_ASYNC                 (1u << 0) /* kVTDecodeInfo_Asynchronous */
 #define IRIS_DEC_PARAM_CAP                  16384u
 #define IRIS_DEC_BITSTREAM_CAP              (4u * 1024u * 1024u)
 #define IRIS_DEC_MAX_PLANE_STRIDE           65536u
@@ -884,6 +890,17 @@ struct iris_dec_pending_frame {
 	int64_t pts_ns;
 };
 
+struct iris_dec_async_job {
+	VTDecodeFrameRef frame_ref;
+	uint8_t *annexb;
+	size_t annexb_len;
+	bool prepend;
+	bool pts_valid;
+	int64_t pts_ns;
+	bool dts_valid;
+	int64_t dts_ns;
+};
+
 struct iris_vt_decoder {
 	pthread_mutex_t lock;
 	pthread_cond_t emit_done_cond;
@@ -891,6 +908,23 @@ struct iris_vt_decoder {
 	bool cond_init;
 	bool invalidated;
 	uint32_t active_emits;
+	pthread_mutex_t async_lock;
+	pthread_cond_t async_cond;
+	pthread_cond_t async_idle_cond;
+	pthread_t async_thread;
+	bool async_sync_init;
+	bool async_started;
+	bool async_joining;
+	bool async_stop;
+	bool async_busy;
+	VTDecodeFrameRef async_inflight_ref;
+	uint32_t async_head;
+	uint32_t async_tail;
+	uint32_t async_count;
+	struct iris_dec_async_job async_q[IRIS_DEC_ASYNC_Q_MAX];
+	uint64_t dropped_sync_tags[IRIS_DEC_DROPPED_SYNC_MAX];
+	uint32_t dropped_sync_head;
+	bool sync_drop_logged;
 	CMVideoCodecType codec;
 	uint32_t iris_codec;
 	int fd;
@@ -1370,6 +1404,105 @@ iris_dec_pending_any(const struct iris_vt_decoder *dec)
 	return false;
 }
 
+static bool
+iris_dec_pending_contains_locked(const struct iris_vt_decoder *dec, uint64_t tag)
+{
+	if (tag == 0u) {
+		return false;
+	}
+	for (uint32_t i = 0; i < IRIS_DEC_PENDING_MAX; i++) {
+		if (dec->pending[i].in_use && dec->pending[i].tag == tag) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+iris_dec_dropped_sync_record_locked(struct iris_vt_decoder *dec, uint64_t tag)
+{
+	if (tag == 0u) {
+		return;
+	}
+	dec->dropped_sync_tags[dec->dropped_sync_head % IRIS_DEC_DROPPED_SYNC_MAX] = tag;
+	dec->dropped_sync_head++;
+}
+
+static bool
+iris_dec_dropped_sync_consume_locked(struct iris_vt_decoder *dec, uint64_t tag)
+{
+	if (tag == 0u) {
+		return false;
+	}
+	for (uint32_t i = 0; i < IRIS_DEC_DROPPED_SYNC_MAX; i++) {
+		if (dec->dropped_sync_tags[i] == tag) {
+			dec->dropped_sync_tags[i] = 0u;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+iris_dec_async_drain_unlocked(struct iris_vt_decoder *dec)
+{
+	if (dec == NULL || !dec->async_sync_init) {
+		return;
+	}
+	pthread_mutex_lock(&dec->async_lock);
+	while (!dec->async_stop && (dec->async_count > 0u || dec->async_busy)) {
+		pthread_cond_wait(&dec->async_idle_cond, &dec->async_lock);
+	}
+	pthread_mutex_unlock(&dec->async_lock);
+}
+
+static uint32_t
+iris_dec_async_stop_and_take_unlocked(struct iris_vt_decoder *dec,
+    VTDecodeFrameRef out_refs[IRIS_DEC_ASYNC_Q_MAX + 1u])
+{
+	uint32_t count = 0u;
+	if (dec == NULL || !dec->async_sync_init) {
+		return 0u;
+	}
+	pthread_mutex_lock(&dec->async_lock);
+	dec->async_stop = true;
+	pthread_cond_broadcast(&dec->async_cond);
+	pthread_cond_broadcast(&dec->async_idle_cond);
+	if (dec->async_started && !dec->async_joining) {
+		dec->async_joining = true;
+		pthread_t th = dec->async_thread;
+		pthread_mutex_unlock(&dec->async_lock);
+		(void)pthread_join(th, NULL);
+		pthread_mutex_lock(&dec->async_lock);
+		dec->async_started = false;
+		dec->async_joining = false;
+		pthread_cond_broadcast(&dec->async_idle_cond);
+	} else {
+		while (dec->async_joining) {
+			pthread_cond_wait(&dec->async_idle_cond, &dec->async_lock);
+		}
+	}
+	if (dec->async_inflight_ref != NULL) {
+		if (out_refs != NULL && count < IRIS_DEC_ASYNC_Q_MAX + 1u) {
+			out_refs[count++] = dec->async_inflight_ref;
+		}
+		dec->async_inflight_ref = NULL;
+	}
+	while (dec->async_count > 0u) {
+		struct iris_dec_async_job *job = &dec->async_q[dec->async_head];
+		if (out_refs != NULL && job->frame_ref != NULL && count < IRIS_DEC_ASYNC_Q_MAX + 1u) {
+			out_refs[count++] = job->frame_ref;
+		}
+		free(job->annexb);
+		memset(job, 0, sizeof(*job));
+		dec->async_head = (dec->async_head + 1u) % IRIS_DEC_ASYNC_Q_MAX;
+		dec->async_count--;
+	}
+	dec->async_tail = dec->async_head;
+	pthread_mutex_unlock(&dec->async_lock);
+	return count;
+}
+
 /*
  * Return an active non-NULL pending VTDecodeFrameRef for VTDecoderSessionCreatePixelBuffer()
  * during IRIS_FRAME_POLL / IRIS_FRAME_DRAIN (iOS 26 VideoToolbox returns -12911 when passed NULL).
@@ -1530,6 +1663,12 @@ iris_dec_vt_invalidate(CFTypeRef obj)
 	}
 	pthread_mutex_lock(&dec->lock);
 	dec->invalidated = true;
+	pthread_mutex_unlock(&dec->lock);
+
+	VTDecodeFrameRef async_refs[IRIS_DEC_ASYNC_Q_MAX + 1u];
+	uint32_t async_count = iris_dec_async_stop_and_take_unlocked(dec, async_refs);
+
+	pthread_mutex_lock(&dec->lock);
 	VTDecodeFrameRef refs[IRIS_DEC_PENDING_MAX];
 	uint32_t count = iris_dec_pending_take_all_locked(dec, refs);
 	while (dec->active_emits > 0u && dec->cond_init) {
@@ -1542,6 +1681,10 @@ iris_dec_vt_invalidate(CFTypeRef obj)
 	if (sess != NULL) {
 		for (uint32_t i = 0; i < count; i++) {
 			(void)VTDecoderSessionEmitDecodedFrame(sess, refs[i],
+			    kVTVideoDecoderMalfunctionErr, kVTDecodeInfo_FrameDropped, NULL);
+		}
+		for (uint32_t i = 0; i < async_count; i++) {
+			(void)VTDecoderSessionEmitDecodedFrame(sess, async_refs[i],
 			    kVTVideoDecoderMalfunctionErr, kVTDecodeInfo_FrameDropped, NULL);
 		}
 	}
@@ -1850,6 +1993,11 @@ iris_dec_vt_finalize(CFTypeRef obj)
 	if (dec->lock_init) {
 		pthread_mutex_lock(&dec->lock);
 		dec->invalidated = true;
+		pthread_mutex_unlock(&dec->lock);
+
+		(void)iris_dec_async_stop_and_take_unlocked(dec, NULL);
+
+		pthread_mutex_lock(&dec->lock);
 		while (dec->active_emits > 0u && dec->cond_init) {
 			pthread_cond_wait(&dec->emit_done_cond, &dec->lock);
 		}
@@ -1867,6 +2015,12 @@ iris_dec_vt_finalize(CFTypeRef obj)
 		dec->uv_bounce_buf = NULL;
 		dec->uv_bounce_cap = 0;
 		pthread_mutex_unlock(&dec->lock);
+		if (dec->async_sync_init) {
+			pthread_cond_destroy(&dec->async_idle_cond);
+			pthread_cond_destroy(&dec->async_cond);
+			pthread_mutex_destroy(&dec->async_lock);
+			dec->async_sync_init = false;
+		}
 		if (dec->cond_init) {
 			pthread_cond_destroy(&dec->emit_done_cond);
 			dec->cond_init = false;
@@ -2067,7 +2221,12 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 		return kVTVideoDecoderMalfunctionErr;
 	}
 	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(format_desc);
-	if (dims.width < 64 || dims.height < 64 || dims.width > 4096 || dims.height > 4096 ||
+	/*
+	 * SM8750 Iris VPU35 HW minimum is 96x96; additionally decline sub-128 tiny thumbnail /
+	 * ambient keepalive loops (e.g. 160x90 AVPlayer loops) so Apple's lightweight SW decoder
+	 * handles them at <0.1% CPU without thrashing VPU sessions, SMMU, or MC0 bandwidth.
+	 */
+	if (dims.width < 128 || dims.height < 128 || dims.width > 4096 || dims.height > 4096 ||
 	    (dims.width & 1) != 0 || (dims.height & 1) != 0) {
 		return kVTVideoDecoderUnsupportedDataFormatErr;
 	}
@@ -2189,6 +2348,9 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 	dec->session = session;
 	dec->ioctl_error_reported = false;
 	dec->consec_eio = 0u;
+	memset(dec->dropped_sync_tags, 0, sizeof(dec->dropped_sync_tags));
+	dec->dropped_sync_head = 0u;
+	dec->sync_drop_logged = false;
 	iris_dec_bframe_guard_init(&dec->bframe_guard);
 #if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
 	iris_dec_capture_color_meta_locked(dec, format_desc);
@@ -2255,9 +2417,10 @@ iris_dec_vt_start_session(CFTypeRef decoder, VTDecoderSessionRef session,
     CMVideoFormatDescriptionRef format_desc)
 {
 	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(decoder);
-	if (dec == NULL) {
+	if (dec == NULL || !dec->lock_init) {
 		return paramErr;
 	}
+	iris_dec_async_drain_unlocked(dec);
 	pthread_mutex_lock(&dec->lock);
 	OSStatus status = iris_dec_configure_session_locked(dec, session, format_desc);
 	if (status == noErr) {
@@ -2358,11 +2521,14 @@ out:
 static OSStatus
 iris_dec_run_step_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_frame_ref,
     const uint8_t *annexb, uint32_t annexb_len, uint64_t in_tag, uint32_t mode_flags,
-    bool *out_emitted, bool *out_more_ready)
+    bool *out_emitted, bool *out_more_ready, bool *out_discarded)
 {
 	*out_emitted = false;
 	if (out_more_ready != NULL) {
 		*out_more_ready = false;
+	}
+	if (out_discarded != NULL) {
+		*out_discarded = false;
 	}
 
 	CVPixelBufferRef pixbuf = NULL;
@@ -2490,6 +2656,17 @@ iris_dec_run_step_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_fra
 		VTDecodeFrameRef target_ref = iris_dec_pending_pop_ex(dec, req.out_tag,
 		    &out_pts_valid, &out_pts_ns);
 		if (target_ref == NULL) {
+			if (iris_dec_dropped_sync_consume_locked(dec, req.out_tag)) {
+				if (out_discarded != NULL) {
+					*out_discarded = true;
+				}
+				if (!dec->invalidated && dec->cached_pixbuf == NULL) {
+					dec->cached_pixbuf = pixbuf;
+				} else {
+					CFRelease(pixbuf);
+				}
+				return noErr;
+			}
 			iris_dec_bframe_guard_on_unmatched(&dec->bframe_guard);
 			iris_dec_log("iris_vt_dec[%d]: unmatched out_tag=%llu sid=%u flags=0x%x\n",
 			    getpid(), (unsigned long long)req.out_tag, dec->session_id, req.flags);
@@ -2536,17 +2713,222 @@ iris_dec_sample_is_sync(CMSampleBufferRef sample_buf)
 }
 
 static OSStatus
+iris_dec_execute_prepared_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef frame_ref,
+    const uint8_t *submit_buf, size_t annexb_len, bool prepend,
+    bool pts_valid, int64_t pts_ns, bool dts_valid, int64_t dts_ns,
+    bool is_sync, VTDecodeInfoFlags *info_flags_out)
+{
+	OSStatus status = noErr;
+
+	if (dec->invalidated || dec->fd < 0 || dec->session_id == 0 || dec->session == NULL) {
+		status = kVTVideoDecoderMalfunctionErr;
+		(void)iris_dec_emit_unlocked(dec, frame_ref, status, kVTDecodeInfo_FrameDropped, NULL);
+		if (info_flags_out != NULL) {
+			*info_flags_out |= kVTDecodeInfo_FrameDropped;
+		}
+		return status;
+	}
+
+	uint64_t tag = ++dec->next_tag;
+	if (tag == 0u) {
+		tag = ++dec->next_tag;
+	}
+	if (!iris_dec_pending_push_ex(dec, tag, frame_ref, pts_valid, pts_ns)) {
+		status = kVTVideoDecoderMalfunctionErr;
+		(void)iris_dec_emit_unlocked(dec, frame_ref, status, kVTDecodeInfo_FrameDropped, NULL);
+		if (info_flags_out != NULL) {
+			*info_flags_out |= kVTDecodeInfo_FrameDropped;
+		}
+		return status;
+	}
+	iris_dec_bframe_guard_on_submit(&dec->bframe_guard, pts_valid, pts_ns, dts_valid, dts_ns);
+
+	bool emitted = false;
+	bool more_ready = false;
+	bool discarded = false;
+	status = iris_dec_run_step_locked(dec, frame_ref, submit_buf, (uint32_t)annexb_len,
+	    tag, is_sync ? IRIS_FRAME_SYNC : 0u, &emitted, &more_ready, &discarded);
+	if (status != noErr) {
+		bool fatal = (status == kVTVideoDecoderMalfunctionErr || dec->session_id == 0);
+		if (iris_dec_pending_pop(dec, tag) != NULL) {
+			iris_dec_bframe_guard_on_abort(&dec->bframe_guard, 1u);
+			if (fatal) {
+				iris_dec_pending_abort_all(dec, status);
+			}
+			(void)iris_dec_emit_unlocked(dec, frame_ref, status, kVTDecodeInfo_FrameDropped, NULL);
+			if (info_flags_out != NULL) {
+				*info_flags_out |= kVTDecodeInfo_FrameDropped;
+			}
+			return status;
+		}
+		if (fatal) {
+			iris_dec_pending_abort_all(dec, status);
+		}
+		return status;
+	}
+	if (prepend) {
+		dec->sent_params = true;
+	}
+
+	/* Only poll again when the kernel reports additional ready frame(s) in its FIFO. */
+	while ((emitted || discarded) && more_ready && !dec->invalidated && dec->fd >= 0 &&
+	    dec->session_id != 0 && dec->session != NULL && iris_dec_pending_any(dec)) {
+		VTDecodeFrameRef poll_ref = iris_dec_pending_first_ref_locked(dec);
+		if (poll_ref == NULL) {
+			break;
+		}
+		emitted = false;
+		more_ready = false;
+		discarded = false;
+		status = iris_dec_run_step_locked(dec, poll_ref, NULL, 0u, 0u, IRIS_FRAME_POLL,
+		    &emitted, &more_ready, &discarded);
+		if (status != noErr) {
+			iris_dec_pending_abort_all(dec, status);
+			break;
+		}
+	}
+
+	/*
+	 * 23G90 VideoToolbox synchronous contract guard (decodeFlags & 1 == 0):
+	 * _dsrxpc_DecodeFrameCommon removes PendingList entries immediately upon 'decr'
+	 * whenever decodeFlags & kVTDecodeFrame_EnableAsynchronousDecompression == 0.
+	 * Emitting a deferred frame_ref on a later call triggers client -18004 (skipping
+	 * 'ecrv') and deadlocks _DecompressionOutputCallback on FigSemaphoreWaitRelative.
+	 * Poll non-destructively first; if still buffered, emit FrameDropped before returning
+	 * and record tag in dropped_sync_tags so the late HW output is discarded silently.
+	 */
+	if (is_sync && status == noErr && !dec->invalidated &&
+	    iris_dec_pending_contains_locked(dec, tag)) {
+		uint32_t empty_polls = 0u;
+		for (uint32_t pstep = 0u; pstep < IRIS_DEC_PENDING_MAX + 8u; pstep++) {
+			if (dec->invalidated || dec->fd < 0 || dec->session_id == 0 ||
+			    dec->session == NULL || !iris_dec_pending_contains_locked(dec, tag)) {
+				break;
+			}
+			VTDecodeFrameRef poll_ref = iris_dec_pending_first_ref_locked(dec);
+			if (poll_ref == NULL) {
+				break;
+			}
+			emitted = false;
+			more_ready = false;
+			discarded = false;
+			OSStatus pst = iris_dec_run_step_locked(dec, poll_ref, NULL, 0u, 0u,
+			    IRIS_FRAME_POLL, &emitted, &more_ready, &discarded);
+			if (pst != noErr) {
+				status = pst;
+				iris_dec_pending_abort_all(dec, status);
+				break;
+			}
+			if (!iris_dec_pending_contains_locked(dec, tag)) {
+				break;
+			}
+			if (emitted || discarded) {
+				empty_polls = 0u;
+				continue;
+			}
+			if (++empty_polls >= 5u) {
+				break;
+			}
+#ifndef IRIS_VT_HOST_TEST
+			usleep(2000u);
+#endif
+		}
+		if (status == noErr && !dec->invalidated &&
+		    iris_dec_pending_contains_locked(dec, tag)) {
+			VTDecodeFrameRef stale_ref = iris_dec_pending_pop(dec, tag);
+			if (stale_ref != NULL) {
+				iris_dec_bframe_guard_on_abort(&dec->bframe_guard, 1u);
+				iris_dec_dropped_sync_record_locked(dec, tag);
+				if (!dec->sync_drop_logged) {
+					dec->sync_drop_logged = true;
+					iris_dec_log("iris_vt_dec[%s:%d]: sync NEED_MORE drop tag=%llu sid=%u\n",
+					    iris_dec_proc_name(), getpid(), (unsigned long long)tag,
+					    dec->session_id);
+				}
+				if (info_flags_out != NULL) {
+					*info_flags_out |= kVTDecodeInfo_FrameDropped;
+				}
+				(void)iris_dec_emit_unlocked(dec, stale_ref, noErr,
+				    kVTDecodeInfo_FrameDropped, NULL);
+			}
+		}
+	}
+
+	return status;
+}
+
+static void *
+iris_dec_worker_main(void *arg)
+{
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)arg;
+#ifndef IRIS_VT_HOST_TEST
+	(void)pthread_setname_np("redwood.iris.vdec");
+#endif
+	for (;;) {
+		struct iris_dec_async_job job;
+		memset(&job, 0, sizeof(job));
+
+		pthread_mutex_lock(&dec->async_lock);
+		while (!dec->async_stop && dec->async_count == 0u) {
+			pthread_cond_wait(&dec->async_cond, &dec->async_lock);
+		}
+		if (dec->async_stop) {
+			dec->async_busy = false;
+			pthread_cond_broadcast(&dec->async_idle_cond);
+			pthread_mutex_unlock(&dec->async_lock);
+			break;
+		}
+		job = dec->async_q[dec->async_head];
+		memset(&dec->async_q[dec->async_head], 0, sizeof(dec->async_q[dec->async_head]));
+		dec->async_head = (dec->async_head + 1u) % IRIS_DEC_ASYNC_Q_MAX;
+		dec->async_count--;
+		dec->async_busy = true;
+		dec->async_inflight_ref = job.frame_ref;
+		pthread_cond_broadcast(&dec->async_cond);
+		pthread_mutex_unlock(&dec->async_lock);
+
+		bool handled = false;
+		pthread_mutex_lock(&dec->lock);
+		if (!dec->invalidated) {
+			handled = true;
+			(void)iris_dec_execute_prepared_locked(dec, job.frame_ref,
+			    job.annexb, job.annexb_len, job.prepend,
+			    job.pts_valid, job.pts_ns, job.dts_valid, job.dts_ns,
+			    false, NULL);
+		}
+		pthread_mutex_unlock(&dec->lock);
+		free(job.annexb);
+
+		pthread_mutex_lock(&dec->async_lock);
+		if (handled) {
+			dec->async_inflight_ref = NULL;
+		}
+		dec->async_busy = false;
+		if (dec->async_count == 0u || dec->async_stop) {
+			pthread_cond_broadcast(&dec->async_idle_cond);
+		}
+		pthread_mutex_unlock(&dec->async_lock);
+	}
+	return NULL;
+}
+
+static OSStatus
 iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
     CMSampleBufferRef sample_buf, VTDecodeFrameFlags decode_flags,
     VTDecodeInfoFlags *info_flags_out)
 {
-	(void)decode_flags;
 	if (info_flags_out != NULL) {
 		*info_flags_out = 0;
 	}
 	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(decoder);
-	if (dec == NULL || frame_ref == NULL) {
+	if (dec == NULL || !dec->lock_init || frame_ref == NULL) {
 		return paramErr;
+	}
+
+	bool is_async = ((decode_flags & IRIS_DEC_FLAG_ASYNC) != 0u) && dec->async_sync_init;
+	if (!is_async) {
+		/* Preserve strict FIFO ordering if a synchronous call follows queued async frames. */
+		iris_dec_async_drain_unlocked(dec);
 	}
 
 	OSStatus status = noErr;
@@ -2706,56 +3088,89 @@ iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
 	}
 #endif
 
-	uint64_t tag = ++dec->next_tag;
-	if (tag == 0) {
-		tag = ++dec->next_tag;
-	}
-	if (!iris_dec_pending_push_ex(dec, tag, frame_ref, pts_valid, pts_ns)) {
-		status = kVTVideoDecoderMalfunctionErr;
-		goto failed;
-	}
-	iris_dec_bframe_guard_on_submit(&dec->bframe_guard, pts_valid, pts_ns, dts_valid, dts_ns);
-
-	bool emitted = false;
-	bool more_ready = false;
-	status = iris_dec_run_step_locked(dec, frame_ref, submit_buf, (uint32_t)annexb_len,
-	    tag, 0u, &emitted, &more_ready);
-	if (status != noErr) {
-		bool fatal = (status == kVTVideoDecoderMalfunctionErr || dec->session_id == 0);
-		if (iris_dec_pending_pop(dec, tag) != NULL) {
-			iris_dec_bframe_guard_on_abort(&dec->bframe_guard, 1u);
-			if (fatal) {
-				iris_dec_pending_abort_all(dec, status);
-			}
+	if (is_async) {
+		uint8_t *job_buf = (uint8_t *)malloc(annexb_len);
+		if (job_buf == NULL) {
+			status = memFullErr;
 			goto failed;
 		}
-		if (fatal) {
-			iris_dec_pending_abort_all(dec, status);
-		}
+		memcpy(job_buf, submit_buf, annexb_len);
 		pthread_mutex_unlock(&dec->lock);
-		return status;
-	}
-	if (prepend) {
-		dec->sent_params = true;
+
+		pthread_mutex_lock(&dec->async_lock);
+		if (dec->async_stop) {
+			pthread_mutex_unlock(&dec->async_lock);
+			free(job_buf);
+			if (info_flags_out != NULL) {
+				*info_flags_out |= kVTDecodeInfo_FrameDropped;
+			}
+			return kVTVideoDecoderMalfunctionErr;
+		}
+		if (!dec->async_started) {
+			if (pthread_create(&dec->async_thread, NULL, iris_dec_worker_main, dec) != 0) {
+				pthread_mutex_unlock(&dec->async_lock);
+				free(job_buf);
+				pthread_mutex_lock(&dec->lock);
+				status = memFullErr;
+				goto failed;
+			}
+			dec->async_started = true;
+		}
+		if (dec->async_count >= IRIS_DEC_ASYNC_Q_MAX) {
+			struct timespec ts;
+			memset(&ts, 0, sizeof(ts));
+			(void)clock_gettime(CLOCK_REALTIME, &ts);
+			long add_ns = (long)IRIS_DEC_ASYNC_ENQUEUE_WAIT_MS * 1000000L;
+			ts.tv_sec += (ts.tv_nsec + add_ns) / 1000000000L;
+			ts.tv_nsec = (ts.tv_nsec + add_ns) % 1000000000L;
+			while (!dec->async_stop && dec->async_count >= IRIS_DEC_ASYNC_Q_MAX) {
+				if (pthread_cond_timedwait(&dec->async_cond, &dec->async_lock, &ts) == ETIMEDOUT) {
+					break;
+				}
+			}
+		}
+		if (dec->async_stop) {
+			pthread_mutex_unlock(&dec->async_lock);
+			free(job_buf);
+			if (info_flags_out != NULL) {
+				*info_flags_out |= kVTDecodeInfo_FrameDropped;
+			}
+			return kVTVideoDecoderMalfunctionErr;
+		}
+		if (dec->async_count >= IRIS_DEC_ASYNC_Q_MAX) {
+			/*
+			 * Backpressure guard: never call VTDecoderSessionEmitDecodedFrame synchronously
+			 * on DecompressionSessionMessageQueue when worker is stalled on client PictQ.
+			 * Returning non-zero lets _dsrxpc_DecodeFrameCommon emit the error client-side.
+			 */
+			pthread_mutex_unlock(&dec->async_lock);
+			free(job_buf);
+			if (info_flags_out != NULL) {
+				*info_flags_out |= kVTDecodeInfo_FrameDropped;
+			}
+			return kVTVideoDecoderNotAvailableNowErr;
+		}
+		struct iris_dec_async_job *slot = &dec->async_q[dec->async_tail];
+		slot->frame_ref = frame_ref;
+		slot->annexb = job_buf;
+		slot->annexb_len = annexb_len;
+		slot->prepend = prepend;
+		slot->pts_valid = pts_valid;
+		slot->pts_ns = pts_ns;
+		slot->dts_valid = dts_valid;
+		slot->dts_ns = dts_ns;
+		dec->async_tail = (dec->async_tail + 1u) % IRIS_DEC_ASYNC_Q_MAX;
+		dec->async_count++;
+		pthread_cond_broadcast(&dec->async_cond);
+		pthread_mutex_unlock(&dec->async_lock);
+		if (info_flags_out != NULL) {
+			*info_flags_out |= IRIS_DEC_INFO_ASYNC;
+		}
+		return noErr;
 	}
 
-	/* Only poll again when the kernel reports additional ready frame(s) in its FIFO. */
-	while (emitted && more_ready && !dec->invalidated && dec->fd >= 0 &&
-	    dec->session_id != 0 && dec->session != NULL && iris_dec_pending_any(dec)) {
-		VTDecodeFrameRef poll_ref = iris_dec_pending_first_ref_locked(dec);
-		if (poll_ref == NULL) {
-			break;
-		}
-		emitted = false;
-		more_ready = false;
-		status = iris_dec_run_step_locked(dec, poll_ref, NULL, 0u, 0u, IRIS_FRAME_POLL,
-		    &emitted, &more_ready);
-		if (status != noErr) {
-			iris_dec_pending_abort_all(dec, status);
-			break;
-		}
-	}
-
+	status = iris_dec_execute_prepared_locked(dec, frame_ref, submit_buf, annexb_len, prepend,
+	    pts_valid, pts_ns, dts_valid, dts_ns, true, info_flags_out);
 	pthread_mutex_unlock(&dec->lock);
 	return status;
 
@@ -2776,6 +3191,7 @@ iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
 	if (dec == NULL || !dec->lock_init) {
 		return paramErr;
 	}
+	iris_dec_async_drain_unlocked(dec);
 	pthread_mutex_lock(&dec->lock);
 	OSStatus status = noErr;
 	if (!dec->invalidated && dec->fd >= 0 && dec->session_id != 0 && dec->session != NULL) {
@@ -2803,12 +3219,13 @@ iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
 			}
 			bool emitted = false;
 			bool more_ready = false;
+			bool discarded = false;
 			status = iris_dec_run_step_locked(dec, poll_ref, NULL, 0u, 0u,
-			    IRIS_FRAME_POLL, &emitted, &more_ready);
+			    IRIS_FRAME_POLL, &emitted, &more_ready, &discarded);
 			if (status != noErr) {
 				break;
 			}
-			if (emitted) {
+			if (emitted || discarded) {
 				empty_polls = 0u;
 				if (!iris_dec_pending_any(dec)) {
 					pthread_mutex_unlock(&dec->lock);
@@ -2828,7 +3245,7 @@ iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
 			return noErr;
 		}
 		bool drain_completed = false;
-		for (uint32_t step = 0; status == noErr && step < IRIS_DEC_PENDING_MAX; step++) {
+		for (uint32_t step = 0; status == noErr && step < IRIS_DEC_PENDING_MAX + IRIS_DEC_DROPPED_SYNC_MAX; step++) {
 			if (dec->invalidated || dec->fd < 0 || dec->session_id == 0 || dec->session == NULL) {
 				status = kVTVideoDecoderMalfunctionErr;
 				break;
@@ -2841,10 +3258,11 @@ iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
 				break;
 			}
 			bool emitted = false;
+			bool discarded = false;
 			status = iris_dec_run_step_locked(dec, drain_ref, NULL, 0u, 0u, IRIS_FRAME_DRAIN,
-			    &emitted, NULL);
-			if (status != noErr || !emitted) {
-				if (status == noErr && !emitted) {
+			    &emitted, NULL, &discarded);
+			if (status != noErr || (!emitted && !discarded)) {
+				if (status == noErr && !emitted && !discarded) {
 					drain_completed = true;
 				}
 				break;
@@ -2861,6 +3279,8 @@ iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
 					iris_dec_teardown_hw_keep_vt_session_locked(dec, true);
 				}
 			}
+			memset(dec->dropped_sync_tags, 0, sizeof(dec->dropped_sync_tags));
+			dec->dropped_sync_head = 0u;
 		}
 		if (!dec->invalidated && iris_dec_pending_any(dec) && status == noErr) {
 			status = kVTVideoDecoderMalfunctionErr;
@@ -2936,6 +3356,18 @@ iris_dec_create_instance(CMVideoCodecType codec_type, CFAllocatorRef allocator, 
 	dec->lock_init = true;
 	if (pthread_cond_init(&dec->emit_done_cond, NULL) == 0) {
 		dec->cond_init = true;
+	}
+	if (pthread_mutex_init(&dec->async_lock, NULL) == 0) {
+		if (pthread_cond_init(&dec->async_cond, NULL) == 0) {
+			if (pthread_cond_init(&dec->async_idle_cond, NULL) == 0) {
+				dec->async_sync_init = true;
+			} else {
+				pthread_cond_destroy(&dec->async_cond);
+				pthread_mutex_destroy(&dec->async_lock);
+			}
+		} else {
+			pthread_mutex_destroy(&dec->async_lock);
+		}
 	}
 	dec->codec = codec_type;
 	dec->iris_codec = iris_codec;

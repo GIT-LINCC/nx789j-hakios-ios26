@@ -1100,6 +1100,124 @@ static void test_kernel_decoder_suite(void) {
 		printf("  [PASS] Wave-16 kernel-15: 4K60/10-bit validation + pid==0 close isolation + closing-slot RPMh reap verified\n");
 	}
 
+	/* 16. v72 IRIS_FRAME_SYNC extended wait window (120 ms vs 20 ms default) before NEED_MORE */
+	{
+		struct iris_session_params sp16;
+		memset(&sp16, 0, sizeof(sp16));
+		sp16.codec_type = IRIS_CODEC_H264;
+		sp16.width = 1280u;
+		sp16.height = 720u;
+		sp16.domain = IRIS_DOMAIN_DECODER;
+		assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp16, 0, &proc1) == 0);
+		struct iris_session *s16 = &g_iris.sessions[sp16.session_id - 1u];
+		mock_drain_cmdq_all(NULL, NULL);
+		mock_push_psc(s16->wire_session_id, IRIS_CODEC_H264, 1280u, 736u, 0u, 16u, 0x00080008u, 4u, 1u);
+		mock_push_bs_return(s16, 0u);
+		memset(&req, 0, sizeof(req));
+		req.session_id = sp16.session_id;
+		req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+		req.input_len = sizeof(bs_in);
+		req.in_tag = 1600ULL;
+		req.out_user_y = (uint64_t)(uintptr_t)out_y;
+		req.out_user_uv = (uint64_t)(uintptr_t)out_uv;
+		req.out_stride = 1280u;
+		req.flags = 0u;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+		assert(req.flags == IRIS_FRAME_NEED_MORE);
+
+		mock_push_bs_return(s16, 1u);
+		uint64_t t0 = g_mock_us;
+		memset(&req, 0, sizeof(req));
+		req.session_id = sp16.session_id;
+		req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+		req.input_len = sizeof(bs_in);
+		req.in_tag = 1601ULL;
+		req.out_user_y = (uint64_t)(uintptr_t)out_y;
+		req.out_user_uv = (uint64_t)(uintptr_t)out_uv;
+		req.out_stride = 1280u;
+		req.flags = 0u;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+		uint64_t dt_async = g_mock_us - t0;
+		assert(req.flags == IRIS_FRAME_NEED_MORE);
+		assert(dt_async >= 20000ULL && dt_async < 60000ULL);
+
+		mock_push_bs_return(s16, 2u);
+		uint64_t t1 = g_mock_us;
+		memset(&req, 0, sizeof(req));
+		req.session_id = sp16.session_id;
+		req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+		req.input_len = sizeof(bs_in);
+		req.in_tag = 1602ULL;
+		req.out_user_y = (uint64_t)(uintptr_t)out_y;
+		req.out_user_uv = (uint64_t)(uintptr_t)out_uv;
+		req.out_stride = 1280u;
+		req.flags = IRIS_FRAME_SYNC;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+		uint64_t dt_sync = g_mock_us - t1;
+		assert(req.flags == IRIS_FRAME_NEED_MORE);
+		assert(dt_sync >= 120000ULL && dt_sync >= dt_async + 80000ULL);
+
+		uint32_t sid16 = sp16.session_id;
+		mock_auto_reply_close(s16);
+		assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid16, 0, &proc1) == 0);
+		assert(g_mock_dma_live == 0u && g_iris.rpmh_active == false);
+		printf("  [PASS] v72 kernel-16: IRIS_FRAME_SYNC wait window (%llu us >= 120ms vs %llu us async)\n",
+		    (unsigned long long)dt_sync, (unsigned long long)dt_async);
+	}
+
+	/* 17. v73: sub-96x96 decoder rejection (Bilibili 160x90), SFR fault telemetry & SSR force-reclaim */
+	{
+		struct iris_session_params sp_tiny;
+		memset(&sp_tiny, 0, sizeof(sp_tiny));
+		sp_tiny.domain = IRIS_DOMAIN_DECODER;
+		sp_tiny.codec_type = IRIS_CODEC_H264;
+		sp_tiny.width = 160u;
+		sp_tiny.height = 90u;
+		assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp_tiny, 0, &proc1) == EOPNOTSUPP);
+		assert(g_mock_dma_live == 0u);
+
+		/* Open 2 concurrent sessions, inject SFR text + HFI_SYSTEM_ERROR, then verify SSR reclaim */
+		struct iris_session_params sp_a, sp_b;
+		memset(&sp_a, 0, sizeof(sp_a));
+		memset(&sp_b, 0, sizeof(sp_b));
+		sp_a.domain = IRIS_DOMAIN_DECODER; sp_a.codec_type = IRIS_CODEC_H264; sp_a.width = 1280u; sp_a.height = 720u;
+		sp_b.domain = IRIS_DOMAIN_DECODER; sp_b.codec_type = IRIS_CODEC_HEVC; sp_b.width = 1280u; sp_b.height = 720u;
+		assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp_a, 0, &proc1) == 0);
+		assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp_b, 0, &proc1) == 0);
+		assert(g_mock_dma_live > 0u);
+
+		const char *sfr_msg = "VPU_CRASH_TEST_0x42";
+		uint32_t sfr_total = 4u + (uint32_t)strlen(sfr_msg) + 1u;
+		iris_sfr_write32(0u, sfr_total);
+		memcpy((uint8_t *)g_iris.sfr_region.kva + 4u, sfr_msg, strlen(sfr_msg) + 1u);
+
+		uint32_t f_before = g_iris.fault_count;
+		uint32_t h_before = g_iris.hang_count;
+		iris_protocol_fault(0x05000007u);
+		assert(g_iris.hw_ready == false);
+		assert(g_iris.fault_count == f_before + 1u);
+		assert(g_iris.hang_count == h_before + 1u);
+		assert(g_iris.last_fault_code == 0x05000007u);
+		assert(strstr(g_iris.last_sfr, "VPU_CRASH_TEST_0x42") != NULL);
+
+		char diag_buf[640], stats_buf[640];
+		assert(iris_format_diag(diag_buf, sizeof(diag_buf)) > 0u);
+		assert(iris_format_stats(stats_buf, sizeof(stats_buf)) > 0u);
+		assert(strstr(diag_buf, "fault_code=0x5000007") != NULL);
+		assert(strstr(diag_buf, "sfr=VPU_CRASH_TEST_0x42") != NULL);
+		assert(strstr(stats_buf, "uc_nc=") != NULL && strstr(stats_buf, "rec=") != NULL);
+
+		/* After PAS 9 shutdown, SSR reclaim MUST release all stuck slots & DMA to 0 */
+		iris_hfi_force_reclaim_all_sessions();
+		assert(iris_active_session_count() == 0u);
+		assert(g_mock_dma_live == 0u);
+		for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+			assert(!g_iris.sessions[i].active);
+		}
+		g_iris.hw_ready = true;
+		printf("  [PASS] v73 kernel-17: sub-96x96 rejected + SFR/fault_code captured + SSR force-reclaim dma_live=0\n");
+	}
+
 	free(out_y);
 	free(out_uv);
 	free((void *)g_iris.uc_region.kva);
@@ -1461,8 +1579,17 @@ struct emit_rec {
 	bool has_image;
 	uint8_t uv_last_row_byte;
 };
-static struct emit_rec g_emits[32];
+static struct emit_rec g_emits[64];
 static uint32_t g_emit_count = 0;
+
+/* Apple 23G90 dsrxpc/dssxpc protocol simulator hooks */
+static pthread_mutex_t g_emit_gate_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_emit_gate_cond = PTHREAD_COND_INITIALIZER;
+static bool g_emit_gate_hold = false;
+static uint32_t g_emit_gate_waiters = 0;
+static uint32_t g_last_ioctl_submit_flags = 0;
+static uint64_t g_delayed_sync_tag = 0;
+static uint64_t g_delayed_next_tag = 0;
 
 static Boolean iris_dec_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_format);
 
@@ -1475,9 +1602,18 @@ static OSStatus VTDecoderSessionEmitDecodedFrame(VTDecoderSessionRef s, VTDecode
 		(void)iris_dec_vt_can_accept_format(re_obj, re_fmt);
 		__atomic_add_fetch(&g_reenter_calls, 1u, __ATOMIC_RELAXED);
 	}
+	pthread_mutex_lock(&g_emit_gate_mtx);
+	if (g_emit_gate_hold) {
+		g_emit_gate_waiters++;
+		pthread_cond_broadcast(&g_emit_gate_cond);
+		while (g_emit_gate_hold) {
+			pthread_cond_wait(&g_emit_gate_cond, &g_emit_gate_mtx);
+		}
+	}
+	pthread_mutex_unlock(&g_emit_gate_mtx);
 	pthread_mutex_lock(&g_mock_mtx);
 	if (!g_tsan_stress) {
-		assert(g_emit_count < 32);
+		assert(g_emit_count < 64);
 		g_emits[g_emit_count].ref = ref;
 		g_emits[g_emit_count].status = status;
 		g_emits[g_emit_count].flags = flags;
@@ -1543,7 +1679,16 @@ static int iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg) {
 		if (g_mock_decode_mode == 3) { pthread_mutex_unlock(&g_mock_mtx); errno = ETIMEDOUT; return -1; }
 		if (req->flags & IRIS_FRAME_POLL) {
 			g_ioctl_poll_cnt++;
-			if (g_held_tag != 0) {
+			if (g_mock_decode_mode == 4) {
+				if (g_delayed_next_tag != 0) {
+					req->flags = IRIS_FRAME_DECODED;
+					req->out_tag = g_delayed_next_tag;
+					g_delayed_next_tag = 0;
+					memset((void *)(uintptr_t)req->out_user_uv, 0x7Eu, (size_t)req->out_stride * (g_pb_height / 2u));
+				} else {
+					req->flags = 0;
+				}
+			} else if (g_held_tag != 0) {
 				req->flags = IRIS_FRAME_DECODED;
 				req->out_tag = g_held_tag;
 				g_held_tag = 0;
@@ -1567,8 +1712,26 @@ static int iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg) {
 			return 0;
 		}
 		/* Normal submit: verify Annex-B start code! */
+		g_last_ioctl_submit_flags = req->flags;
 		const uint8_t *bs = (const uint8_t *)(uintptr_t)req->input_user_addr;
 		assert(req->input_len >= 5u && bs[0] == 0 && bs[1] == 0 && bs[2] == 0 && bs[3] == 1);
+		if (g_mock_decode_mode == 4) {
+			if (g_delayed_sync_tag == 0) {
+				/* Unrecoverable NEED_MORE during first sync frame (POLL returns 0 too!) */
+				g_delayed_sync_tag = req->in_tag;
+				req->flags = IRIS_FRAME_NEED_MORE;
+				pthread_mutex_unlock(&g_mock_mtx);
+				return 0;
+			}
+			/* Second frame: HW emits the LATE dropped sync tag first + MORE_READY for new tag! */
+			req->flags = IRIS_FRAME_DECODED | IRIS_FRAME_MORE_READY;
+			req->out_tag = g_delayed_sync_tag;
+			g_delayed_sync_tag = 0;
+			g_delayed_next_tag = req->in_tag;
+			memset((void *)(uintptr_t)req->out_user_uv, 0xEEu, (size_t)req->out_stride * (g_pb_height / 2u));
+			pthread_mutex_unlock(&g_mock_mtx);
+			return 0;
+		}
 		if (g_mock_decode_mode == 1 && g_held_tag == 0) {
 			g_held_tag = req->in_tag;
 			req->flags = IRIS_FRAME_NEED_MORE;
@@ -1694,6 +1857,12 @@ static void test_vt_decoder_lifecycle(void) {
 	uintptr_t fake_session_buf[4] = { 0xdeadbeefULL, 0x11223344ULL, 0, 0 };
 	VTDecoderSessionRef borrowed_sess = (VTDecoderSessionRef)fake_session_buf;
 
+	/* v73: Sub-128 thumbnail/keepalive loops (e.g. Bilibili 160x90) MUST fall back to SW */
+	struct mock_fmt fmt_tiny = fmt_ok;
+	fmt_tiny.dims.width = 160;
+	fmt_tiny.dims.height = 90;
+	assert(iris_dec_vt_start_session(obj, borrowed_sess, &fmt_tiny) == kVTVideoDecoderUnsupportedDataFormatErr);
+
 	assert(iris_dec_vt_start_session(obj, borrowed_sess, &fmt_ok) == noErr);
 	assert(g_last_pb_fmt == (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
 
@@ -1747,18 +1916,25 @@ static void test_vt_decoder_lifecycle(void) {
 	assert(g_emit_count == 1u && g_emits[0].ref == (VTDecodeFrameRef)(uintptr_t)1u);
 	assert(g_emits[0].status == noErr && g_emits[0].has_image && g_emits[0].uv_last_row_byte == 0x5Au);
 
-	/* Burst mode (B-frame): frame 2 NEED_MORE, frame 3 returns 3 + MORE_READY -> polls frame 2 */
-	g_mock_decode_mode = 1;
-	g_held_tag = 0;
-	g_emit_count = 0;
-	g_ioctl_poll_cnt = 0;
-	assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)2u, &smp1, 0, &iflags) == noErr);
-	assert(g_emit_count == 0u);
-	assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)3u, &smp1, 0, &iflags) == noErr);
-	assert(g_ioctl_poll_cnt == 1u);
-	assert(g_emit_count == 2u);
-	assert(g_emits[0].ref == (VTDecodeFrameRef)(uintptr_t)3u && g_emits[0].uv_last_row_byte == 0xCDu);
-	assert(g_emits[1].ref == (VTDecodeFrameRef)(uintptr_t)2u && g_emits[1].uv_last_row_byte == 0xABu);
+	/* Burst mode (async B-frame): frame 2 NEED_MORE, frame 3 returns 3 + MORE_READY -> polls frame 2 */
+	{
+		struct iris_vt_decoder *dst = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj);
+		g_mock_decode_mode = 1;
+		g_held_tag = 0;
+		g_emit_count = 0;
+		g_ioctl_poll_cnt = 0;
+		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)2u, &smp1, IRIS_DEC_FLAG_ASYNC, &iflags) == noErr);
+		assert((iflags & IRIS_DEC_INFO_ASYNC) != 0u);
+		iris_dec_async_drain_unlocked(dst);
+		assert(g_emit_count == 0u);
+		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)3u, &smp1, IRIS_DEC_FLAG_ASYNC, &iflags) == noErr);
+		assert((iflags & IRIS_DEC_INFO_ASYNC) != 0u);
+		iris_dec_async_drain_unlocked(dst);
+		assert(g_ioctl_poll_cnt == 1u);
+		assert(g_emit_count == 2u);
+		assert(g_emits[0].ref == (VTDecodeFrameRef)(uintptr_t)3u && g_emits[0].uv_last_row_byte == 0xCDu);
+		assert(g_emits[1].ref == (VTDecodeFrameRef)(uintptr_t)2u && g_emits[1].uv_last_row_byte == 0xABu);
+	}
 
 	/* Error path MUST still call EmitDecodedFrame with FrameDropped (iOS 26 contract) */
 	g_mock_decode_mode = 2;
@@ -1778,7 +1954,8 @@ static void test_vt_decoder_lifecycle(void) {
 		g_ioctl_poll_cnt = 0;
 		g_ioctl_drain_cnt = 0;
 		g_ioctl_flush_cnt = 0;
-		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)5u, &smp1, 0, &iflags) == noErr);
+		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)5u, &smp1, IRIS_DEC_FLAG_ASYNC, &iflags) == noErr);
+		iris_dec_async_drain_unlocked(dst);
 		assert(g_emit_count == 0u && dst->sent_params == true);
 		assert(iris_dec_vt_finish_delayed_frames(obj) == noErr);
 		assert(g_ioctl_poll_cnt == 1u && g_ioctl_drain_cnt == 0u && g_ioctl_flush_cnt == 0u);
@@ -1796,7 +1973,8 @@ static void test_vt_decoder_lifecycle(void) {
 		g_mock_decode_mode = 1;
 		g_held_tag = 0;
 		g_emit_count = 0;
-		assert(iris_dec_vt_decode_frame(obj_err, (VTDecodeFrameRef)(uintptr_t)61u, &smp1, 0, &iflags) == noErr);
+		assert(iris_dec_vt_decode_frame(obj_err, (VTDecodeFrameRef)(uintptr_t)61u, &smp1, IRIS_DEC_FLAG_ASYNC, &iflags) == noErr);
+		iris_dec_async_drain_unlocked(dst_err);
 		assert(g_emit_count == 0u && iris_dec_pending_any(dst_err));
 		g_mock_decode_mode = 3; /* ETIMEDOUT -> fatal kVTVideoDecoderMalfunctionErr */
 		assert(iris_dec_vt_decode_frame(obj_err, (VTDecodeFrameRef)(uintptr_t)62u, &smp1, 0, &iflags) == kVTVideoDecoderMalfunctionErr);
@@ -2061,8 +2239,9 @@ static void test_iris_vt_fuzz_25k(void) {
 				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 1u), &vsmp, 0, &vfl) == noErr);
 				assert(g_emit_count == 1u && g_emits[0].has_image);
 			} else if (g_mock_decode_mode == 1) {
-				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 1u), &vsmp, 0, &vfl) == noErr);
-				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 2u), &vsmp, 0, &vfl) == noErr);
+				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 1u), &vsmp, IRIS_DEC_FLAG_ASYNC, &vfl) == noErr);
+				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 2u), &vsmp, IRIS_DEC_FLAG_ASYNC, &vfl) == noErr);
+				assert(iris_dec_vt_finish_delayed_frames(vobj) == noErr);
 				assert(g_emit_count == 2u);
 			} else {
 				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 1u), &vsmp, 0, &vfl) == kVTVideoDecoderBadDataErr);
@@ -2216,6 +2395,164 @@ static void test_wave16_pac_hlg_and_concurrent_tsan(void) {
 	    __atomic_load_n(&g_reenter_calls, __ATOMIC_ACQUIRE));
 }
 
+static void test_apple_dsrxpc_sync_async_contract(void) {
+	/*
+	 * Apple 23G90 VideoToolbox dsrxpc/dssxpc protocol simulator & deadlock regression gate:
+	 *   A. Sync decode (decode_flags == 0): passes IRIS_FRAME_SYNC to kernel, MUST emit frame_ref
+	 *      BEFORE returning even on unrecoverable NEED_MORE (zero client -18004 stale-ref deadlock),
+	 *      and MUST silently discard the late HW output on the next frame while draining MORE_READY.
+	 *   B. Async decode (decode_flags == 1): returns noErr + IRIS_DEC_INFO_ASYNC immediately without
+	 *      blocking DecompressionSessionMessageQueue even when worker is stalled inside
+	 *      VTDecoderSessionEmitDecodedFrame (FigSemaphoreWaitRelative); Apple _dssxpc_invalidateSession
+	 *      unblock + invalidate joins worker cleanly with every frame_ref emitted exactly once.
+	 *   C. Async queue-full backpressure (>32 frames while worker stalled): returns
+	 *      kVTVideoDecoderNotAvailableNowErr (-12913) with FrameDropped WITHOUT calling
+	 *      VTDecoderSessionEmitDecodedFrame synchronously on the message queue.
+	 */
+	uint8_t avcc[] = { 1, 100, 0, 31, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0, 0x1f, 1, 0, 3, 0x68, 0xee, 0x3c };
+	struct mock_data d_avcc = { { MK_MAGIC, MK_DATA, 1000 }, avcc, sizeof(avcc) };
+	struct mock_dict atoms = { { MK_MAGIC, MK_DICT, 1000 }, { CFSTR("avcC") }, { &d_avcc }, 1 };
+	struct mock_fmt fmt = { { MK_MAGIC, MK_FMT, 1000 }, kCMVideoCodecType_H264, { 1280, 720 }, &atoms, false, NULL, NULL };
+	uint8_t idr[] = { 0, 0, 0, 4, 0x65, 1, 2, 3 };
+	struct mock_block blk = { { MK_MAGIC, MK_BLOCK, 1000 }, idr, sizeof(idr), false };
+	struct mock_sample smp = { { MK_MAGIC, MK_SAMPLE, 1000 }, &blk, NULL };
+	uintptr_t fake_sess[4] = { 0xd5700001ULL, 0xd5700002ULL, 0, 0 };
+	VTDecoderSessionRef bsess = (VTDecoderSessionRef)fake_sess;
+
+	/* Part A: Sync unrecoverable NEED_MORE + late HW output silent discard + MORE_READY poll */
+	CFTypeRef obj_sync = NULL;
+	assert(g_reg_factory(kCMVideoCodecType_H264, kCFAllocatorDefault, &obj_sync) == noErr && obj_sync != NULL);
+	assert(iris_dec_vt_start_session(obj_sync, bsess, &fmt) == noErr);
+	struct iris_vt_decoder *dsync = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj_sync);
+	pthread_mutex_lock(&g_mock_mtx);
+	g_pb_y_stride = 1280u;
+	g_pb_uv_stride = 1280u;
+	g_pb_height = 720u;
+	g_mock_decode_mode = 4;
+	g_delayed_sync_tag = 0;
+	g_delayed_next_tag = 0;
+	g_last_ioctl_submit_flags = 0;
+	g_emit_count = 0;
+	pthread_mutex_unlock(&g_mock_mtx);
+
+	VTDecodeInfoFlags ifl = 0;
+	assert(iris_dec_vt_decode_frame(obj_sync, (VTDecodeFrameRef)(uintptr_t)0xA01u, &smp, 0u, &ifl) == noErr);
+	assert((g_last_ioctl_submit_flags & IRIS_FRAME_SYNC) != 0u);
+	assert((ifl & kVTDecodeInfo_FrameDropped) != 0u);
+	assert(g_emit_count == 1u);
+	assert(g_emits[0].ref == (VTDecodeFrameRef)(uintptr_t)0xA01u && g_emits[0].status == noErr &&
+	    (g_emits[0].flags & kVTDecodeInfo_FrameDropped) != 0u && !g_emits[0].has_image);
+	assert(!iris_dec_pending_any(dsync));
+
+	/* Second sync frame: HW returns late tag for 0xA01 + MORE_READY for 0xA02.
+	 * MUST discard 0xA01 silently (NEVER re-emit 0xA01 -> zero -18004!), poll & emit 0xA02! */
+	ifl = 0;
+	assert(iris_dec_vt_decode_frame(obj_sync, (VTDecodeFrameRef)(uintptr_t)0xA02u, &smp, 0u, &ifl) == noErr);
+	assert(g_emit_count == 2u);
+	assert(g_emits[1].ref == (VTDecodeFrameRef)(uintptr_t)0xA02u && g_emits[1].status == noErr &&
+	    g_emits[1].has_image && g_emits[1].uv_last_row_byte == 0x7Eu);
+	assert(dsync->session_id != 0u && dsync->bframe_guard.unmatched_tags == 0u && !iris_dec_pending_any(dsync));
+
+	assert(iris_dec_vt_invalidate(obj_sync) == noErr);
+	iris_dec_vt_finalize(obj_sync);
+	CFRelease(obj_sync);
+
+	/* Part B: Async non-blocking under stalled EmitDecodedFrame + Apple dssxpc invalidate unblock */
+	CFTypeRef obj_async = NULL;
+	assert(g_reg_factory(kCMVideoCodecType_H264, kCFAllocatorDefault, &obj_async) == noErr && obj_async != NULL);
+	assert(iris_dec_vt_start_session(obj_async, bsess, &fmt) == noErr);
+	pthread_mutex_lock(&g_mock_mtx);
+	g_mock_decode_mode = 0;
+	g_emit_count = 0;
+	pthread_mutex_unlock(&g_mock_mtx);
+	pthread_mutex_lock(&g_emit_gate_mtx);
+	g_emit_gate_hold = true;
+	g_emit_gate_waiters = 0;
+	pthread_mutex_unlock(&g_emit_gate_mtx);
+
+	for (uintptr_t k = 1u; k <= 4u; k++) {
+		VTDecodeInfoFlags afl = 0;
+		assert(iris_dec_vt_decode_frame(obj_async, (VTDecodeFrameRef)(0xB00u + k), &smp, IRIS_DEC_FLAG_ASYNC, &afl) == noErr);
+		assert((afl & IRIS_DEC_INFO_ASYNC) != 0u);
+	}
+	/* Wait until worker is genuinely blocked inside VTDecoderSessionEmitDecodedFrame on frame 1 */
+	pthread_mutex_lock(&g_emit_gate_mtx);
+	while (g_emit_gate_waiters == 0u) {
+		pthread_cond_wait(&g_emit_gate_cond, &g_emit_gate_mtx);
+	}
+	/* Simulate Apple _dssxpc_invalidateSession: signal semaphore [x19+0x68], then call invalidate() */
+	g_emit_gate_hold = false;
+	pthread_cond_broadcast(&g_emit_gate_cond);
+	pthread_mutex_unlock(&g_emit_gate_mtx);
+
+	assert(iris_dec_vt_invalidate(obj_async) == noErr);
+	/* Every submitted async frame_ref MUST be emitted EXACTLY ONCE (0 missed, 0 double-emit)! */
+	pthread_mutex_lock(&g_mock_mtx);
+	uint32_t seen_cnt[4] = { 0, 0, 0, 0 };
+	assert(g_emit_count == 4u);
+	for (uint32_t i = 0; i < g_emit_count; i++) {
+		uintptr_t rv = (uintptr_t)g_emits[i].ref;
+		assert(rv >= 0xB01u && rv <= 0xB04u);
+		seen_cnt[rv - 0xB01u]++;
+	}
+	pthread_mutex_unlock(&g_mock_mtx);
+	for (int i = 0; i < 4; i++) {
+		assert(seen_cnt[i] == 1u);
+	}
+	iris_dec_vt_finalize(obj_async);
+	CFRelease(obj_async);
+
+	/* Part C: Async queue-full backpressure -> -12913 WITHOUT synchronous EmitDecodedFrame deadlock */
+	CFTypeRef obj_bp = NULL;
+	assert(g_reg_factory(kCMVideoCodecType_H264, kCFAllocatorDefault, &obj_bp) == noErr && obj_bp != NULL);
+	assert(iris_dec_vt_start_session(obj_bp, bsess, &fmt) == noErr);
+	pthread_mutex_lock(&g_mock_mtx);
+	g_mock_decode_mode = 0;
+	g_emit_count = 0;
+	pthread_mutex_unlock(&g_mock_mtx);
+	pthread_mutex_lock(&g_emit_gate_mtx);
+	g_emit_gate_hold = true;
+	g_emit_gate_waiters = 0;
+	pthread_mutex_unlock(&g_emit_gate_mtx);
+
+	/* Frame 1 gets popped by worker and blocks in EmitDecodedFrame */
+	VTDecodeInfoFlags bfl = 0;
+	assert(iris_dec_vt_decode_frame(obj_bp, (VTDecodeFrameRef)0xC001u, &smp, IRIS_DEC_FLAG_ASYNC, &bfl) == noErr);
+	pthread_mutex_lock(&g_emit_gate_mtx);
+	while (g_emit_gate_waiters == 0u) {
+		pthread_cond_wait(&g_emit_gate_cond, &g_emit_gate_mtx);
+	}
+	pthread_mutex_unlock(&g_emit_gate_mtx);
+	/* Fill all 32 slots in async_q */
+	for (uintptr_t k = 0; k < IRIS_DEC_ASYNC_Q_MAX; k++) {
+		bfl = 0;
+		assert(iris_dec_vt_decode_frame(obj_bp, (VTDecodeFrameRef)(0xC100u + k), &smp, IRIS_DEC_FLAG_ASYNC, &bfl) == noErr);
+		assert((bfl & IRIS_DEC_INFO_ASYNC) != 0u);
+	}
+	/* 34th frame MUST time out after 50ms with kVTVideoDecoderNotAvailableNowErr (-12913)
+	 * WITHOUT calling VTDecoderSessionEmitDecodedFrame (which is still blocked on g_emit_gate_hold!) */
+	bfl = 0;
+	assert(iris_dec_vt_decode_frame(obj_bp, (VTDecodeFrameRef)0xC999u, &smp, IRIS_DEC_FLAG_ASYNC, &bfl) ==
+	    kVTVideoDecoderNotAvailableNowErr);
+	assert((bfl & kVTDecodeInfo_FrameDropped) != 0u);
+	assert((bfl & IRIS_DEC_INFO_ASYNC) == 0u);
+
+	pthread_mutex_lock(&g_emit_gate_mtx);
+	g_emit_gate_hold = false;
+	pthread_cond_broadcast(&g_emit_gate_cond);
+	pthread_mutex_unlock(&g_emit_gate_mtx);
+
+	assert(iris_dec_vt_invalidate(obj_bp) == noErr);
+	iris_dec_vt_finalize(obj_bp);
+	CFRelease(obj_bp);
+
+	assert(__atomic_load_n(&g_open_fd_live, __ATOMIC_ACQUIRE) == 0);
+	assert(__atomic_load_n(&g_cf_allocs, __ATOMIC_ACQUIRE) == 0);
+	assert(__atomic_load_n(&g_cf_bad_ref_aborts, __ATOMIC_ACQUIRE) == 0);
+	printf("  [PASS] v72 user-7: Apple 23G90 dsrxpc/dssxpc protocol simulator "
+	    "(sync NEED_MORE guard + late discard + async stall/invalidate + 32-deep backpressure -12913, 0 leaks)\n");
+}
+
 int main(void) {
 	printf("=== Suite B: Userland 23G90 iris_vt_decoder.c ASan+UBSan+TSan Suite ===\n");
 	test_avcc_hvcc_and_annexb();
@@ -2223,6 +2560,7 @@ int main(void) {
 	test_plugin_entry_and_4k_p010();
 	test_iris_vt_fuzz_25k();
 	test_wave16_pac_hlg_and_concurrent_tsan();
+	test_apple_dsrxpc_sync_async_contract();
 	printf("SUITE_B_USERLAND_PASS\n");
 	return 0;
 }

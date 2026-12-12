@@ -1275,8 +1275,8 @@ static OSStatus VTDecoderSessionCreatePixelBuffer(VTDecoderSessionRef s, VTDecod
 	struct mk_obj *pb = mk_new(MK_PB);
 	pb->y_stride = 256u;
 	pb->uv_stride = 256u;
-	pb->y_buf = calloc(256u * 64u, 1u);
-	pb->uv_buf = calloc(256u * 32u, 1u);
+	pb->y_buf = calloc(256u * 128u, 1u);
+	pb->uv_buf = calloc(256u * 64u, 1u);
 	*out = pb;
 	return noErr;
 }
@@ -1453,8 +1453,8 @@ static void test_w22_cached_pixbuf_batch_attach_and_fd_reuse(void) {
 	const void *ev_hlg[4] = { CFSTR("ITU_R_2020"), CFSTR("ITU_R_2100_HLG"), CFSTR("ITU_R_2020"), atoms_hlg };
 	CFDictionaryRef ext_hlg = CFDictionaryCreate(kCFAllocatorDefault, ek_hlg, ev_hlg, 4, NULL, NULL);
 
-	struct mk_obj fmt_pq = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)ext_pq };
-	struct mk_obj fmt_hlg = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)ext_hlg };
+	struct mk_obj fmt_pq = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 }, .ext_dict = (struct mk_obj *)ext_pq };
+	struct mk_obj fmt_hlg = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 }, .ext_dict = (struct mk_obj *)ext_hlg };
 
 	uint8_t idr[] = { 0,0,0,4, 0x26,0x01,0xaf,0x00 };
 	struct mk_obj blk = { .kind = MK_BLK, .rc = 100000, .bytes = idr, .len = sizeof(idr) };
@@ -1473,8 +1473,9 @@ static void test_w22_cached_pixbuf_batch_attach_and_fd_reuse(void) {
 	for (uint32_t i = 0; i < 4u; i++) {
 		smp.pts.value = i + 1;
 		smp.dts.value = i + 1;
-		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)(i + 1), &smp, 0, &ifl) == noErr);
+		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)(i + 1), &smp, IRIS_DEC_FLAG_ASYNC, &ifl) == noErr);
 	}
+	iris_dec_async_drain_unlocked((struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj));
 	assert(g_emit_count == 4u); /* 3 NEED_MORE queued + frame 4 drains all 4 via MORE_READY */
 	/* 4 decoded frames -> 4 CreatePixelBuffers total (NOT 7! 3 NEED_MORE reused 1 cached pixbuf!) */
 	assert(g_pb_create_calls == 4u);
@@ -1486,7 +1487,7 @@ static void test_w22_cached_pixbuf_batch_attach_and_fd_reuse(void) {
 	/* Leave 1 cached_pixbuf populated via NEED_MORE, then reset_format -> MUST reuse fd & release cached_pixbuf! */
 	g_need_more_countdown = 1u;
 	smp.pts.value = 10; smp.dts.value = 10;
-	assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)0x99, &smp, 0, &ifl) == noErr);
+	assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)0x99, &smp, IRIS_DEC_FLAG_ASYNC, &ifl) == noErr);
 	assert(iris_dec_vt_reset_format(obj, (VTDecoderSessionRef)0x1234, &fmt_hlg) == noErr);
 	assert(g_open_calls == 1u && g_close_calls == 0u); /* fd reused across reset_format! */
 	assert(g_last_open_sp.fps == 30u && g_last_open_sp.profile == IRIS_HEVC_PROFILE_MAIN10);
@@ -1535,7 +1536,7 @@ int main(void) {
 	uint8_t idr[] = { 0,0,0,4, 0x26,0x01,0xaf,0x00 };
 	struct mk_obj blk = { .kind = MK_BLK, .rc = 100000, .bytes = idr, .len = sizeof(idr) };
 	struct mk_obj smp = { .kind = MK_SMP, .rc = 100000, .blk = &blk, .pts = { 1, 60, 1, 0 }, .dts = { 1, 60, 1, 0 } };
-	struct mk_obj fmt = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 } };
+	struct mk_obj fmt = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 } };
 	for (int r = 0; r < 10; r++) {
 		CFTypeRef obj = NULL;
 		assert(iris_dec_create_instance(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &obj) == noErr);

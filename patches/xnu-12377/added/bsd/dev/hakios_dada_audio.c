@@ -2356,6 +2356,16 @@ tone_period(uint32_t slot)
 }
 
 static void
+silent_period(uint32_t slot)
+{
+	volatile int16_t *out = (volatile int16_t *)(buffer + slot * PERIOD_BYTES);
+
+	for (uint32_t i = 0; i < PERIOD_FRAMES * CHANNELS; i++) {
+		out[i] = 0;
+	}
+}
+
+static void
 wait_done_or_kick(uint32_t seen_done, uint32_t seen_kick, uint32_t ms)
 {
 	assert_wait_timeout((event_t)&done_event, THREAD_INTERRUPTIBLE, ms, NSEC_PER_MSEC);
@@ -5239,22 +5249,32 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 	    !graph_command(OP_GRAPH_START, SG_PLAY, "the stream graph started")) {
 		return;
 	}
+	uint32_t boot_tone = 0;
+	(void)PE_parse_boot_argn("dadaaudio_boot_tone", &boot_tone, sizeof(boot_tone));
 	bool test_amps_ok = false;
 	if (nx_aw88261) {
 		delay_for_interval(10, NSEC_PER_MSEC);
-		if (redwood_speaker_start() && redwood_speaker_volume(nx_below, 1)) {
-			test_amps_ok = true;
-			redwood_guard_attenuation(nx_below);
+		if (redwood_speaker_start()) {
+			if (boot_tone == 0) {
+				/* Keep AW88261 at VOLUME_LOWEST & guard silent during boot DMA/PLL check. */
+				test_amps_ok = true;
+			} else if (redwood_speaker_volume(nx_below, 1)) {
+				test_amps_ok = true;
+				redwood_guard_attenuation(nx_below);
+			} else {
+				redwood_speaker_stop();
+				say("dual AW88261 failed to unmute for test tone (continuing DSP check only)\n");
+			}
 		} else {
-			say("dual AW88261 failed to start for test tone (continuing DSP check only)\n");
+			say("dual AW88261 failed to start for boot check (continuing DSP check only)\n");
 		}
-	} else {
+	} else if (boot_tone != 0) {
 		hakios_dada_amp_status("before");
 		hakios_dada_amp_power(true);
 		test_amps_ok = true;
 	}
 	{
-		uint32_t next = 0, periods = RATE / 2 / PERIOD_FRAMES;
+		uint32_t next = 0, periods = boot_tone != 0 ? (RATE / 2 / PERIOD_FRAMES) : IN_FLIGHT;
 		uint64_t start = mach_absolute_time(), end, ns;
 
 		while (next < periods) {
@@ -5262,9 +5282,13 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			uint32_t cur_done = __atomic_load_n(&done_count, __ATOMIC_ACQUIRE);
 
 			while (next < periods && __atomic_load_n(&sent_count, __ATOMIC_ACQUIRE) - cur_done < IN_FLIGHT) {
-				tone_period(next % SLOTS);
+				if (boot_tone != 0) {
+					tone_period(next % SLOTS);
+				} else {
+					silent_period(next % SLOTS);
+				}
 				if (!send_period(next % SLOTS)) {
-					say("the test tone: a period could not be sent\n");
+					say("the boot audio check: a period could not be sent\n");
 					if (nx_aw88261 && test_amps_ok) {
 						redwood_speaker_stop();
 					}
@@ -5292,8 +5316,9 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			uint32_t d_cnt = __atomic_load_n(&done_count, __ATOMIC_ACQUIRE);
 			uint32_t d_bad = __atomic_load_n(&done_bad, __ATOMIC_RELAXED);
 
-			say("ADSP audio graphs ready (48 kHz stereo; dma=%#llx, fw_tries=%u, tone=%u/%u %llu ms, refused=%u, status=%#x)\n",
-			    buffer_pa, dsp_ready_tries, d_cnt, s_cnt, ns / NSEC_PER_MSEC, d_bad, last_bad_status);
+			say("ADSP audio graphs ready (48 kHz stereo; dma=%#llx, fw_tries=%u, tone=%u/%u %llu ms, silent=%u, refused=%u, status=%#x)\n",
+			    buffer_pa, dsp_ready_tries, d_cnt, s_cnt, ns / NSEC_PER_MSEC,
+			    boot_tone == 0 ? 1u : 0u, d_bad, last_bad_status);
 		}
 	}
 	if (nx_aw88261) {
@@ -5306,7 +5331,7 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 		redwood_speaker_audio_stats_set(__atomic_load_n(&done_count, __ATOMIC_ACQUIRE),
 		    __atomic_load_n(&done_bad, __ATOMIC_RELAXED), last_bad_status,
 		    __atomic_load_n(&done_count, __ATOMIC_ACQUIRE) > 0, false);
-	} else {
+	} else if (test_amps_ok) {
 		hakios_dada_amp_status("with the tone");
 		hakios_dada_amp_power(false);
 	}

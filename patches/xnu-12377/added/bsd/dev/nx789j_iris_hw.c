@@ -221,6 +221,268 @@ iris_wcomb_copy(vm_offset_t dst, const uint8_t *src, size_t len)
 	}
 }
 
+static void
+iris_wcomb_read(uint8_t *dst, vm_offset_t src, size_t len)
+{
+	size_t i = 0;
+
+	while (i < len && ((src + i) & 7UL) != 0) {
+		dst[i] = *(volatile uint8_t *)(src + i);
+		i++;
+	}
+	while (i + 8 <= len) {
+		uint64_t w = *(volatile uint64_t *)(src + i);
+		memcpy(dst + i, &w, sizeof(w));
+		i += 8;
+	}
+	while (i < len) {
+		dst[i] = *(volatile uint8_t *)(src + i);
+		i++;
+	}
+}
+
+static void
+iris_uc_setup_wcomb(void)
+{
+	if (!g_iris.uc_nc_ready && g_iris.uc_region.kva != 0 && g_iris.uc_region.size > 0u) {
+		uint32_t psz = (uint32_t)PAGE_SIZE;
+		uint32_t npages = g_iris.uc_region.size / psz;
+		if (npages > 0u && npages <= IRIS_UC_MAX_PAGES &&
+		    (g_iris.uc_region.size % psz) == 0u) {
+			/* Flush & invalidate cacheable alias ONCE before exposing WCOMB alias. */
+			iris_cache_clean_inval((const void *)g_iris.uc_region.kva, g_iris.uc_region.size);
+			bool all_ok = true;
+			for (uint32_t p = 0; p < npages; p++) {
+				uint64_t pa = kvtophys(g_iris.uc_region.kva + (vm_offset_t)p * psz);
+				vm_offset_t va = (pa != 0) ? ml_io_map_wcomb((vm_offset_t)pa, psz) : 0;
+				if (va == 0) {
+					for (uint32_t k = 0; k < p; k++) {
+						ml_io_unmap(g_iris.uc_nc_pages[k], psz);
+						g_iris.uc_nc_pages[k] = 0;
+					}
+					all_ok = false;
+					break;
+				}
+				g_iris.uc_nc_pages[p] = va;
+			}
+			if (all_ok) {
+				g_iris.uc_nc_page_size = psz;
+				g_iris.uc_nc_page_count = npages;
+				g_iris.uc_nc_ready = true;
+				iris_say("HFI UC queue mapped WCOMB (%u pages x %u B, zero cache-line race)\n",
+				    npages, psz);
+			}
+		}
+	}
+	if (g_iris.sfr_nc == 0 && g_iris.sfr_region.kva != 0 && g_iris.sfr_region.size > 0u) {
+		iris_cache_clean_inval((const void *)g_iris.sfr_region.kva, g_iris.sfr_region.size);
+		uint64_t spa = kvtophys(g_iris.sfr_region.kva);
+		if (spa != 0) {
+			g_iris.sfr_nc = ml_io_map_wcomb((vm_offset_t)spa, PAGE_SIZE);
+		}
+	}
+}
+
+uint32_t
+iris_uc_read32(uint32_t off)
+{
+	if (g_iris.uc_region.kva == 0 || off > g_iris.uc_region.size ||
+	    g_iris.uc_region.size - off < sizeof(uint32_t) || (off & 3u) != 0u) {
+		return 0u;
+	}
+	if (g_iris.uc_nc_ready) {
+		uint32_t p = off / g_iris.uc_nc_page_size;
+		uint32_t po = off % g_iris.uc_nc_page_size;
+		if (p < g_iris.uc_nc_page_count && po <= g_iris.uc_nc_page_size - 4u) {
+			__asm__ volatile ("dsb ld" ::: "memory");
+			uint32_t v = *(volatile uint32_t *)(g_iris.uc_nc_pages[p] + po);
+			__asm__ volatile ("dsb ld" ::: "memory");
+			return v;
+		}
+	}
+	const uint8_t *ptr = (const uint8_t *)g_iris.uc_region.kva + off;
+	iris_cache_clean_inval(ptr, sizeof(uint32_t));
+	uint32_t v = 0u;
+	memcpy(&v, ptr, sizeof(v));
+	return v;
+}
+
+void
+iris_uc_write32(uint32_t off, uint32_t val)
+{
+	if (g_iris.uc_region.kva == 0 || off > g_iris.uc_region.size ||
+	    g_iris.uc_region.size - off < sizeof(uint32_t) || (off & 3u) != 0u) {
+		return;
+	}
+	if (g_iris.uc_nc_ready) {
+		uint32_t p = off / g_iris.uc_nc_page_size;
+		uint32_t po = off % g_iris.uc_nc_page_size;
+		if (p < g_iris.uc_nc_page_count && po <= g_iris.uc_nc_page_size - 4u) {
+			__asm__ volatile ("dsb st" ::: "memory");
+			*(volatile uint32_t *)(g_iris.uc_nc_pages[p] + po) = val;
+			__asm__ volatile ("dsb st" ::: "memory");
+			return;
+		}
+	}
+	uint8_t *ptr = (uint8_t *)g_iris.uc_region.kva + off;
+	memcpy(ptr, &val, sizeof(val));
+	iris_cache_clean_inval(ptr, sizeof(uint32_t));
+}
+
+void
+iris_uc_read_bytes(void *dst, uint32_t off, uint32_t len)
+{
+	if (dst == NULL || len == 0u || g_iris.uc_region.kva == 0 ||
+	    off > g_iris.uc_region.size || len > g_iris.uc_region.size - off) {
+		return;
+	}
+	if (g_iris.uc_nc_ready) {
+		__asm__ volatile ("dsb ld" ::: "memory");
+		uint8_t *out = (uint8_t *)dst;
+		uint32_t done = 0u;
+		while (done < len) {
+			uint32_t cur = off + done;
+			uint32_t p = cur / g_iris.uc_nc_page_size;
+			uint32_t po = cur % g_iris.uc_nc_page_size;
+			uint32_t chunk = g_iris.uc_nc_page_size - po;
+			if (chunk > len - done) {
+				chunk = len - done;
+			}
+			if (p >= g_iris.uc_nc_page_count) {
+				break;
+			}
+			iris_wcomb_read(out + done, g_iris.uc_nc_pages[p] + po, chunk);
+			done += chunk;
+		}
+		__asm__ volatile ("dsb ld" ::: "memory");
+		return;
+	}
+	const uint8_t *ptr = (const uint8_t *)g_iris.uc_region.kva + off;
+	iris_cache_clean_inval(ptr, len);
+	memcpy(dst, ptr, len);
+}
+
+void
+iris_uc_write_bytes(uint32_t off, const void *src, uint32_t len)
+{
+	if (src == NULL || len == 0u || g_iris.uc_region.kva == 0 ||
+	    off > g_iris.uc_region.size || len > g_iris.uc_region.size - off) {
+		return;
+	}
+	if (g_iris.uc_nc_ready) {
+		const uint8_t *in = (const uint8_t *)src;
+		uint32_t done = 0u;
+		while (done < len) {
+			uint32_t cur = off + done;
+			uint32_t p = cur / g_iris.uc_nc_page_size;
+			uint32_t po = cur % g_iris.uc_nc_page_size;
+			uint32_t chunk = g_iris.uc_nc_page_size - po;
+			if (chunk > len - done) {
+				chunk = len - done;
+			}
+			if (p >= g_iris.uc_nc_page_count) {
+				break;
+			}
+			iris_wcomb_copy(g_iris.uc_nc_pages[p] + po, in + done, chunk);
+			done += chunk;
+		}
+		__asm__ volatile ("dsb st" ::: "memory");
+		return;
+	}
+	uint8_t *ptr = (uint8_t *)g_iris.uc_region.kva + off;
+	memcpy(ptr, src, len);
+	iris_cache_clean_inval(ptr, len);
+}
+
+void
+iris_uc_zero_all(void)
+{
+	if (g_iris.uc_region.kva == 0 || g_iris.uc_region.size == 0u) {
+		return;
+	}
+	if (g_iris.uc_nc_ready) {
+		for (uint32_t p = 0; p < g_iris.uc_nc_page_count; p++) {
+			iris_wcomb_zero(g_iris.uc_nc_pages[p], g_iris.uc_nc_page_size);
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		return;
+	}
+	memset((void *)g_iris.uc_region.kva, 0, g_iris.uc_region.size);
+	iris_cache_clean_inval((const void *)g_iris.uc_region.kva, g_iris.uc_region.size);
+}
+
+uint32_t
+iris_sfr_read32(uint32_t off)
+{
+	if (g_iris.sfr_region.kva == 0 || off > g_iris.sfr_region.size ||
+	    g_iris.sfr_region.size - off < sizeof(uint32_t) || (off & 3u) != 0u) {
+		return 0u;
+	}
+	if (g_iris.sfr_nc != 0 && off <= PAGE_SIZE - 4u) {
+		__asm__ volatile ("dsb ld" ::: "memory");
+		uint32_t v = *(volatile uint32_t *)(g_iris.sfr_nc + off);
+		__asm__ volatile ("dsb ld" ::: "memory");
+		return v;
+	}
+	const uint8_t *ptr = (const uint8_t *)g_iris.sfr_region.kva + off;
+	iris_cache_clean_inval(ptr, sizeof(uint32_t));
+	uint32_t v = 0u;
+	memcpy(&v, ptr, sizeof(v));
+	return v;
+}
+
+void
+iris_sfr_write32(uint32_t off, uint32_t val)
+{
+	if (g_iris.sfr_region.kva == 0 || off > g_iris.sfr_region.size ||
+	    g_iris.sfr_region.size - off < sizeof(uint32_t) || (off & 3u) != 0u) {
+		return;
+	}
+	if (g_iris.sfr_nc != 0 && off <= PAGE_SIZE - 4u) {
+		__asm__ volatile ("dsb st" ::: "memory");
+		*(volatile uint32_t *)(g_iris.sfr_nc + off) = val;
+		__asm__ volatile ("dsb st" ::: "memory");
+		return;
+	}
+	uint8_t *ptr = (uint8_t *)g_iris.sfr_region.kva + off;
+	memcpy(ptr, &val, sizeof(val));
+	iris_cache_clean_inval(ptr, sizeof(uint32_t));
+}
+
+void
+iris_sfr_read_bytes(void *dst, uint32_t off, uint32_t len)
+{
+	if (dst == NULL || len == 0u || g_iris.sfr_region.kva == 0 ||
+	    off > g_iris.sfr_region.size || len > g_iris.sfr_region.size - off) {
+		return;
+	}
+	if (g_iris.sfr_nc != 0 && off <= PAGE_SIZE && len <= PAGE_SIZE - off) {
+		__asm__ volatile ("dsb ld" ::: "memory");
+		iris_wcomb_read((uint8_t *)dst, g_iris.sfr_nc + off, len);
+		__asm__ volatile ("dsb ld" ::: "memory");
+		return;
+	}
+	const uint8_t *ptr = (const uint8_t *)g_iris.sfr_region.kva + off;
+	iris_cache_clean_inval(ptr, len);
+	memcpy(dst, ptr, len);
+}
+
+void
+iris_sfr_zero_all(void)
+{
+	if (g_iris.sfr_region.kva == 0 || g_iris.sfr_region.size == 0u) {
+		return;
+	}
+	if (g_iris.sfr_nc != 0) {
+		uint32_t sz = g_iris.sfr_region.size < PAGE_SIZE ? g_iris.sfr_region.size : (uint32_t)PAGE_SIZE;
+		iris_wcomb_zero(g_iris.sfr_nc, sz);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		return;
+	}
+	memset((void *)g_iris.sfr_region.kva, 0, g_iris.sfr_region.size);
+	iris_cache_clean_inval((const void *)g_iris.sfr_region.kva, g_iris.sfr_region.size);
+}
+
 uint64_t
 iris_now_us(void)
 {
@@ -1604,54 +1866,65 @@ iris_return_collapse(uint32_t domain)
 }
 
 static bool
-iris_return_power_off(void)
+iris_vpu_power_off(bool allow_faulted)
 {
-	if (!g_iris.mmio || !g_iris.vidcc || !g_iris.hw_ready) {
+	if (!g_iris.mmio || !g_iris.vidcc || (!allow_faulted && !g_iris.hw_ready)) {
 		return false;
 	}
-	if (!iris_return_poll(g_iris.vidcc, VIDCC_MVS0C_GDSCR + 4u, 1u << 16, 1u << 16, 10, 1) ||
-	    !iris_return_poll(g_iris.vidcc, VIDCC_MVS0_GDSCR + 4u, 1u << 16, 1u << 16, 10, 1) ||
-	    !iris_return_poll(g_iris.vidcc, VIDCC_MVS0C_CBCR, 1u << 31, 0, 10, 1) ||
-	    !iris_return_poll(g_iris.vidcc, VIDCC_MVS0_CBCR, 1u << 31, 0, 10, 1) ||
-	    !iris_return_poll(g_iris.mmio, IRIS35_CORE_POWER_STATUS, 2u, 2u, 10, 1)) {
-		return false;
+	if (!iris_return_poll(g_iris.vidcc, VIDCC_MVS0C_GDSCR + 4u, 1u << 16, 1u << 16, 10, 1)) {
+		return allow_faulted;
 	}
-
-	uint32_t clock_config = mmio_r32(g_iris.mmio, IRIS35_CORE_CLOCK_CONFIG);
-	if (clock_config == UINT32_MAX) {
-		return false;
-	}
-	if (clock_config != 0) {
-		mmio_w32(g_iris.mmio, IRIS35_CORE_CLOCK_CONFIG, 0);
-	}
-	if (!iris_return_poll(g_iris.mmio, IRIS35_CORE_CLOCK_CONFIG, UINT32_MAX, 0, 10, 2)) {
-		return false;
-	}
-	for (unsigned i = 0; i < 4; i++) {
-		if (!iris_return_poll(g_iris.mmio, IRIS35_IDLE_PIPE + 4u * i,
-		    IRIS35_PIPE_DMA_IDLE, IRIS35_PIPE_DMA_IDLE, 2000, 11)) {
+	bool mvs0_on = iris_return_poll(g_iris.vidcc, VIDCC_MVS0_GDSCR + 4u, 1u << 16, 1u << 16, 10, 1);
+	if (mvs0_on &&
+	    iris_return_poll(g_iris.vidcc, VIDCC_MVS0C_CBCR, 1u << 31, 0, 10, 1) &&
+	    iris_return_poll(g_iris.vidcc, VIDCC_MVS0_CBCR, 1u << 31, 0, 10, 1) &&
+	    iris_return_poll(g_iris.mmio, IRIS35_CORE_POWER_STATUS, 2u, 2u, 10, 1)) {
+		uint32_t clock_config = mmio_r32(g_iris.mmio, IRIS35_CORE_CLOCK_CONFIG);
+		if (clock_config == UINT32_MAX) {
 			return false;
 		}
-	}
-	if (!iris_return_noc(IRIS35_MNOC_REQ, IRIS35_MNOC_STATUS, true)) {
-		return false;
-	}
-	mmio_w32(g_iris.mmio, IRIS35_AHB_BRIDGE_RESET, 3u);
-	mmio_w32(g_iris.mmio, IRIS35_AHB_BRIDGE_RESET, 2u);
-	mmio_w32(g_iris.mmio, IRIS35_AHB_BRIDGE_RESET, 0u);
-	if (!iris_return_collapse(VIDCC_MVS0_GDSCR)) {
+		if (clock_config != 0) {
+			mmio_w32(g_iris.mmio, IRIS35_CORE_CLOCK_CONFIG, 0);
+		}
+		if (!iris_return_poll(g_iris.mmio, IRIS35_CORE_CLOCK_CONFIG, UINT32_MAX, 0, 10, 2) &&
+		    !allow_faulted) {
+			return false;
+		}
+		for (unsigned i = 0; i < 4; i++) {
+			if (!iris_return_poll(g_iris.mmio, IRIS35_IDLE_PIPE + 4u * i,
+			    IRIS35_PIPE_DMA_IDLE, IRIS35_PIPE_DMA_IDLE, 2000, 11) && !allow_faulted) {
+				return false;
+			}
+		}
+		if (!iris_return_noc(IRIS35_MNOC_REQ, IRIS35_MNOC_STATUS, true) && !allow_faulted) {
+			return false;
+		}
+		mmio_w32(g_iris.mmio, IRIS35_AHB_BRIDGE_RESET, 3u);
+		mmio_w32(g_iris.mmio, IRIS35_AHB_BRIDGE_RESET, 2u);
+		mmio_w32(g_iris.mmio, IRIS35_AHB_BRIDGE_RESET, 0u);
+		if (!iris_return_collapse(VIDCC_MVS0_GDSCR) && !allow_faulted) {
+			return false;
+		}
+	} else if (!allow_faulted) {
 		return false;
 	}
 	mmio_w32(g_iris.mmio, VPU_CPU_CS_X2RPMH, 3u);
-	if (!iris_return_noc(IRIS35_CPU_NOC_REQ, IRIS35_CPU_NOC_STATUS, false) ||
-	    !iris_return_noc(IRIS35_CTL_NOC_REQ, IRIS35_CTL_NOC_STATUS, true)) {
+	if ((!iris_return_noc(IRIS35_CPU_NOC_REQ, IRIS35_CPU_NOC_STATUS, false) ||
+	     !iris_return_noc(IRIS35_CTL_NOC_REQ, IRIS35_CTL_NOC_STATUS, true)) && !allow_faulted) {
 		return false;
 	}
 	mmio_w32(g_iris.mmio, IRIS35_DEBUG_BRIDGE_REQ, 0u);
-	if (!iris_return_poll(g_iris.mmio, IRIS35_DEBUG_BRIDGE_STATUS, UINT32_MAX, 0, 200, 11)) {
+	if (!iris_return_poll(g_iris.mmio, IRIS35_DEBUG_BRIDGE_STATUS, UINT32_MAX, 0, 200, 11) &&
+	    !allow_faulted) {
 		return false;
 	}
 	return iris_return_collapse(VIDCC_MVS0C_GDSCR);
+}
+
+static bool
+iris_return_power_off(void)
+{
+	return iris_vpu_power_off(false);
 }
 
 static bool
@@ -1753,19 +2026,23 @@ iris_boot_controller(void)
 	    !iris_dma_alloc_map(&g_iris.sfr_region, IRIS_IOVA_SFR_BASE, IRIS_IOVA_SFR_SIZE, false)) {
 		return false;
 	}
+	iris_uc_setup_wcomb();
 
-	memset((void *)g_iris.uc_region.kva, 0, g_iris.uc_region.size);
-	memset((void *)g_iris.sfr_region.kva, 0, g_iris.sfr_region.size);
+	iris_uc_zero_all();
+	iris_sfr_zero_all();
 
-	struct hfi_queue_table_header *tbl = (struct hfi_queue_table_header *)g_iris.uc_region.kva;
-	tbl->version = 0;
-	tbl->size = 0x1c8u;
-	tbl->qhdr0_offset = 0x120u;
-	tbl->qhdr_size = sizeof(struct hfi_queue_header);
-	tbl->num_q = 3u;
-	tbl->num_active_q = 3u;
+	struct hfi_queue_table_header tbl;
+	memset(&tbl, 0, sizeof(tbl));
+	tbl.version = 0;
+	tbl.size = 0x1c8u;
+	tbl.qhdr0_offset = 0x120u;
+	tbl.qhdr_size = sizeof(struct hfi_queue_header);
+	tbl.num_q = 3u;
+	tbl.num_active_q = 3u;
+	iris_uc_write_bytes(0u, &tbl, (uint32_t)sizeof(tbl));
 
-	struct hfi_queue_header *qhdr = (struct hfi_queue_header *)(g_iris.uc_region.kva + 0x120u);
+	struct hfi_queue_header qhdr[3];
+	memset(qhdr, 0, sizeof(qhdr));
 	const uint32_t q_starts[3] = {
 		IRIS_IOVA_UC_BASE + IRIS_HFI_CMDQ_OFF,
 		IRIS_IOVA_UC_BASE + IRIS_HFI_MSGQ_OFF,
@@ -1782,9 +2059,8 @@ iris_boot_controller(void)
 		qhdr[i].rx_req = 1u;
 		qhdr[i].tx_req = 0u;
 	}
-	*(uint32_t *)g_iris.sfr_region.kva = IRIS_IOVA_SFR_SIZE;
-	iris_cache_clean_inval((const void *)g_iris.uc_region.kva, g_iris.uc_region.size);
-	iris_cache_clean_inval((const void *)g_iris.sfr_region.kva, g_iris.sfr_region.size);
+	iris_uc_write_bytes(0x120u, qhdr, (uint32_t)sizeof(qhdr));
+	iris_sfr_write32(0u, IRIS_IOVA_SFR_SIZE);
 
 	for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
 		mmio_w32(g_iris.mmio, presets[i].off, presets[i].val);
@@ -1822,6 +2098,57 @@ iris_boot_controller(void)
 	return false;
 }
 
+static bool
+iris_hw_recover_vpu(void)
+{
+	if (!g_iris.fw_present || !g_iris.smmu_ready || g_iris.fault_count == 0u ||
+	    g_iris.recovery_count >= IRIS_MAX_RECOVERIES) {
+		return false;
+	}
+	g_iris.recovery_count++;
+	uint64_t t_start = iris_now_us();
+	iris_say("SSR recovery #%u begin (faults=%u fault_code=%#x)\n",
+	    g_iris.recovery_count, g_iris.fault_count, g_iris.last_fault_code);
+
+	/* Ensure MM1/MC0 NoC access is active before PAS 9 shutdown + VPU power-off. */
+	g_iris.target_mc0_bw_kbps = (uint32_t)IRIS_BCM_MC0_BW_STD_KBPS;
+	iris_hw_set_rpmh_active(true);
+
+	if (g_iris.pas_shutdown_required || g_iris.pas_authed) {
+		if (!iris_pas_call(IRIS_SCM_PAS_SHUTDOWN, 1ULL, 0, 0)) {
+			/* Fail-closed: never unmap DMA if PAS 9 did not confirm VPU halt. */
+			g_iris.recovery_fail_count++;
+			iris_say("SSR recovery #%u aborted: PAS 9 shutdown failed\n", g_iris.recovery_count);
+			iris_hw_set_rpmh_active(false);
+			return false;
+		}
+		g_iris.pas_shutdown_required = false;
+		g_iris.pas_authed = false;
+	}
+
+	bool pwr_off = iris_vpu_power_off(true);
+	iris_say("SSR recovery #%u VPU power-off ok=%u\n", g_iris.recovery_count, pwr_off ? 1u : 0u);
+
+	/* VPU is halted and powered down: safely reclaim all fault-retained sessions & DMA pool. */
+	iris_hfi_force_reclaim_all_sessions();
+	(void)iris_smmu_tlb_sync();
+
+	if (!iris_power_and_clocks() || !iris_pas_authenticate() || !iris_boot_controller()) {
+		g_iris.recovery_fail_count++;
+		iris_say("SSR recovery #%u failed during re-bringup\n", g_iris.recovery_count);
+		iris_hw_set_rpmh_active(false);
+		return false;
+	}
+
+	uint64_t t_end = iris_now_us();
+	uint64_t dt = (t_end >= t_start) ? (t_end - t_start) : 0ULL;
+	g_iris.hw_ready = true;
+	g_iris.dma_shutdown_unconfirmed = false;
+	iris_say("SSR recovery #%u succeeded (%llu us, VPU back online)\n",
+	    g_iris.recovery_count, (unsigned long long)dt);
+	return true;
+}
+
 bool
 iris_hw_ensure_ready(void)
 {
@@ -1831,6 +2158,10 @@ iris_hw_ensure_ready(void)
 		return true;
 	}
 	if (g_iris.hw_attempted) {
+		if (g_iris.fault_count > 0u && g_iris.fw_present && g_iris.smmu_ready &&
+		    g_iris.recovery_count < IRIS_MAX_RECOVERIES) {
+			return iris_hw_recover_vpu();
+		}
 		return false;
 	}
 	if (PE_parse_boot_argn("iris_hw", &hw_enable, sizeof(hw_enable)) && hw_enable == 0) {

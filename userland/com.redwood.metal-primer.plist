@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<true/>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>512</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>512</integer>
+		<key>JetsamMemoryLimit</key>
+		<integer>512</integer>
+		<key>JetsamPriority</key>
+		<integer>10</integer>
+	</dict>
+	<key>KeepAlive</key>
+	<false/>
+	<key>Label</key>
+	<string>com.redwood.metal-primer</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/redwood-metal-primer</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/private/var/tmp/redwood_metal_primer.log</string>
+	<key>StandardOutPath</key>
+	<string>/private/var/tmp/redwood_metal_primer.log</string>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>UserName</key>
+	<string>mobile</string>
+</dict>
+</plist>

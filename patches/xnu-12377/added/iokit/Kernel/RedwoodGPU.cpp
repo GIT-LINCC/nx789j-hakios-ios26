@@ -242,7 +242,10 @@ struct redwood_worked {
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
 
 #define GPU_BUFFERS             8192            /* a client's, at most */
-#define GPU_BUFFER_MAX          (256u << 20)
+#define GPU_BUFFER_MAX          (2048ull << 20) /* 2 GiB: matches MTLDevice.maxBufferLength & 15.5 GiB Adreno 830 SMMU */
+#define GPU_SURFACE_MAX         (256u << 20)    /* IOSurface/splash cap remains 256 MiB */
+#define GPU_ZERO_CHUNK_BYTES    (64ull << 20)   /* chunked passing KVA mapping for >64 MiB BO zeroing */
+#define GPU_ZERO_FALLBACK_CHUNK (4ull << 20)    /* fallback chunk size under tight KVA fragmentation */
 #define GPU_SUBMIT_CMDS         128
 #define GPU_SUBMIT_BOS          8192
 #define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
@@ -2601,6 +2604,40 @@ RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64
 	return true;
 }
 
+static bool
+redwood_gpu_zero_descriptor(IOBufferMemoryDescriptor * memory, uint64_t size)
+{
+	if (size <= GPU_ZERO_CHUNK_BYTES) {
+		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+		if (passing != NULL) {
+			bzero((void *) passing->getVirtualAddress(), (size_t) size);
+			redwood_gpu_to_memory((void *) passing->getVirtualAddress(), size);
+			passing->release();
+			return true;
+		}
+	}
+	uint64_t off = 0;
+	while (off < size) {
+		uint64_t rem = size - off;
+		uint64_t chunk = rem > GPU_ZERO_CHUNK_BYTES ? GPU_ZERO_CHUNK_BYTES : rem;
+		IOMemoryMap * passing = memory->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapDefaultCache, (mach_vm_size_t) off, (mach_vm_size_t) chunk);
+		if (passing == NULL && chunk > GPU_ZERO_FALLBACK_CHUNK) {
+			chunk = rem > GPU_ZERO_FALLBACK_CHUNK ? GPU_ZERO_FALLBACK_CHUNK : rem;
+			passing = memory->createMappingInTask(kernel_task, 0,
+			    kIOMapAnywhere | kIOMapDefaultCache, (mach_vm_size_t) off, (mach_vm_size_t) chunk);
+		}
+		if (passing == NULL) {
+			return false;
+		}
+		bzero((void *) passing->getVirtualAddress(), (size_t) chunk);
+		redwood_gpu_to_memory((void *) passing->getVirtualAddress(), chunk);
+		passing->release();
+		off += chunk;
+	}
+	return true;
+}
+
 IOReturn
 RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 {
@@ -2690,20 +2727,18 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 				break;
 			}
 		}
-		if (memory != NULL) {
-			IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
-			if (passing != NULL) {
-				bzero((void *) passing->getVirtualAddress(), (size_t) size);
-				redwood_gpu_to_memory((void *) passing->getVirtualAddress(), size);
-				passing->release();
-			}
+		if (memory != NULL && !redwood_gpu_zero_descriptor(memory, size)) {
+			IOLog("RedwoodGPU: failed to map/zero %llu-byte buffer in kernel_task\n", size);
+			memory->complete();
+			memory->release();
+			memory = NULL;
 		}
 	}
 	if (memory == NULL) {
 		/* dada: why: the same size from the kernel's shared data range directly, for its error (all clients were refused at once
-		 * with gigabytes free, g2k4) */
+		 * with gigabytes free, g2k4); cap diagnostic probe at 256 MiB so large-BO OOM never stresses kernel_map */
 		static uint32_t asked;
-		if (asked++ < 6) {
+		if (size <= (256ull << 20) && asked++ < 6) {
 			vm_offset_t probe = 0;
 			kern_return_t kr = kmem_alloc(kernel_map, &probe, (vm_size_t) size, (kma_flags_t)(KMA_DATA_SHARED | KMA_ZERO), VM_KERN_MEMORY_IOKIT);
 			IOLog("RedwoodGPU: kmem_alloc of the same %llu bytes: %d; free pages %u, wired %u\n", size, kr, vm_page_free_count,
@@ -2837,7 +2872,7 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
 	uint64_t mapped = round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
 
 	if (s->splashMem != NULL) {
-		if (size == 0 || mapped > s->splashBytes || mapped > GPU_BUFFER_MAX) {
+		if (size == 0 || mapped > s->splashBytes || mapped > GPU_SURFACE_MAX) {
 			MiniIOSurfaceDrop(s);
 			return kIOReturnNoMemory;
 		}
@@ -2845,7 +2880,7 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
 	} else {
 		memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
 	}
-	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
+	if (memory == NULL || size == 0 || size > GPU_SURFACE_MAX) {
 		OSSafeReleaseNULL(memory);
 		MiniIOSurfaceDrop(s);
 		return kIOReturnNoMemory;
@@ -2920,7 +2955,7 @@ RedwoodGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct redwood_surf
 	 * rows, and a 41-row icon was refused for wanting 44; the page past the end repeats the last
 	 * one of the memory, so whatever reads there reads the program's own bytes) */
 	size = round_page_64(shift + length) + PAGE_SIZE;
-	if (length == 0 || size > GPU_BUFFER_MAX) {
+	if (length == 0 || size > GPU_SURFACE_MAX) {
 		MiniIOSurfaceDrop(s);
 		return kIOReturnNoMemory;
 	}

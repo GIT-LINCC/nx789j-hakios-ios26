@@ -1533,7 +1533,7 @@ static void test_w17_dec_hdr_bframe_and_teardown(void) {
 		smp.pts = CMTimeMake(pts_v[i], 30);
 		smp.dts = CMTimeMake(dts_v[i], 30);
 		VTDecodeInfoFlags ifl = 0;
-		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)(i + 1), &smp, 0, &ifl) == noErr);
+		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)(i + 1), &smp, IRIS_DEC_FLAG_ASYNC, &ifl) == noErr);
 	}
 	assert(iris_dec_vt_finish_delayed_frames(obj) == noErr);
 	assert(g_emit_cnt == 4);

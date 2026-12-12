@@ -384,6 +384,9 @@ typedef uintptr_t vm_offset_t;
 #define IRIS_MAX_WIDTH                   4096u
 #define IRIS_MAX_HEIGHT                  4096u
 #define IRIS_MIN_DIM                     64u
+#define IRIS_DEC_MIN_DIM                 96u    /* SM8750 Iris VPU35 HW decoder minimum (96x96) */
+#define IRIS_MAX_RECOVERIES              5u     /* Bounded per-boot VPU SSR self-recovery cap */
+#define IRIS_UC_MAX_PAGES                (IRIS_IOVA_UC_SIZE / 4096u)
 #define IRIS_SMMU_MAX_TABLES             2048u
 #define IRIS_DMA_POOL_MAX                32u
 #define IRIS_DMA_POOL_MAX_BYTES          (256u * 1024u * 1024u)
@@ -764,6 +767,11 @@ struct iris_controller {
 
 	struct iris_dma_buf     uc_region;
 	struct iris_dma_buf     sfr_region;
+	vm_offset_t             uc_nc_pages[IRIS_UC_MAX_PAGES];
+	uint32_t                uc_nc_page_count;
+	uint32_t                uc_nc_page_size;
+	bool                    uc_nc_ready;
+	vm_offset_t             sfr_nc;
 	uint32_t                next_header_id;
 	uint32_t                next_packet_id;
 	uint32_t                next_wire_session_id;
@@ -794,6 +802,10 @@ struct iris_controller {
 	uint32_t                timeout_count;
 	uint32_t                oob_drop_count;
 	uint32_t                corrupt_frame_count;
+	uint32_t                recovery_count;
+	uint32_t                recovery_fail_count;
+	uint32_t                last_fault_code;
+	char                    last_sfr[96];
 	uint32_t                smmu_l3_batches;
 	uint64_t                smmu_pages_mapped;
 	uint32_t                smmu_tlb_syncs;
@@ -829,6 +841,100 @@ static inline uint32_t iris_dma_pool_live_count(void) { return 0u; }
 bool iris_hw_probe_firmware(void);
 bool iris_hw_ensure_ready(void);
 void iris_hw_set_rpmh_active(bool active);
+#ifndef NX789J_IRIS_HOST_TEST
+uint32_t iris_uc_read32(uint32_t off);
+void iris_uc_write32(uint32_t off, uint32_t val);
+void iris_uc_read_bytes(void *dst, uint32_t off, uint32_t len);
+void iris_uc_write_bytes(uint32_t off, const void *src, uint32_t len);
+void iris_uc_zero_all(void);
+uint32_t iris_sfr_read32(uint32_t off);
+void iris_sfr_write32(uint32_t off, uint32_t val);
+void iris_sfr_read_bytes(void *dst, uint32_t off, uint32_t len);
+void iris_sfr_zero_all(void);
+#else
+static inline uint32_t
+iris_uc_read32(uint32_t off)
+{
+	uint32_t v = 0u;
+	if (g_iris.uc_region.kva != 0 && off <= g_iris.uc_region.size &&
+	    g_iris.uc_region.size - off >= sizeof(uint32_t)) {
+		memcpy(&v, (const uint8_t *)g_iris.uc_region.kva + off, sizeof(v));
+	}
+	return v;
+}
+
+static inline void
+iris_uc_write32(uint32_t off, uint32_t val)
+{
+	if (g_iris.uc_region.kva != 0 && off <= g_iris.uc_region.size &&
+	    g_iris.uc_region.size - off >= sizeof(uint32_t)) {
+		memcpy((uint8_t *)g_iris.uc_region.kva + off, &val, sizeof(val));
+	}
+}
+
+static inline void
+iris_uc_read_bytes(void *dst, uint32_t off, uint32_t len)
+{
+	if (dst != NULL && len > 0u && g_iris.uc_region.kva != 0 &&
+	    off <= g_iris.uc_region.size && len <= g_iris.uc_region.size - off) {
+		memcpy(dst, (const uint8_t *)g_iris.uc_region.kva + off, len);
+	}
+}
+
+static inline void
+iris_uc_write_bytes(uint32_t off, const void *src, uint32_t len)
+{
+	if (src != NULL && len > 0u && g_iris.uc_region.kva != 0 &&
+	    off <= g_iris.uc_region.size && len <= g_iris.uc_region.size - off) {
+		memcpy((uint8_t *)g_iris.uc_region.kva + off, src, len);
+	}
+}
+
+static inline void
+iris_uc_zero_all(void)
+{
+	if (g_iris.uc_region.kva != 0 && g_iris.uc_region.size > 0u) {
+		memset((void *)g_iris.uc_region.kva, 0, g_iris.uc_region.size);
+	}
+}
+
+static inline uint32_t
+iris_sfr_read32(uint32_t off)
+{
+	uint32_t v = 0u;
+	if (g_iris.sfr_region.kva != 0 && off <= g_iris.sfr_region.size &&
+	    g_iris.sfr_region.size - off >= sizeof(uint32_t)) {
+		memcpy(&v, (const uint8_t *)g_iris.sfr_region.kva + off, sizeof(v));
+	}
+	return v;
+}
+
+static inline void
+iris_sfr_write32(uint32_t off, uint32_t val)
+{
+	if (g_iris.sfr_region.kva != 0 && off <= g_iris.sfr_region.size &&
+	    g_iris.sfr_region.size - off >= sizeof(uint32_t)) {
+		memcpy((uint8_t *)g_iris.sfr_region.kva + off, &val, sizeof(val));
+	}
+}
+
+static inline void
+iris_sfr_read_bytes(void *dst, uint32_t off, uint32_t len)
+{
+	if (dst != NULL && len > 0u && g_iris.sfr_region.kva != 0 &&
+	    off <= g_iris.sfr_region.size && len <= g_iris.sfr_region.size - off) {
+		memcpy(dst, (const uint8_t *)g_iris.sfr_region.kva + off, len);
+	}
+}
+
+static inline void
+iris_sfr_zero_all(void)
+{
+	if (g_iris.sfr_region.kva != 0 && g_iris.sfr_region.size > 0u) {
+		memset((void *)g_iris.sfr_region.kva, 0, g_iris.sfr_region.size);
+	}
+}
+#endif
 
 bool iris_hfi_sys_init(void);
 int  iris_hfi_session_open(struct iris_session *s);
@@ -837,6 +943,7 @@ int  iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req
 int  iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_runtime_params *req);
 int  iris_hfi_session_flush(struct iris_session *s);
 int  iris_hfi_session_close(struct iris_session *s);
+void iris_hfi_force_reclaim_all_sessions(void);
 size_t iris_format_diag(char *buf, size_t cap);
 size_t iris_format_stats(char *buf, size_t cap);
 

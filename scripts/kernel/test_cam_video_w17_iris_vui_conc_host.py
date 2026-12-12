@@ -2122,8 +2122,8 @@ static OSStatus VTDecoderSessionCreatePixelBuffer(VTDecoderSessionRef s, VTDecod
 	}
 	struct mk_obj *pb = mk_new(MK_PB);
 	pb->y_stride = 256u; pb->uv_stride = 256u;
-	pb->y_buf = calloc(256u * 64u, 1u);
-	pb->uv_buf = calloc(256u * 32u, 1u);
+	pb->y_buf = calloc(256u * 128u, 1u);
+	pb->uv_buf = calloc(256u * 64u, 1u);
 	*out = pb;
 	return noErr;
 }
@@ -2279,7 +2279,7 @@ static size_t build_h264_sps_vui(uint8_t *out, bool full, bool has_cdesc, uint8_
 	bw_ue(&bw, 0u); bw_ue(&bw, 0u); /* poc_type=0 */
 	bw_ue(&bw, 4u); /* max_num_ref_frames */
 	bw_put(&bw, 0u, 1u);
-	bw_ue(&bw, 7u); bw_ue(&bw, 3u); /* 128x64 */
+	bw_ue(&bw, 7u); bw_ue(&bw, 7u); /* 128x128 */
 	bw_put(&bw, 1u, 1u); /* frame_mbs_only */
 	bw_put(&bw, 1u, 1u); /* direct_8x8 */
 	bw_put(&bw, 1u, 1u); bw_ue(&bw, 0u); bw_ue(&bw, 0u); bw_ue(&bw, 0u); bw_ue(&bw, 0u); /* crop */
@@ -2312,7 +2312,7 @@ static size_t build_hevc_sps_vui(uint8_t *out, uint8_t depth, bool full, bool ha
 	bw_put(&bw, 120u, 8u); /* level 4.0 */
 	bw_ue(&bw, 0u); /* sps_id */
 	bw_ue(&bw, 1u); /* chroma 4:2:0 */
-	bw_ue(&bw, 128u); bw_ue(&bw, 64u);
+	bw_ue(&bw, 128u); bw_ue(&bw, 128u);
 	bw_put(&bw, 0u, 1u); /* conformance_window */
 	bw_ue(&bw, (depth == 10u) ? 2u : 0u);
 	bw_ue(&bw, (depth == 10u) ? 2u : 0u);
@@ -2394,7 +2394,7 @@ static void check_dec_vui_only(CMVideoCodecType codec, uint8_t depth, bool full,
 	const void *ek[1] = { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms };
 	const void *ev[1] = { atoms };
 	CFDictionaryRef ext = CFDictionaryCreate(kCFAllocatorDefault, ek, ev, 1, NULL, NULL);
-	struct mk_obj fmt = { .kind = MK_FMT, .rc = 100000, .codec = codec, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)ext };
+	struct mk_obj fmt = { .kind = MK_FMT, .rc = 100000, .codec = codec, .dims = { 128, 128 }, .ext_dict = (struct mk_obj *)ext };
 
 	uint8_t idr_h264[] = { 0,0,0,4, 0x65,0x88,0x84,0x21 };
 	uint8_t idr_hevc[] = { 0,0,0,4, 0x26,0x01,0xaf,0x00 };
@@ -2509,10 +2509,10 @@ int main(void) {
 	CFDictionaryRef ext2 = CFDictionaryCreate(kCFAllocatorDefault, ek1, ev2, 1, NULL, NULL);
 	CFDictionaryRef exte = CFDictionaryCreate(kCFAllocatorDefault, ek1, eve, 1, NULL, NULL);
 
-	struct mk_obj f_ov = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)ext_ov };
-	struct mk_obj f1 = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)ext1 };
-	struct mk_obj f2 = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)ext2 };
-	struct mk_obj fe = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)exte };
+	struct mk_obj f_ov = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 }, .ext_dict = (struct mk_obj *)ext_ov };
+	struct mk_obj f1 = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 }, .ext_dict = (struct mk_obj *)ext1 };
+	struct mk_obj f2 = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 }, .ext_dict = (struct mk_obj *)ext2 };
+	struct mk_obj fe = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 }, .ext_dict = (struct mk_obj *)exte };
 
 	uint8_t idr[] = { 0,0,0,4, 0x26,0x01,0xaf,0x00 };
 	struct mk_obj blk = { .kind = MK_BLK, .rc = 100000, .bytes = idr, .len = sizeof(idr) };
@@ -2560,7 +2560,7 @@ int main(void) {
 
 	/* 4. Coolapk B-frame POLL/DRAIN non-NULL frame_ref + consecutive EIO slot teardown & 0-deadlock emit */
 	{
-		struct mk_obj fmt_b = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 } };
+		struct mk_obj fmt_b = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 } };
 		CFTypeRef d4 = NULL;
 		assert(iris_dec_create_instance(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &d4) == noErr);
 		assert(iris_dec_vt_start_session(d4, (VTDecoderSessionRef)0x400, &fmt_b) == noErr);
@@ -2596,7 +2596,7 @@ int main(void) {
 	}
 
 #ifdef W17_TSAN_STRESS
-	struct mk_obj fmt_t = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 } };
+	struct mk_obj fmt_t = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 128 } };
 	for (int r = 0; r < 6; r++) {
 		CFTypeRef d2 = NULL;
 		assert(iris_dec_create_instance(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &d2) == noErr);
