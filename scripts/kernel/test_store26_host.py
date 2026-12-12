@@ -256,6 +256,9 @@ def gate1_static_and_lf() -> None:
     assert "ak_addClientInfoHeader" in mtxt and "hook_ak_add_client_info_hdr" in mtxt
     assert "ak_addDeviceUDIDHeader" in mtxt and "hook_ak_add_device_udid_hdr" in mtxt
     assert "ak_addProvisioningUDIDHeader" in mtxt and "hook_ak_add_prov_udid_hdr" in mtxt
+    assert "_shouldProcessPushMessage:withAccount:" in mtxt and "hook_ak_should_process_push" in mtxt
+    assert "rw_ak_push_should_suppress_cmd" in mtxt and "RW_AK_PUSH_CMD_LOGIN_CODE" in mtxt
+    assert 'rw_apply_gsa_identity_to_mreq(mreq, nil, "ak_addDeviceUDID")' in mtxt
     assert "RW_AKD_GSA_DIAG_LOG_PATH" in mtxt and "rw_gsa_diag_append" in mtxt
     assert "AIASSession" in mtxt and "hook_aias_request_with_url" in mtxt
     assert "eraseAnisetteWithCompletion:" in mtxt and "hook_nat_erase" in mtxt
@@ -334,6 +337,8 @@ def gate1_static_and_lf() -> None:
     assert "annibale" not in aa_ptxt.lower()
     aptxt = ani_plist.read_text(encoding="utf-8")
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
+    assert "<key>EnablePressuredExit</key>\n\t<false/>" in aptxt
+    assert "<key>RunAtLoad</key>\n\t<false/>" in aptxt
     assert "<key>ThrottleInterval</key>\n\t<integer>1</integer>" in aptxt
     cm_plist = REPO / "userland/com.redwood.clashmgr.plist"
     assert cm_plist.is_file() and b"\r\n" not in cm_plist.read_bytes()
@@ -824,6 +829,8 @@ int main(void) {
     assert(rw_proc_wants_aa_hooks("Preferences") == true);
     assert(rw_proc_wants_aa_hooks("appleaccountd") == true);
     assert(rw_proc_wants_aa_hooks("accountsd") == true);
+    assert(rw_proc_wants_aa_hooks("ind") == true);
+    assert(rw_proc_wants_aa_hooks("familycircled") == true);
     assert(rw_proc_wants_aa_hooks("akd") == false);
     assert(rw_proc_wants_aa_hooks("AppStore") == false);
     assert(rw_proc_wants_aa_hooks("mobileactivationd") == false);
@@ -1349,6 +1356,8 @@ int main(void) {
     assert(rw_proc_wants_baa_hooks("Preferences") == true);
     assert(rw_proc_wants_baa_hooks("appleaccountd") == true);
     assert(rw_proc_wants_baa_hooks("accountsd") == true);
+    assert(rw_proc_wants_baa_hooks("ind") == true);
+    assert(rw_proc_wants_baa_hooks("familycircled") == true);
     assert(rw_proc_wants_baa_hooks("cloudd") == false);
     assert(rw_proc_wants_baa_hooks("installd") == false);
     assert(rw_proc_wants_baa_hooks("installcoordinationd") == false);
@@ -1359,6 +1368,8 @@ int main(void) {
 
     assert(rw_proc_wants_nac_signer_hooks("Preferences") == true);
     assert(rw_proc_wants_nac_signer_hooks("appleaccountd") == true);
+    assert(rw_proc_wants_nac_signer_hooks("ind") == true);
+    assert(rw_proc_wants_nac_signer_hooks("familycircled") == false);
     assert(rw_proc_wants_nac_signer_hooks("akd") == false);
     assert(rw_proc_wants_nac_signer_hooks("accountsd") == false);
     assert(rw_proc_wants_nac_signer_hooks("appstored") == false);
@@ -1381,6 +1392,22 @@ int main(void) {
     assert(rw_aa_should_skip_absinthe_ex(true, true, true) == false);
     assert(rw_aa_should_skip_absinthe_ex(false, true, false) == false);
     assert(rw_aa_should_skip_absinthe_ex(true, false, false) == false);
+
+    assert(rw_aa_absinthe_signer_should_skip_local("ind", true, true, false) == true);
+    assert(rw_aa_absinthe_signer_should_skip_local("ind", true, true, true) == false);
+    assert(rw_aa_absinthe_signer_should_skip_local("ind", false, true, false) == false);
+    assert(rw_aa_absinthe_signer_should_skip_local("ind", true, false, false) == false);
+    assert(rw_aa_absinthe_signer_should_skip_local("Preferences", true, true, false) == false);
+    assert(rw_aa_absinthe_signer_should_skip_local("appleaccountd", true, true, false) == false);
+    assert(rw_aa_absinthe_signer_should_skip_local(NULL, true, true, false) == false);
+
+    assert(rw_anisette_should_retry_connect(true, 0L, 0) == true);
+    assert(rw_anisette_should_retry_connect(true, 0L, 1) == true);
+    assert(rw_anisette_should_retry_connect(true, 0L, 2) == false);
+    assert(rw_anisette_should_retry_connect(true, 0L, -1) == false);
+    assert(rw_anisette_should_retry_connect(true, 503L, 0) == false);
+    assert(rw_anisette_should_retry_connect(true, 200L, 0) == false);
+    assert(rw_anisette_should_retry_connect(false, 0L, 0) == false);
 
     assert(rw_cache_is_fresh(1000LL, 1000LL, 5000LL) == true);
     assert(rw_cache_is_fresh(1000LL, 5999LL, 5000LL) == true);
@@ -1768,6 +1795,12 @@ int main(void) {
     assert(rw_hdr_is_redwood_internal(NULL) == false);
 
     assert(rw_anisette_reprov_cooldown_allow(1000LL, 0LL, 15000LL) == true);
+    assert(rw_ak_push_should_suppress_cmd(true, 100ULL) == true);
+    assert(rw_ak_push_should_suppress_cmd(false, 100ULL) == false);
+    assert(rw_ak_push_should_suppress_cmd(true, 300ULL) == false);
+    assert(rw_ak_push_should_suppress_cmd(true, 310ULL) == false);
+    assert(rw_ak_push_should_suppress_cmd(true, 0ULL) == false);
+    assert(rw_ak_push_should_suppress_cmd(true, 101ULL) == false);
     assert(rw_anisette_reprov_cooldown_allow(15999LL, 1000LL, 15000LL) == false);
     assert(rw_anisette_reprov_cooldown_allow(16000LL, 1000LL, 15000LL) == true);
     assert(rw_anisette_reprov_cooldown_allow(500LL, 1000LL, 15000LL) == true);
@@ -3598,6 +3631,8 @@ def gate3_pack_ast_check() -> None:
     assert "com.apple.protectedcloudstorage.protectedcloudkeysyncing" in srp.JETSAM_DAEMON_UPDATES
     assert "com.apple.ckdiscretionaryd" in srp.JETSAM_DAEMON_UPDATES
     assert "com.redwood.anisetted" in srp.JETSAM_DAEMON_UPDATES
+    assert srp.JETSAM_DAEMON_UPDATES["com.redwood.anisetted"]["EnablePressuredExit"] is False
+    assert srp.JETSAM_DAEMON_UPDATES["com.redwood.anisetted"]["JetsamPriority"] == 100
     assert "com.redwood.clashmgr" in srp.JETSAM_DAEMON_UPDATES
     sbd_raw = plistlib.dumps({
         "Label": "com.apple.SecureBackupDaemon",

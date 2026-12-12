@@ -155,7 +155,9 @@ rw_proc_wants_aa_hooks(const char *proc)
 	}
 	return strcmp(proc, "Preferences") == 0 ||
 	    strcmp(proc, "appleaccountd") == 0 ||
-	    strcmp(proc, "accountsd") == 0;
+	    strcmp(proc, "accountsd") == 0 ||
+	    strcmp(proc, "ind") == 0 ||
+	    strcmp(proc, "familycircled") == 0;
 }
 
 static inline bool
@@ -2145,7 +2147,9 @@ rw_proc_wants_baa_hooks(const char *proc)
 	return strcmp(proc, "akd") == 0 ||
 	       strcmp(proc, "Preferences") == 0 ||
 	       strcmp(proc, "appleaccountd") == 0 ||
-	       strcmp(proc, "accountsd") == 0;
+	       strcmp(proc, "accountsd") == 0 ||
+	       strcmp(proc, "ind") == 0 ||
+	       strcmp(proc, "familycircled") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -2155,7 +2159,8 @@ rw_proc_wants_nac_signer_hooks(const char *proc)
 		return false;
 	}
 	return strcmp(proc, "Preferences") == 0 ||
-	       strcmp(proc, "appleaccountd") == 0;
+	       strcmp(proc, "appleaccountd") == 0 ||
+	       strcmp(proc, "ind") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -2198,6 +2203,33 @@ rw_aa_should_skip_absinthe_ex(bool anisette_enabled, bool has_completion, bool n
 		return false;
 	}
 	return rw_aa_should_skip_absinthe(anisette_enabled, has_completion);
+}
+
+/*
+ * 23G90 ind directly invokes -[AAAbsintheSigner signatureForData:completion:]
+ * behind a semaphore (0x10001eba4..0x10001ed9c) instead of going through
+ * AAURLSessionContext, and cleanly skips attaching an Absinthe header when
+ * sig == nil (0x10001ed68: cbz x1, 0x10001ed9c). When no loopback NAC bridge
+ * is active, short-circuiting local Absinthe in ind avoids in-process NAC
+ * _KxmB0CKvgWt -42184 / AAError -4403 errors.
+ */
+static inline __attribute__((unused)) bool
+rw_aa_absinthe_signer_should_skip_local(
+    const char *proc,
+    bool anisette_enabled,
+    bool has_completion,
+    bool nac_bridge_active)
+{
+	if (proc == NULL || strcmp(proc, "ind") != 0) {
+		return false;
+	}
+	return rw_aa_should_skip_absinthe_ex(anisette_enabled, has_completion, nac_bridge_active);
+}
+
+static inline __attribute__((unused)) bool
+rw_anisette_should_retry_connect(bool is_loopback, long status, int attempt)
+{
+	return is_loopback && status == 0L && attempt >= 0 && attempt < 2;
 }
 
 static inline __attribute__((unused)) bool
@@ -3015,6 +3047,14 @@ rw_gsa_format_safe_path(const char *url, char *out, size_t cap)
 		p++;
 	}
 	out[n] = '\0';
+}
+
+#define RW_AK_PUSH_CMD_LOGIN_CODE 100ULL /* 0x64: AKPushMessageCommandShowLoginCode -> ADIGenerateOTPCode */
+
+static inline __attribute__((unused)) bool
+rw_ak_push_should_suppress_cmd(bool anisette_enabled, uint64_t cmd)
+{
+	return anisette_enabled && cmd == RW_AK_PUSH_CMD_LOGIN_CODE;
 }
 
 static inline __attribute__((unused)) bool
@@ -6155,8 +6195,17 @@ rw_fetch_anisette_headers_ex(bool include_gsa_meta)
 	[req setValue:@"RedwoodAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
 	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
+	bool is_loopback = rw_anisette_is_loopback_url(urlStr.UTF8String);
 	long status = 0;
-	NSData *respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+	NSData *respData = nil;
+	for (int attempt = 0; ; attempt++) {
+		status = 0;
+		respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+		if (!rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
+			break;
+		}
+		usleep(150000);
+	}
 	t_in_anisette_fetch--;
 
 	if (status == 0 || status == 503) {
@@ -7415,8 +7464,17 @@ rw_fetch_store_amd_headers(void)
 	[req setValue:@"RedwoodAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
 	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
+	bool is_loopback = rw_anisette_is_loopback_url(baseStr.UTF8String);
 	long status = 0;
-	NSData *respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+	NSData *respData = nil;
+	for (int attempt = 0; ; attempt++) {
+		status = 0;
+		respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+		if (!rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
+			break;
+		}
+		usleep(150000);
+	}
 	t_in_anisette_fetch--;
 
 	if (status == 0 || status == 503) {
@@ -8307,11 +8365,7 @@ hook_ak_add_device_udid_hdr(id self, SEL _cmd)
 		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
 		NSString *reqUrlStr = mreq.URL.absoluteString;
 		if (reqUrlStr != nil && rw_url_is_gsa_host(reqUrlStr.UTF8String)) {
-			NSString *gsaDevId = nil;
-			if (rw_get_cached_gsa_identity(NULL, &gsaDevId, NULL) && gsaDevId.length > 0) {
-				[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Mme-Device-Id"];
-				rw_gsa_diag_append("ak_addDeviceUDID", reqUrlStr.UTF8String, NULL, 0, 1);
-			}
+			rw_apply_gsa_identity_to_mreq(mreq, nil, "ak_addDeviceUDID");
 		}
 	}
 }
@@ -8537,6 +8591,39 @@ hook_ak_public_aps_token(id self, SEL _cmd)
 		    has_conn ? 1 : 0);
 	}
 	return nil;
+}
+
+/*
+ * akd: -[AKAppleIDPushHelperService _shouldProcessPushMessage:withAccount:] (0x1001976ec).
+ * With native standalone APNs active on non-SEP hardware, Apple delivers 2FA login-code push
+ * notifications (command == 0x64 / 100) to this device. Approving the prompt calls
+ * +[AKAppleIDCodeGenerator generateLoginCode:] -> com.apple.adid (ADIGenerateOTPCode), which
+ * always fails -45017 -> AKAnisetteError -8004 ("Unable to generate verification code").
+ * Suppress ONLY command == 100 via Apple's native gate so FollowUp/device-list/PCS/circle
+ * pushes pass through untouched while 2FA approval cleanly stays on real trusted devices/SMS.
+ */
+static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
+static uint32_t g_ak_push_suppress_log_cnt = 0;
+
+static BOOL
+hook_ak_should_process_push(id self, SEL _cmd, id message, id account)
+{
+	if (g_is_akd && message != nil) {
+		SEL cmd_sel = sel_registerName("command");
+		if ([message respondsToSelector:cmd_sel]) {
+			uint64_t cmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, cmd_sel);
+			if (rw_ak_push_should_suppress_cmd(rw_anisette_configured_url() != nil, cmd)) {
+				if (__atomic_fetch_add(&g_ak_push_suppress_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("redwood_store[akd]: suppress 2FA login-code push cmd=%llu (non-SEP adid unavailable)\n",
+					    (unsigned long long)cmd);
+				}
+				rw_gsa_diag_append("push_suppress", "akd/push/login_code", "none", 0, 1);
+				return NO;
+			}
+		}
+	}
+	BOOL (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_ak_should_process_push, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, message, account) : NO;
 }
 
 /*
@@ -8923,6 +9010,19 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 		return;
 	}
 
+	if (rw_aa_absinthe_signer_should_skip_local(g_proc, rw_anisette_configured_url() != nil,
+	        completion != nil, conf.bridge_enabled)) {
+		if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("redwood_store[%s]: AAAbsintheSigner skip local Absinthe (in_len=%zu)\n",
+			    g_proc, in_len);
+		}
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil, nil);
+		});
+		return;
+	}
+
 	if (diag && completion != nil && orig_fn != NULL) {
 		void (^orig_cb)(NSData *, NSError *) = [completion copy];
 		orig_fn(self, _cmd, data, ^(NSData *sigOut, NSError *errOut) {
@@ -9008,11 +9108,19 @@ install_anisette_hooks(void)
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
+		int pcnt = 0;
 		if (rw_hook_method("AKAppleIDPushHelperService", "_publicAPSToken",
 		        false, (IMP)hook_ak_public_aps_token, (IMP *)&orig_ak_public_aps_token)) {
-			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+			pcnt++;
+		}
+		if (rw_hook_method("AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:",
+		        false, (IMP)hook_ak_should_process_push, (IMP *)&orig_ak_should_process_push)) {
+			pcnt++;
+		}
+		if (pcnt > 0) {
+			rw_record_boot_hooks(RW_GRP_AK_APS, pcnt);
 			if (g_store_verbose) {
-				rw_log("redwood_store[akd]: AKAppleIDPushHelperService _publicAPSToken fast-nil guard armed\n");
+				rw_log("redwood_store[akd]: AKAppleIDPushHelperService hooks armed (%d)\n", pcnt);
 			}
 		}
 	}

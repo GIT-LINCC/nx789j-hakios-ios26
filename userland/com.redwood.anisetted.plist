@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>EnablePressuredExit</key>
-	<true/>
+	<false/>
 	<key>ExitTimeOut</key>
 	<integer>3</integer>
 	<key>JetsamProperties</key>
@@ -15,7 +15,7 @@
 		<key>JetsamMemoryLimit</key>
 		<integer>48</integer>
 		<key>JetsamPriority</key>
-		<integer>80</integer>
+		<integer>100</integer>
 	</dict>
 	<key>KeepAlive</key>
 	<dict>

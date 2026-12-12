@@ -458,12 +458,13 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ThreadLimit": 64,
         "EnablePressuredExit": False,
     },
-    # v47: opt-in on-device clean-room MIT apple-auth loopback Anisette daemon (127.0.0.1:6969, ~4 MiB RSS)
+    # v47/v76: opt-in on-device clean-room MIT apple-auth loopback Anisette daemon (127.0.0.1:6969, ~4 MiB RSS)
+    # Keep EnablePressuredExit=False so launchd never SIGKILL-respawn loops it and drops :6969 -> akd -8025.
     "com.redwood.anisetted": {
         "ActiveSoftMemoryLimit": 48,
         "InactiveHardMemoryLimit": 32,
-        "JetsamPriority": 80,
-        "EnablePressuredExit": True,
+        "JetsamPriority": 100,
+        "EnablePressuredExit": False,
     },
     # v54: opt-in PathState-gated loopback Clash/Mihomo manager (127.0.0.1:9091, 0 procs if not installed)
     "com.redwood.clashmgr": {
