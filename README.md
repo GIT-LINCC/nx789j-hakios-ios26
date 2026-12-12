@@ -10,9 +10,9 @@
 
 ---
 
-## 一、版本与主分支进展（`main`: `v76` / 最新 Release: `v58-wave53`）
+## 一、版本与主分支进展（`main` & 最新 Release: `v76`）
 
-当前主分支（`main`）已推进至 **`v76`**（`2026-12-13`，最新已发布预编译 Release 镜像仍为 **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**）。近期主要更新如下：
+当前主分支（`main`）与最新正式预编译 Release 均为 **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)**（`2026-12-13`）。近期主要更新如下：
 
 - **免 SEP iCloud / AuthKit / `cloudd` 全链路身份对齐（`fd5d0bb`–`9771b89`）**：补齐 GSA `GsService2` / 4-tuple 与 `23G90` Anisette daemon 方法、阻止同步 MID 轮转、修复 2FA `-8004` 推送与 `redwood_anisetted` Jetsam 内存上限、打通 `accountsd` `AAAbsintheSigner` NAC 桥并严格对齐 `*.icloud.com` 与 `cloudd` 下游 ADI/GSA 令牌，实现脱离虚拟机的 iCloud 存储空间、备忘录同步与独立 APNs 推送（详见 [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)）。
 - **HFS+ 原生 FPFS / iCloud 云盘与全量 MTP 文件浏览（`v74–v76`）**：
@@ -84,9 +84,9 @@
 本节所有刷机命令均为**单行跨平台命令**（Windows PowerShell / CMD、macOS 与 Linux 通用，**无任何本机盘符硬编码**），脚本自动探测唯一连接的 ADB 设备（多设备时附加 `--serial <设备序列号>` 或设置环境变量 `ADB_SERIAL`）。
 
 > **开始前请知悉分工**：
-> - **[GitHub 正式版 Release (`v58-wave53`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)** 为最新预编译启动/字体镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），免去从头编译 UEFI、XNU、GPU2、相机与基带栈的过程；历史版本可见 [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40) / [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34) / [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)；
+> - **[GitHub 正式版 Release (`v76`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** 为最新预编译启动/字体镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），免去从头编译 UEFI、XNU、GPU2、相机与基带栈的过程；历史版本可见 [`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53) / [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40) / [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34) / [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)；
 > - **`7.72 GiB` 的 APFS 系统卷 `system-full-t119.apfs` 不随 Release 分发**，需使用合法自备的 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 在 Linux / WSL2 中按第六节组装生成（并放入 `./release/`），再通过本节脚本安全刷入。
-> - **老用户增量升级（从 `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v58-wave53-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据、iCloud/APNs 凭证与越狱环境）。
+> - **老用户增量升级（从 `v58-wave53` / `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v76-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据、iCloud/APNs 凭证与越狱环境）。
 
 ### 第 0 步：准备软硬件环境
 
@@ -105,20 +105,20 @@
 
 ### 第 1 步：下载 Release 启动/字体镜像，并准备 `system-full-t119.apfs`
 
-前往 **[Releases (`v58-wave53`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
+前往 **[Releases (`v76`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
 
 | Release 文件名 | 大小 | 用途 |
 | :--- | :---: | :--- |
-| `v58-wave53-boot-images.zip` | `51.26 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v58-wave53` 启动镜像，`1e693128...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `v76-boot-images.zip` | `51.40 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v76` 启动镜像，`22df2c5f...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与旧版一致，升级无需重刷） |
 | `SHA256SUMS.txt` | `< 1 KiB` | 上述全部 Release 文件的 SHA-256 校验清单 |
 
-使用 GitHub CLI 拉取并解压启动镜像到 `./release/v58-wave53/`（或浏览器手动下载并解压）：
+使用 GitHub CLI 拉取并解压启动镜像到 `./release/v76/`（或浏览器手动下载并解压）：
 
 ```bash
 mkdir release
-gh release download v58-wave53 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/v58-wave53-boot-images.zip ./release/v58-wave53
+gh release download v76 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v76-boot-images.zip ./release/v76
 ```
 
 随后按第六节在 Linux / WSL2 中基于 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 构建出 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256`，一并放入 `./release/` 目录。
@@ -188,7 +188,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### 第 5 步：刷入 Slot A 启动镜像并单次试启进入 iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave53 --backup-dir ./work/backup --run-dir ./work/run-v58-wave53
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v76 --backup-dir ./work/backup --run-dir ./work/run-v76
 ```
 > 若之前在 Slot A 刷过其他测试版 `vendor_boot_a`，可追加 `--allow-any-prior-a`（仍会严格校验 Slot B 原厂黄金基线）。
 
@@ -224,7 +224,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave53 --backu
    - **开机失败 / 卡死**：强制长按电源键重启即会自动回退至原厂 **Android `_b`**。
    - **一键恢复原厂 Slot A**（在 Android `_b` 中执行）：
      ```bash
-     python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave53 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
+     python scripts/host/run_stage1_trial.py --trial-dir ./release/v76 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
      ```
    - **越狱插件引发桌面循环崩溃（Safe Mode）**：执行 `python scripts/host/hot.py run /var/jb/bin/sh -c "touch /var/jb/.tweaks_disabled"` 后 `python scripts/host/hot.py respring`，即可禁用全部第三方插件进入安全模式并在 Sileo 中卸载问题插件。
 

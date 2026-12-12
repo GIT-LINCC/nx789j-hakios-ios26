@@ -10,9 +10,9 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 ---
 
-## 1. Status & Main Branch Progress (`main`: `v76` / Latest Release: `v58-wave53`)
+## 1. Status & Main Branch Progress (`main` & Latest Release: `v76`)
 
-The `main` branch is now at **`v76`** (`2026-12-13`; latest published pre-built Release assets remain **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**). Recent highlights:
+Both `main` and the latest published pre-built Release are now at **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** (`2026-12-13`). Recent highlights:
 
 - **Full Non-SEP iCloud / AuthKit / `cloudd` Identity Alignment (`fd5d0bb`–`9771b89`)**: Aligned GSA `GsService2` / 4-tuple headers and missing `23G90` Anisette daemon methods, stopped sync MID rotation, fixed 2FA `-8004` push and `redwood_anisetted` Jetsam limits, enabled the `accountsd` `AAAbsintheSigner` NAC bridge, and aligned downstream `*.icloud.com` + `cloudd` ADI/GSA tokens for standalone iCloud Storage, Notes sync, and APNs push without a macOS VM (see [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)).
 - **Native HFS+ FPFS / iCloud Drive & Full MTP Root (`v74–v76`)**:
@@ -84,9 +84,9 @@ All iOS 26 data stays inside `LUN 0 /dev/block/sda13` (`unixnu`, exact size `32.
 All flashing commands below are **single-line, cross-platform commands** (work identically on Windows PowerShell / CMD, macOS, and Linux — **no hardcoded drive letters or machine-specific hashes**). Every host script auto-detects the connected ADB device (pass `--serial <ID>` or set `ADB_SERIAL` if multiple devices are attached).
 
 > **What Release Provides vs. What You Build**:
-> - **[GitHub Formal Release (`v58-wave53`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)** is the latest pre-built Release (`boot.img`, `vendor_boot.img`, and `hkfont01.bin`), saving you from compiling UEFI, XNU, GPU2, camera, and baseband stacks from scratch (earlier releases: [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40), [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34), [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta));
+> - **[GitHub Formal Release (`v76`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** is the latest pre-built Release (`boot.img`, `vendor_boot.img`, and `hkfont01.bin`), saving you from compiling UEFI, XNU, GPU2, camera, and baseband stacks from scratch (earlier releases: [`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53), [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40), [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34), [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta));
 > - The **`7.72 GiB` APFS root filesystem (`system-full-t119.apfs`) is NOT hosted on GitHub Releases** — build it locally in Linux/WSL2 from your own legally obtained **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place it into `./release/`.
-> - **Upgrading from `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`**: `boot.img`, `hkfont01.bin`, and `system-full-t119.apfs` are unchanged; just download and extract `v58-wave53-boot-images.zip` and run Step 5 (preserving all `/private/var` data, iCloud/APNs credentials, and jailbreak packages).
+> - **Upgrading from `v58-wave53` / `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`**: `boot.img`, `hkfont01.bin`, and `system-full-t119.apfs` are unchanged; just download and extract `v76-boot-images.zip` and run Step 5 (preserving all `/private/var` data, iCloud/APNs credentials, and jailbreak packages).
 
 ### Step 0: Prerequisites
 
@@ -105,20 +105,20 @@ All flashing commands below are **single-line, cross-platform commands** (work i
 
 ### Step 1: Download Release Boot/Font Assets & Place `system-full-t119.apfs`
 
-Download all assets from **[Releases (`v58-wave53`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)** into `./release/`:
+Download all assets from **[Releases (`v76`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** into `./release/`:
 
 | Asset | Size | Purpose |
 | :--- | :---: | :--- |
-| `v58-wave53-boot-images.zip` | `51.26 MiB` | Contains `boot.img` (UEFI, `8cef9672...`), `vendor_boot.img` (`v58-wave53` boot image, `1e693128...`), and `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `v76-boot-images.zip` | `51.40 MiB` | Contains `boot.img` (UEFI, `8cef9672...`), `vendor_boot.img` (`v76` boot image, `22df2c5f...`), and `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK font bundle (flashed at `unixnu @ 20 GiB`, unchanged from previous releases) |
 | `SHA256SUMS.txt` | `< 1 KiB` | Complete SHA-256 manifest for the Release assets above |
 
-Download via `gh` CLI (or browser) and unpack the boot images into `./release/v58-wave53/`:
+Download via `gh` CLI (or browser) and unpack the boot images into `./release/v76/`:
 
 ```bash
 mkdir release
-gh release download v58-wave53 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/v58-wave53-boot-images.zip ./release/v58-wave53
+gh release download v76 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v76-boot-images.zip ./release/v76
 ```
 
 Then build `system-full-t119.apfs` + `system-full-t119.apfs.sha256` locally from your own **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place them into `./release/`.
@@ -184,7 +184,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### Step 5: Flash Slot A Boot Images & Single-Trial Cold Boot into iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave53 --backup-dir ./work/backup --run-dir ./work/run-v58-wave53
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v76 --backup-dir ./work/backup --run-dir ./work/run-v76
 ```
 > If Slot A already contains an earlier test build of `vendor_boot_a`, append `--allow-any-prior-a` (Slot B golden stock verification remains strictly enforced).
 
@@ -217,7 +217,7 @@ The script verifies Slot B against `./work/backup/`, writes `boot_a` + `vendor_b
    - **Boot Failure / Hang**: Force-reboot with the power key — single-trial GPT `retries=1` automatically returns to stock **Android `_b`**.
    - **One-Command Restore of Stock Slot A** (from Android `_b`):
      ```bash
-     python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave53 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
+     python scripts/host/run_stage1_trial.py --trial-dir ./release/v76 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
      ```
    - **Jailbreak Tweak Boot Loop (Safe Mode)**: Run `python scripts/host/hot.py run /var/jb/bin/sh -c "touch /var/jb/.tweaks_disabled"` followed by `python scripts/host/hot.py respring` to disable all `/var/jb` tweaks and remove the offending package in Sileo.
 
