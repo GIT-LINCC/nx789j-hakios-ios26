@@ -260,6 +260,8 @@ def gate1_static_and_lf() -> None:
     assert "rw_ak_push_should_suppress_cmd" in mtxt and "RW_AK_PUSH_CMD_LOGIN_CODE" in mtxt
     assert 'rw_apply_gsa_identity_to_mreq(mreq, nil, "ak_addDeviceUDID")' in mtxt
     assert "RW_AKD_GSA_DIAG_LOG_PATH" in mtxt and "rw_gsa_diag_append" in mtxt
+    assert "rw_aa_login_safe_endpoint" in mtxt and "rw_aa_login_diag_append" in mtxt
+    assert "AALoginAccountResponse" in mtxt and "_parseResponse:responseBody:" in mtxt and "hook_aa_login_acct_parse" in mtxt
     assert "AIASSession" in mtxt and "hook_aias_request_with_url" in mtxt
     assert "eraseAnisetteWithCompletion:" in mtxt and "hook_nat_erase" in mtxt
     assert "eraseAnisetteForDevice:completion:" in mtxt and "hook_svc_erase_dev" in mtxt
@@ -1368,12 +1370,21 @@ int main(void) {
 
     assert(rw_proc_wants_nac_signer_hooks("Preferences") == true);
     assert(rw_proc_wants_nac_signer_hooks("appleaccountd") == true);
+    assert(rw_proc_wants_nac_signer_hooks("accountsd") == true);
     assert(rw_proc_wants_nac_signer_hooks("ind") == true);
     assert(rw_proc_wants_nac_signer_hooks("familycircled") == false);
     assert(rw_proc_wants_nac_signer_hooks("akd") == false);
-    assert(rw_proc_wants_nac_signer_hooks("accountsd") == false);
     assert(rw_proc_wants_nac_signer_hooks("appstored") == false);
     assert(rw_proc_wants_nac_signer_hooks(NULL) == false);
+
+    assert(strcmp(rw_aa_login_safe_endpoint("https://setup.icloud.com/setup/signin/v2/login"), "signin_v2_login") == 0);
+    assert(strcmp(rw_aa_login_safe_endpoint("https://SETUP.ICLOUD.COM/setup/signin/v2/login?x=1"), "signin_v2_login") == 0);
+    assert(strcmp(rw_aa_login_safe_endpoint("https://setup.icloud.com/setup/iosbuddy/loginDelegates"), "loginDelegates") == 0);
+    assert(strcmp(rw_aa_login_safe_endpoint("https://setup.icloud.com/setup/register/user@example.com/UDID123"), "register") == 0);
+    assert(strcmp(rw_aa_login_safe_endpoint("https://setup.icloud.com/setup/signin/v2/login_evil"), "other") == 0);
+    assert(strcmp(rw_aa_login_safe_endpoint("https://evil.example/setup/signin/v2/login"), "other") == 0);
+    assert(strcmp(rw_aa_login_safe_endpoint(""), "none") == 0);
+    assert(strcmp(rw_aa_login_safe_endpoint(NULL), "none") == 0);
 
     assert(rw_baa_should_exclude(true, true) == true);
     assert(rw_baa_should_exclude(true, false) == false);

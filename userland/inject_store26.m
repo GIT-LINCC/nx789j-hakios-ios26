@@ -2160,6 +2160,7 @@ rw_proc_wants_nac_signer_hooks(const char *proc)
 	}
 	return strcmp(proc, "Preferences") == 0 ||
 	       strcmp(proc, "appleaccountd") == 0 ||
+	       strcmp(proc, "accountsd") == 0 ||
 	       strcmp(proc, "ind") == 0;
 }
 
@@ -3047,6 +3048,35 @@ rw_gsa_format_safe_path(const char *url, char *out, size_t cap)
 		p++;
 	}
 	out[n] = '\0';
+}
+
+static inline __attribute__((unused)) const char *
+rw_aa_login_safe_endpoint(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return "none";
+	}
+	static const char k_pfx[] = "https://setup.icloud.com/";
+	const size_t plen = sizeof(k_pfx) - 1u;
+	for (size_t i = 0u; i < plen; i++) {
+		if (url[i] == '\0' ||
+		    rw_dd_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) {
+			return "other";
+		}
+	}
+	const char *path = url + plen;
+	if (strncmp(path, "setup/signin/v2/login", 21u) == 0 &&
+	    (path[21] == '\0' || path[21] == '?' || path[21] == '/')) {
+		return "signin_v2_login";
+	}
+	if (strncmp(path, "setup/iosbuddy/loginDelegates", 29u) == 0 &&
+	    (path[29] == '\0' || path[29] == '?' || path[29] == '/')) {
+		return "loginDelegates";
+	}
+	if (strncmp(path, "setup/register/", 15u) == 0) {
+		return "register";
+	}
+	return "other";
 }
 
 #define RW_AK_PUSH_CMD_LOGIN_CODE 100ULL /* 0x64: AKPushMessageCommandShowLoginCode -> ADIGenerateOTPCode */
@@ -8154,7 +8184,7 @@ static void
 rw_gsa_diag_append(const char *hook_name, const char *url_cstr, const char *op_cstr,
     int has_cpd, int aligned)
 {
-	if (!(g_is_akd || g_is_preferences || g_is_appleaccountd)) {
+	if (!(g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd)) {
 		return;
 	}
 	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= 240u) {
@@ -8167,6 +8197,37 @@ rw_gsa_diag_append(const char *hook_name, const char *url_cstr, const char *op_c
 	    g_proc, hook_name != NULL ? hook_name : "gsa",
 	    spath[0] != '\0' ? spath : "none",
 	    rw_gsa_safe_op_name(op_cstr), has_cpd, aligned);
+	if (n <= 0) {
+		return;
+	}
+	size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
+	pthread_mutex_lock(&g_gsa_diag_mu);
+	int fd = rw_open_retry(RW_AKD_GSA_DIAG_LOG_PATH,
+	    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < RW_AKD_GSA_DIAG_MAX_BYTES) {
+			ssize_t wr = write(fd, line, wlen);
+			(void)wr;
+		}
+		close(fd);
+	}
+	pthread_mutex_unlock(&g_gsa_diag_mu);
+}
+
+static void
+rw_aa_login_diag_append(const char *tag, const char *ep, long http_st, long plist_st, int nac_flag)
+{
+	if (!rw_proc_wants_nac_signer_hooks(g_proc)) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= 240u) {
+		return;
+	}
+	char line[256];
+	int n = snprintf(line, sizeof(line), "[%s] %s ep=%s http=%ld status=%ld nac=%d\n",
+	    g_proc, tag != NULL ? tag : "aa_login",
+	    ep != NULL ? ep : "none", http_st, plist_st, nac_flag);
 	if (n <= 0) {
 		return;
 	}
@@ -8988,6 +9049,8 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 				NSData *outSig = rw_nac_bridge_sign(&confCopy, bodyCopy);
 				if (outSig != nil) {
 					rw_cb_ok(&g_nac_cb_mu, &g_nac_cb);
+					rw_aa_login_diag_append("AAAbsintheBridge", "absinthe_sign",
+					    1L, (long)in_len, (int)outSig.length);
 					if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
 						rw_log("redwood_store[%s]: AAAbsintheSigner bridge OK (in_len=%zu out_len=%lu)\n",
 						    g_proc, in_len, (unsigned long)outSig.length);
@@ -8996,6 +9059,8 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 					return;
 				}
 				rw_cb_fail(&g_nac_cb_mu, &g_nac_cb, 2000LL, 15000LL);
+				rw_aa_login_diag_append("AAAbsintheBridge", "absinthe_sign",
+				    0L, (long)in_len, 0);
 				if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
 					rw_log("redwood_store[%s]: AAAbsintheSigner bridge unavailable/timeout -> orig fallback (in_len=%zu)\n",
 					    g_proc, in_len);
@@ -9082,6 +9147,49 @@ hook_aa_absinthe_hdrs(id self, SEL _cmd, id data, id flowID, void (^completion)(
 	}
 }
 
+/*
+ * Zero-PII observer for 23G90 -[AALoginAccountResponse _parseResponse:responseBody:]
+ * (0x1b94f95fc: (NSInteger httpStatus, NSDictionary *responseBody) -> void).
+ * Records only allowlisted endpoint label, HTTP status, numeric plist status, and
+ * whether loopback NAC bridge is configured; never reads or logs credentials/PII.
+ */
+static void (*orig_aa_login_acct_parse)(id, SEL, NSInteger, id);
+static void
+hook_aa_login_acct_parse(id self, SEL _cmd, NSInteger httpStatus, id responseBody)
+{
+	void (*orig_fn)(id, SEL, NSInteger, id) =
+	    __atomic_load_n(&orig_aa_login_acct_parse, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, httpStatus, responseBody);
+	}
+	if (!rw_proc_wants_nac_signer_hooks(g_proc) || self == nil) {
+		return;
+	}
+	const char *ep = "signin_v2_login";
+	SEL hrSel = sel_registerName("httpResponse");
+	if ([self respondsToSelector:hrSel]) {
+		id hrObj = ((id (*)(id, SEL))objc_msgSend)(self, hrSel);
+		if ([hrObj isKindOfClass:[NSHTTPURLResponse class]]) {
+			NSString *u = [(NSHTTPURLResponse *)hrObj URL].absoluteString;
+			if (u != nil && u.UTF8String != NULL) {
+				ep = rw_aa_login_safe_endpoint(u.UTF8String);
+			}
+		}
+	}
+	long plistSt = -9999L;
+	SEL stSel = sel_registerName("status");
+	if ([self respondsToSelector:stSel]) {
+		id stObj = ((id (*)(id, SEL))objc_msgSend)(self, stSel);
+		if ([stObj respondsToSelector:@selector(integerValue)]) {
+			plistSt = (long)[stObj integerValue];
+		}
+	}
+	rw_nac_signer_conf_t nac_conf;
+	rw_read_cached_nac_conf(&nac_conf);
+	rw_aa_login_diag_append("AALoginAccountResp", ep, (long)httpStatus, plistSt,
+	    nac_conf.bridge_enabled ? 1 : 0);
+}
+
 static volatile int g_passd_all_done = 0;
 static volatile int g_pref_all_done = 0;
 static volatile int g_akd_all_done = 0;
@@ -9105,6 +9213,7 @@ install_anisette_hooks(void)
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_nac = false;
+	static bool done_aa_login_diag = false;
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
@@ -9204,6 +9313,13 @@ install_anisette_hooks(void)
 				if (g_store_verbose) {
 					rw_log("redwood_store[%s]: AAAbsintheSigner diag+optional loopback bridge armed\n", g_proc);
 				}
+			}
+		}
+		if (!done_aa_login_diag && objc_getClass("AALoginAccountResponse") != Nil) {
+			done_aa_login_diag = true;
+			if (rw_hook_method("AALoginAccountResponse", "_parseResponse:responseBody:",
+			        false, (IMP)hook_aa_login_acct_parse, (IMP *)&orig_aa_login_acct_parse)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
 			}
 		}
 	}
@@ -9383,7 +9499,8 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_nac && done_baa_dev && done_apc && done_req_ani) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_nac && done_aa_login_diag &&
+	    done_baa_dev && done_apc && done_req_ani) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_ak_aps_str && done_baa_dev && done_baa_signer && done_baa_data &&
