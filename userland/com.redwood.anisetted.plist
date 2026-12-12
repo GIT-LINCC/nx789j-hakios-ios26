@@ -40,7 +40,7 @@
 	<key>StandardOutPath</key>
 	<string>/private/var/anisetted.log</string>
 	<key>ThrottleInterval</key>
-	<integer>10</integer>
+	<integer>1</integer>
 	<key>UserName</key>
 	<string>root</string>
 </dict>

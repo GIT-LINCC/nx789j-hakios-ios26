@@ -243,6 +243,19 @@ def gate1_static_and_lf() -> None:
     assert '"APSKeychainClientIdentityProvider"' in mtxt
     assert '"_copyClientIdentityFromKeychain:"' in mtxt and '"hasUnderlyingIdentityChanged"' in mtxt
     assert "rw_apsd_secure_zero" in mtxt
+    # GSA GsService2 identity alignment & missing AKAnisetteProvisioningDaemonProtocol hooks
+    assert 'strcmp(base, "AppleIDAuthSupport") == 0' in mtxt
+    assert "rw_url_is_gsa_grandslam" in mtxt and "rw_gsa_prov_headers_valid" in mtxt
+    assert "rw_hdr_is_redwood_internal" in mtxt and "rw_anisette_reprov_cooldown_allow" in mtxt
+    assert "rw_fetch_anisette_headers_ex" in mtxt and "rw_trigger_anisette_reprovision" in mtxt
+    assert "X-Redwood-GSA-Client-Info" in mtxt and "X-Redwood-GSA-Device-Id" in mtxt
+    assert "AIASSession" in mtxt and "hook_aias_request_with_url" in mtxt
+    assert "eraseAnisetteWithCompletion:" in mtxt and "hook_nat_erase" in mtxt
+    assert "eraseAnisetteForDevice:completion:" in mtxt and "hook_svc_erase_dev" in mtxt
+    assert "resetDeviceIdentityWithCompletion:" in mtxt and "hook_svc_reset_id" in mtxt and "hook_apc_reset_id" in mtxt
+    assert "setTimeAdjustmentWithServerTime:completion:" in mtxt and "hook_svc_set_time_adj" in mtxt and "hook_apc_set_time_adj" in mtxt
+    assert "refreshBAADeviceTokenWithCompletion:" in mtxt and "hook_svc_refresh_baa" in mtxt and "hook_apc_refresh_baa" in mtxt
+    assert "eraseWithCompletion:" in mtxt and "hook_apc_erase_comp" in mtxt
     settings_py = REPO / "scripts/userland/build_settings_fix_t113.py"
     assert settings_py.is_file() and b"\r\n" not in settings_py.read_bytes()
     st113 = settings_py.read_text(encoding="utf-8")
@@ -294,6 +307,7 @@ def gate1_static_and_lf() -> None:
     assert "rw_safe_nsstr" in amtxt and "rw_json_escape" in amtxt and "rw_set_socket_flags" in amtxt
     assert "rw_ani_backoff_is_open" in amtxt and "rw_ani_backoff_on_failure" in amtxt and "rw_ani_backoff_on_success" in amtxt
     assert "gsa_backoff" in amtxt and "store_backoff" in amtxt and "until_ms" in amtxt
+    assert "X-Redwood-GSA-Client-Info" in amtxt and "X-Redwood-GSA-Device-Id" in amtxt
     assert "annibale" not in amtxt.lower()
     fpdec_h = REPO / "userland/redwood_fpdec.h"
     fpdec_c = REPO / "userland/redwood_fpdec.c"
@@ -307,6 +321,7 @@ def gate1_static_and_lf() -> None:
     assert "annibale" not in aa_ptxt.lower()
     aptxt = ani_plist.read_text(encoding="utf-8")
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
+    assert "<key>ThrottleInterval</key>\n\t<integer>1</integer>" in aptxt
     cm_plist = REPO / "userland/com.redwood.clashmgr.plist"
     assert cm_plist.is_file() and b"\r\n" not in cm_plist.read_bytes()
     cmtxt = cm_plist.read_text(encoding="utf-8")
@@ -1666,6 +1681,54 @@ int main(void) {
     assert(rw_cloudd_image_wants_rehook("CFNetwork") == false);
     assert(rw_cloudd_image_wants_rehook("") == false);
     assert(rw_cloudd_image_wants_rehook(NULL) == false);
+
+    /* GSA GsService2 URL scope, internal metadata filter, provisioning header & reprovision cooldown */
+    assert(rw_image_base_wants_rehook(false, false, "AppleIDAuthSupport") == true);
+    assert(rw_image_base_wants_rehook(true, false, "AppleIDAuthSupport") == false);
+    assert(rw_image_base_wants_rehook(false, true, "AppleIDAuthSupport") == false);
+
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam/GsService2") == true);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam/GsService2/validate") == true);
+    assert(rw_url_is_gsa_grandslam("HTTPS://GSA.APPLE.COM:443/grandslam/GsService2?locale=zh_CN") == true);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam") == true);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam?x=1") == true);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam2/GsService2") == false);
+    assert(rw_url_is_gsa_grandslam("http://gsa.apple.com/grandslam/GsService2") == false);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com:8443/grandslam/GsService2") == false);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com.evil.com/grandslam/GsService2") == false);
+    assert(rw_url_is_gsa_grandslam("https://evil@gsa.apple.com/grandslam/GsService2") == false);
+    assert(rw_url_is_gsa_grandslam("https://setup.icloud.com/setup/iosbuddy/loginDelegates") == false);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam/GsService2#frag") == false);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam/GsService2\r\nX-Inj: 1") == false);
+    assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam\\GsService2") == false);
+    assert(rw_url_is_gsa_grandslam("") == false);
+    assert(rw_url_is_gsa_grandslam(NULL) == false);
+
+    assert(rw_gsa_prov_headers_valid(
+        "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == true);
+    assert(rw_gsa_prov_headers_valid("<MacBookPro13,3> <macOS;15.6;24G84>", "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == false);
+    assert(rw_gsa_prov_headers_valid("<MacBookPro13,3> <Mac OS X;26.6;25F84>", "BAD SPACE DID") == false);
+    assert(rw_gsa_prov_headers_valid("<MacBookPro13,3>\r\nInject: 1", "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == false);
+    assert(rw_gsa_prov_headers_valid("", "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == false);
+    assert(rw_gsa_prov_headers_valid("<MacBookPro13,3> <Mac OS X;26.6;25F84>", "") == false);
+    assert(rw_gsa_prov_headers_valid(NULL, "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == false);
+    assert(rw_gsa_prov_headers_valid("<MacBookPro13,3> <Mac OS X;26.6;25F84>", NULL) == false);
+
+    assert(rw_hdr_is_redwood_internal("X-Redwood-GSA-Client-Info") == true);
+    assert(rw_hdr_is_redwood_internal("x-redwood-gsa-device-id") == true);
+    assert(rw_hdr_is_redwood_internal("X-REDWOOD-Internal") == true);
+    assert(rw_hdr_is_redwood_internal("X-Redwood") == false);
+    assert(rw_hdr_is_redwood_internal("X-Apple-I-MD") == false);
+    assert(rw_hdr_is_redwood_internal("X-MMe-Client-Info") == false);
+    assert(rw_hdr_is_redwood_internal("") == false);
+    assert(rw_hdr_is_redwood_internal(NULL) == false);
+
+    assert(rw_anisette_reprov_cooldown_allow(1000LL, 0LL, 15000LL) == true);
+    assert(rw_anisette_reprov_cooldown_allow(15999LL, 1000LL, 15000LL) == false);
+    assert(rw_anisette_reprov_cooldown_allow(16000LL, 1000LL, 15000LL) == true);
+    assert(rw_anisette_reprov_cooldown_allow(500LL, 1000LL, 15000LL) == true);
+    assert(rw_anisette_reprov_cooldown_allow(1001LL, 1000LL, 0LL) == true);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
