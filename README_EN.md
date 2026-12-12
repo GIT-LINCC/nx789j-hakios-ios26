@@ -40,7 +40,7 @@ The `main` branch is now at **`v59-wave61`** (`2026-12-12`; latest published pre
 | Storage & Persistence | Working | Read-only APFS `/` (7.72 GiB) + writable HFSX+Journal `/private/var` (5.5 GiB) + CJK font bundle |
 | Multi-Camera (4 Lenses) | Usable (Tuning) | Main / UW / 2x ISZ / Front UDC running stock MFNR/HDR libs; desk shots match stock closely, outdoor/night & `pLTMStats` still in progress |
 | Sensors, GNSS & NFC | Working | ADSP sensors, L1+L5 GNSS, ST21NFC, AW86927 linear haptics, mute slider HUD |
-| Apple ID, App Store & iCloud | Working (non-ADP) | Local `redwood_anisetted` + in-kernel FairPlay pager; basic iCloud sync (e.g. Notes) & standalone APNs push |
+| Apple ID, App Store & iCloud | Working (non-ADP) | Local `redwood_anisetted` + full GSA/`*.icloud.com`/`cloudd` identity alignment + in-kernel FairPlay pager; standalone iCloud Storage, Notes sync & APNs push (no VM required) |
 | Jailbreak & USB Debug | Working | `/var/jb` rootless jailbreak (Procursus / Sileo / OpenSSH), Dual-CDC console + `hotd` high-speed USB/SSH tunnel |
 | Known Limits | Limited | No Face ID / Touch ID or iCloud ADP (no Apple SEP), no iCloud Drive FPFS, no Apple Intelligence (no ANE), shoulder triggers/RGB deferred |
 

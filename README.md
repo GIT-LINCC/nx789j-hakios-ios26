@@ -40,7 +40,7 @@
 | 存储与持久化 | 正常 | 只读 APFS 系统卷（7.72 GiB）+ 可写 HFSX+Journal `/private/var`（5.5 GiB）+ CJK 字体包 |
 | 相机（四摄） | 可用（持续调优） | 主摄 / 超广角 / 2x ISZ / 前置 UDC 接入原厂多帧与 HDR 库；暗室场景较接近原厂，户外逆光/夜景及 `pLTMStats` 仍在完善 |
 | 传感器、GNSS 与 NFC | 正常 | ADSP 传感器、L1+L5 GNSS、ST21NFC、AW86927 线性马达与物理静音滑块 |
-| Apple ID、App Store 与 iCloud | 正常（非 ADP） | 本地 `redwood_anisetted` + 内核透明 FairPlay 解密；支持 iCloud 基础同步（如备忘录）与独立 APNs 推送 |
+| Apple ID、App Store 与 iCloud | 正常（非 ADP） | 本地 `redwood_anisetted` + GSA/`*.icloud.com`/`cloudd` 全链路身份对齐 + 内核透明 FairPlay 解密；支持脱离虚拟机的 iCloud 存储空间、备忘录同步与独立 APNs 推送 |
 | 越狱与 USB 调试 | 正常 | `/var/jb` 无根越狱（Procursus / Sileo / OpenSSH），Dual-CDC 串口 + `hotd` 高速 USB 通道与 SSH 隧道 |
 | 受限项 | 受限 | 不支持 Face ID / Touch ID、iCloud 高级数据保护（缺 SEP）、iCloud 云盘 FPFS、Apple Intelligence（无 ANE）、肩键与 RGB 灯效 |
 
