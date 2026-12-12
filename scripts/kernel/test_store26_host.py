@@ -262,6 +262,13 @@ def gate1_static_and_lf() -> None:
     assert "RW_AKD_GSA_DIAG_LOG_PATH" in mtxt and "rw_gsa_diag_append" in mtxt
     assert "rw_aa_login_safe_endpoint" in mtxt and "rw_aa_login_diag_append" in mtxt
     assert "AALoginAccountResponse" in mtxt and "_parseResponse:responseBody:" in mtxt and "hook_aa_login_acct_parse" in mtxt
+    assert "rw_proc_wants_aa_login_delegates_align" in mtxt and "rw_url_is_aa_login_delegates" in mtxt
+    assert "rw_url_is_aa_signin_login" in mtxt and "rw_url_is_aa_token_exchange" in mtxt
+    assert "rw_aa_delegates_diag_append" in mtxt
+    assert "AALoginDelegatesRequest" in mtxt and "hook_aa_login_delegates_url_req" in mtxt
+    assert "AALoginAccountRequest" in mtxt and "hook_aa_login_acct_url_req" in mtxt
+    assert "URLSession:task:getAppleIDHeadersForResponse:completionHandler:" in mtxt and "hook_aa_ctx_appleid_hdrs" in mtxt
+    assert "initWithHTTPResponse:data:mediaType:" in mtxt and "hook_aa_resp_init_media" in mtxt
     assert "AIASSession" in mtxt and "hook_aias_request_with_url" in mtxt
     assert "eraseAnisetteWithCompletion:" in mtxt and "hook_nat_erase" in mtxt
     assert "eraseAnisetteForDevice:completion:" in mtxt and "hook_svc_erase_dev" in mtxt
@@ -1781,8 +1788,98 @@ int main(void) {
         char sp[104];
         rw_gsa_format_safe_path("https://gsa.apple.com/grandslam/GsService2/fetchUserInfo?token=SECRET#frag", sp, sizeof(sp));
         assert(strcmp(sp, "gsa.apple.com/grandslam/GsService2/fetchUserInfo") == 0);
+        rw_gsa_format_safe_path("https://gsa.apple.com/grandslam/GsService2/lookup/v2/001281-08-SECRET-UUID?foo=1", sp, sizeof(sp));
+        assert(strcmp(sp, "gsa.apple.com/grandslam/GsService2/lookup/v2") == 0);
+        rw_gsa_format_safe_path("https://p158-acsegateway.icloud.com:443/v1/accounts/1234567890/devices/3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1", sp, sizeof(sp));
+        assert(strcmp(sp, "p158-acsegateway.icloud.com:443/v1/accounts/*/devices/*") == 0);
         rw_gsa_format_safe_path(NULL, sp, sizeof(sp));
         assert(sp[0] == '\0');
+    }
+
+    assert(rw_proc_wants_aa_login_delegates_align("accountsd") == true);
+    assert(rw_proc_wants_aa_login_delegates_align("appleaccountd") == true);
+    assert(rw_proc_wants_aa_login_delegates_align("Preferences") == true);
+    assert(rw_proc_wants_aa_login_delegates_align("AppStore") == false);
+    assert(rw_proc_wants_aa_login_delegates_align("appstored") == false);
+    assert(rw_proc_wants_aa_login_delegates_align("cloudd") == false);
+    assert(rw_proc_wants_aa_login_delegates_align("akd") == false);
+    assert(rw_proc_wants_aa_login_delegates_align("") == false);
+    assert(rw_proc_wants_aa_login_delegates_align(NULL) == false);
+
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com/setup/iosbuddy/loginDelegates") == true);
+    assert(rw_url_is_aa_login_delegates("HTTPS://SETUP.ICLOUD.COM:443/setup/iosbuddy/loginDelegates?foo=1") == true);
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com/setup/iosbuddy/loginDelegates/") == true);
+    assert(rw_url_is_aa_login_delegates("http://setup.icloud.com/setup/iosbuddy/loginDelegates") == false);
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com:8443/setup/iosbuddy/loginDelegates") == false);
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com.evil.com/setup/iosbuddy/loginDelegates") == false);
+    assert(rw_url_is_aa_login_delegates("https://evil@setup.icloud.com/setup/iosbuddy/loginDelegates") == false);
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com/setup/iosbuddy/loginDelegatesExtra") == false);
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com/setup/account/getPhoto") == false);
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com/setup/familykit/getFamilyDetails") == false);
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com/setup/signin/v2/login") == false);
+    assert(rw_url_is_aa_login_delegates("https://setup.icloud.com/setup/iosbuddy/loginDelegates#frag") == false);
+    assert(rw_url_is_aa_login_delegates("") == false);
+    assert(rw_url_is_aa_login_delegates(NULL) == false);
+
+    assert(rw_url_is_aa_signin_login("https://setup.icloud.com/setup/signin/v2/login") == true);
+    assert(rw_url_is_aa_signin_login("HTTPS://SETUP.ICLOUD.COM:443/setup/signin/v2/login?x=1") == true);
+    assert(rw_url_is_aa_signin_login("http://setup.icloud.com/setup/signin/v2/login") == false);
+    assert(rw_url_is_aa_signin_login("https://setup.icloud.com/setup/signin/v2/loginExtra") == false);
+    assert(rw_url_is_aa_signin_login("https://setup.icloud.com/setup/account/getPhoto") == false);
+    assert(rw_url_is_aa_signin_login("https://evil@setup.icloud.com/setup/signin/v2/login") == false);
+    assert(rw_url_is_aa_login_or_create("https://setup.icloud.com/setup/login_or_create_account") == true);
+    assert(rw_url_is_aa_login_or_create("HTTPS://SETUP.ICLOUD.COM:443/setup/login_or_create_account?x=1") == true);
+    assert(rw_url_is_aa_login_or_create("https://setup.icloud.com/setup/login_or_create_accountExtra") == false);
+    assert(rw_url_is_aa_login_or_create("http://setup.icloud.com/setup/login_or_create_account") == false);
+    assert(rw_url_is_aa_token_exchange("https://setup.icloud.com/setup/iosbuddy/loginDelegates") == true);
+    assert(rw_url_is_aa_token_exchange("https://setup.icloud.com/setup/signin/v2/login") == true);
+    assert(rw_url_is_aa_token_exchange("https://setup.icloud.com/setup/login_or_create_account") == true);
+    assert(rw_url_is_aa_token_exchange("https://setup.icloud.com/setup/account/getPhoto") == false);
+    assert(rw_url_is_aa_token_exchange("https://setup.icloud.com/setup/register/device") == false);
+    assert(rw_url_is_aa_token_exchange(NULL) == false);
+    assert(strcmp(rw_aa_login_safe_endpoint("https://setup.icloud.com/setup/login_or_create_account"), "login_or_create") == 0);
+    {
+        char sbuf[112];
+        const char *raw_pii = "Bad Request user@example.com dsid=123456789012 tok=AQAAABBBCCCDDDEEEFFFGGGHHH";
+        rw_aa_sanitize_diag_text(raw_pii, strlen(raw_pii), sbuf, sizeof(sbuf));
+        assert(strstr(sbuf, "Bad Request") != NULL);
+        assert(strstr(sbuf, "@") == NULL);
+        assert(strstr(sbuf, "123456789012") == NULL);
+        assert(strstr(sbuf, "AQAAA") == NULL);
+        rw_aa_sanitize_diag_text(NULL, 0, sbuf, sizeof(sbuf));
+        assert(sbuf[0] == '\0');
+        assert(rw_diag_fnv24(NULL, 0) == 0u);
+        assert(rw_diag_fnv24("", 0) == 0u);
+        uint32_t h1 = rw_diag_fnv24("token-alpha-1", 13);
+        uint32_t h2 = rw_diag_fnv24("token-alpha-2", 13);
+        assert(h1 != 0u && (h1 & 0xff000000u) == 0u);
+        assert(h2 != 0u && (h2 & 0xff000000u) == 0u);
+        assert(h1 != h2);
+        assert(rw_diag_fnv24("token-alpha-1", 13) == h1);
+
+        assert(rw_proc_wants_icloud_identity_align("accountsd") == true);
+        assert(rw_proc_wants_icloud_identity_align("appleaccountd") == true);
+        assert(rw_proc_wants_icloud_identity_align("Preferences") == true);
+        assert(rw_proc_wants_icloud_identity_align("ind") == true);
+        assert(rw_proc_wants_icloud_identity_align("familycircled") == true);
+        assert(rw_proc_wants_icloud_identity_align("cloudd") == true);
+        assert(rw_proc_wants_icloud_identity_align("appstored") == false);
+        assert(rw_proc_wants_icloud_identity_align("itunesstored") == false);
+        assert(rw_proc_wants_icloud_identity_align("amsaccountsd") == false);
+        assert(rw_proc_wants_icloud_identity_align("apsd") == false);
+        assert(rw_proc_wants_icloud_identity_align(NULL) == false);
+
+        assert(rw_url_is_icloud_host("https://setup.icloud.com/setup/get_account_settings") == true);
+        assert(rw_url_is_icloud_host("https://p158-quota.icloud.com:443/quotaservice/external/osx/1/subscriptionStatus") == true);
+        assert(rw_url_is_icloud_host("https://gateway.icloud.com/ckdatabase/api/client/zone/save") == true);
+        assert(rw_url_is_icloud_host("https://icloud.com/") == true);
+        assert(rw_url_is_icloud_host("http://setup.icloud.com/setup/get_account_settings") == false);
+        assert(rw_url_is_icloud_host("https://evilicloud.com/x") == false);
+        assert(rw_url_is_icloud_host("https://buy.itunes.apple.com/WebObjects/MZBuy.woa") == false);
+        assert(rw_url_is_icloud_host("https://setup.icloud.com:8443/x") == false);
+        assert(rw_url_is_icloud_host("https://user@setup.icloud.com/x") == false);
+        assert(rw_url_is_icloud_host("https://a..icloud.com/x") == false);
+        assert(rw_url_is_icloud_host(NULL) == false);
     }
 
     assert(rw_gsa_prov_headers_valid(
