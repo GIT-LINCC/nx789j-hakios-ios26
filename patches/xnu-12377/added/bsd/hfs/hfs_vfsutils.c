@@ -3620,21 +3620,34 @@ done:
 
 
 int
-check_for_dataless_file(struct vnode *vp, __unused uint64_t op_type)
+check_for_dataless_file(struct vnode *vp, uint64_t op_type)
 {
-
-	if (vp == NULL || (VTOC(vp)->c_bsdflags & UF_COMPRESSED) == 0 || VTOCMP(vp) == NULL || decmpfs_cnode_cmp_type(VTOCMP(vp)) != DATALESS_CMPFS_TYPE) {
-		// there's nothing to do, it's not dataless
+	if (vp == NULL || (VTOC(vp)->c_bsdflags & UF_COMPRESSED) == 0) {
+		/* Not compressed / not dataless */
 		return 0;
 	}
 
 	/* Swap files are special; ignore them */
 	if (vnode_isswap(vp)) {
-		return 0;	
+		return 0;
 	}
 
-	/* Dataless files are not supported on HFS+. */
-	printf("hfs: dataless file encountered\n");
+	if (VTOCMP(vp) == NULL ||
+	    !decmpfs_type_is_dataless(decmpfs_cnode_cmp_type(VTOCMP(vp)))) {
+		return 0;
+	}
+
+	/*
+	 * Forward dataless reads/writes/readdirs to XNU's VFS namespace resolver
+	 * (filecoordinationd / fileproviderd) just like APFS does. All callers
+	 * invoke check_for_dataless_file() before taking any HFS cnode/truncate lock.
+	 */
+	if (vnode_isreg(vp)) {
+		return vfs_materialize_file(vp, op_type, -1, -1);
+	}
+	if (vnode_isdir(vp)) {
+		return vfs_materialize_dir(vp, op_type, NULL, 0);
+	}
 	return EIO;
 }
 

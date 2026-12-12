@@ -77,6 +77,7 @@
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/vnode.h>
+#include <sys/fsctl.h>
 #include <sys/malloc.h>
 #include <sys/kdebug.h>
 #include <sys/kauth.h>
@@ -191,6 +192,19 @@ hfs_lookup(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp, int
 		cnp->cn_flags &= ~MAKEENTRY;
 		goto found;	/* We always know who we are */
 	} else {
+#if HFS_COMPRESSION
+		if ((VTOC(dvp)->c_bsdflags & UF_COMPRESSED) != 0) {
+			if (!hfs_file_is_compressed(VTOC(dvp), 0) &&
+			    VTOCMP(dvp) != NULL &&
+			    decmpfs_type_is_dataless(decmpfs_cnode_cmp_type(VTOCMP(dvp)))) {
+				retval = vfs_materialize_dir(dvp, NAMESPACE_HANDLER_LOOKUP_OP,
+				    cnp->cn_nameptr, cnp->cn_namelen);
+				if (retval != 0) {
+					goto exit;
+				}
+			}
+		}
+#endif
 		if (hfs_lock(VTOC(dvp), HFS_EXCLUSIVE_LOCK, HFS_LOCK_DEFAULT) != 0) {
 			retval = ENOENT;  /* The parent no longer exists ? */
 			goto exit;

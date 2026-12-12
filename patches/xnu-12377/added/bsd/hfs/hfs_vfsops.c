@@ -1332,6 +1332,9 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
 	
 	lck_mtx_init(&hfsmp->hfs_mutex, hfs_mutex_group, hfs_lock_attr);
 	lck_mtx_init(&hfsmp->hfc_mutex, hfs_mutex_group, hfs_lock_attr);
+	lck_mtx_init(&hfsmp->hfs_syncroot_io_mutex, hfs_mutex_group, hfs_lock_attr);
+	lck_mtx_init(&hfsmp->hfs_syncroot_mutex, hfs_mutex_group, hfs_lock_attr);
+	hfsmp->hfs_syncroot_count = 0;
 	lck_rw_init(&hfsmp->hfs_global_lock, hfs_rwlock_group, hfs_lock_attr);
 	lck_spin_init(&hfsmp->vcbFreeExtLock, hfs_spinlock_group, hfs_lock_attr);
 #if NEW_XATTR
@@ -1852,6 +1855,11 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
 
 	if (dev_name)
 		vnode_putname_printable(dev_name);
+
+	/* Load persisted FPFS/iCloud Drive sync-root CNID table for HFS+/HFSX volumes. */
+	if (!(hfsmp->hfs_flags & HFS_STANDARD)) {
+		hfs_syncroot_load(hfsmp);
+	}
 
 	/*
 	 * Start looking for free space to drop below this level and generate a
@@ -2648,6 +2656,8 @@ hfs_locks_destroy(struct hfsmount *hfsmp)
 
 	lck_mtx_destroy(&hfsmp->hfs_mutex, hfs_mutex_group);
 	lck_mtx_destroy(&hfsmp->hfc_mutex, hfs_mutex_group);
+	lck_mtx_destroy(&hfsmp->hfs_syncroot_mutex, hfs_mutex_group);
+	lck_mtx_destroy(&hfsmp->hfs_syncroot_io_mutex, hfs_mutex_group);
 	lck_rw_destroy(&hfsmp->hfs_global_lock, hfs_rwlock_group);
 	lck_spin_destroy(&hfsmp->vcbFreeExtLock, hfs_spinlock_group);
 #if NEW_XATTR
@@ -4176,6 +4186,9 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 #if VOL_CAP_INT_RENAME_SECLUDE
 			VOL_CAP_INT_RENAME_SECLUDE |
 #endif
+#ifdef VOL_CAP_INT_CLONE
+			VOL_CAP_INT_CLONE |
+#endif
 #if NAMEDSTREAMS
 			VOL_CAP_INT_EXTENDED_ATTR |
 			VOL_CAP_INT_NAMEDSTREAMS;
@@ -4242,6 +4255,9 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 #endif
 #if VOL_CAP_INT_RENAME_SECLUDE
 			VOL_CAP_INT_RENAME_SECLUDE |
+#endif
+#ifdef VOL_CAP_INT_CLONE
+			VOL_CAP_INT_CLONE |
 #endif
 #if NAMEDSTREAMS
 			VOL_CAP_INT_EXTENDED_ATTR |

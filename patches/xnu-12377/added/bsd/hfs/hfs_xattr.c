@@ -2222,6 +2222,409 @@ exit:
 	return MacToVFSError(result);
 }
 
+/*
+ * FPFS / iCloud Drive sync-root persistence & lookup helpers.
+ *
+ * Sync-root CNIDs are cached in hfsmp->hfs_syncroot_ids[] (protected by the
+ * leaf mutex hfs_syncroot_mutex) and persisted as a single inline attribute
+ * record under kHFSRootParentID (1) in the standard HFS+ attribute B-tree.
+ * This keeps user directory xattr lists untouched and remains 100% fsck_hfs
+ * compliant.
+ */
+static int
+hfs_syncroot_persist_locked(struct hfsmount *hfsmp, const uint32_t *ids, uint32_t count)
+{
+	struct BTreeIterator *iterator = NULL;
+	struct filefork *btfile = NULL;
+	uint8_t enc[HFS_SYNCROOT_MAX_BYTES];
+	size_t enc_len = 0;
+	HFSPlusAttrData *recp = NULL;
+	size_t recp_size = 0;
+	int lockflags = 0;
+	int started_txn = 0;
+	int result = 0;
+
+	if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+		return EROFS;
+	}
+
+	if (count == 0) {
+		if (hfsmp->hfs_attribute_vp == NULL) {
+			return 0;
+		}
+	} else {
+		result = hfs_syncroot_encode(ids, count, enc, sizeof(enc), &enc_len);
+		if (result != 0) {
+			return result;
+		}
+		if (hfsmp->hfs_attribute_vp == NULL) {
+			result = hfs_create_attr_btree(hfsmp, ATTRIBUTE_FILE_NODE_SIZE,
+			    getnodecount(hfsmp, ATTRIBUTE_FILE_NODE_SIZE));
+			if (result != 0) {
+				return result;
+			}
+		}
+		recp_size = sizeof(HFSPlusAttrData) - 2 + enc_len + ((enc_len & 1u) ? 1u : 0u);
+		recp = hfs_malloc_zero_data(recp_size);
+		recp->recordType = kHFSPlusAttrInlineData;
+		recp->reserved[0] = 0;
+		recp->reserved[1] = 0;
+		recp->attrSize = (u_int32_t)enc_len;
+		bcopy(enc, (u_int8_t *)recp + offsetof(HFSPlusAttrData, attrData), enc_len);
+	}
+
+	iterator = hfs_malloc_type(struct BTreeIterator);
+	result = hfs_buildattrkey(kHFSRootParentID, HFS_SYNCROOT_XATTR_NAME,
+	    (HFSPlusAttrKey *)&iterator->key);
+	if (result != 0) {
+		goto exit;
+	}
+
+	if (hfs_start_transaction(hfsmp) != 0) {
+		result = EINVAL;
+		goto exit;
+	}
+	started_txn = 1;
+
+	btfile = VTOF(hfsmp->hfs_attribute_vp);
+	lockflags = hfs_systemfile_lock(hfsmp, SFL_ATTRIBUTE, HFS_EXCLUSIVE_LOCK);
+
+	if (count == 0) {
+		result = BTDeleteRecord(btfile, iterator);
+		if (result == btNotFound) {
+			result = 0;
+		}
+	} else {
+		FSBufferDescriptor btdata;
+
+		(void)BTDeleteRecord(btfile, iterator);
+		(void)hfs_buildattrkey(kHFSRootParentID, HFS_SYNCROOT_XATTR_NAME,
+		    (HFSPlusAttrKey *)&iterator->key);
+
+		btdata.bufferAddress = recp;
+		btdata.itemSize = (u_int16_t)recp_size;
+		btdata.itemCount = 1;
+		result = BTInsertRecord(btfile, iterator, &btdata, btdata.itemSize);
+	}
+	(void)BTFlushPath(btfile);
+
+	hfs_systemfile_unlock(hfsmp, lockflags);
+	hfs_end_transaction(hfsmp);
+	started_txn = 0;
+
+exit:
+	if (started_txn) {
+		hfs_end_transaction(hfsmp);
+	}
+	if (recp != NULL) {
+		hfs_free_data(recp, recp_size);
+	}
+	if (iterator != NULL) {
+		hfs_free_type(iterator, struct BTreeIterator);
+	}
+	return MacToVFSError(result);
+}
+
+void
+hfs_syncroot_load(struct hfsmount *hfsmp)
+{
+	struct BTreeIterator *iterator = NULL;
+	struct filefork *btfile;
+	size_t bufsize;
+	HFSPlusAttrData *recp = NULL;
+	FSBufferDescriptor btdata;
+	u_int16_t datasize = 0;
+	int lockflags;
+	int result;
+	uint32_t decoded_ids[HFS_SYNCROOT_MAX_ENTRIES];
+	uint32_t decoded_cnt = 0;
+
+	if (hfsmp == NULL || hfsmp->hfs_attribute_vp == NULL) {
+		return;
+	}
+
+	iterator = hfs_malloc_type(struct BTreeIterator);
+	if (hfs_buildattrkey(kHFSRootParentID, HFS_SYNCROOT_XATTR_NAME,
+	    (HFSPlusAttrKey *)&iterator->key) != 0) {
+		hfs_free_type(iterator, struct BTreeIterator);
+		return;
+	}
+
+	bufsize = sizeof(HFSPlusAttrData) - 2 + HFS_SYNCROOT_MAX_BYTES + 2;
+	recp = hfs_malloc_zero_data(bufsize);
+	btdata.bufferAddress = recp;
+	btdata.itemSize = (u_int16_t)bufsize;
+	btdata.itemCount = 1;
+
+	btfile = VTOF(hfsmp->hfs_attribute_vp);
+	lockflags = hfs_systemfile_lock(hfsmp, SFL_ATTRIBUTE, HFS_SHARED_LOCK);
+	result = BTSearchRecord(btfile, iterator, &btdata, &datasize, NULL);
+	hfs_systemfile_unlock(hfsmp, lockflags);
+
+	if (result == 0 && recp->recordType == kHFSPlusAttrInlineData &&
+	    datasize >= (sizeof(HFSPlusAttrData) - 2)) {
+		size_t avail = (size_t)datasize - (sizeof(HFSPlusAttrData) - 2);
+		size_t payload_len = recp->attrSize;
+
+		if (payload_len <= avail && payload_len <= HFS_SYNCROOT_MAX_BYTES) {
+			const uint8_t *payload =
+			    (const uint8_t *)recp + offsetof(HFSPlusAttrData, attrData);
+			if (hfs_syncroot_decode(payload, payload_len, decoded_ids,
+			    HFS_SYNCROOT_MAX_ENTRIES, &decoded_cnt) == 0 && decoded_cnt > 0) {
+				lck_mtx_lock(&hfsmp->hfs_syncroot_mutex);
+				bcopy(decoded_ids, hfsmp->hfs_syncroot_ids,
+				    decoded_cnt * sizeof(uint32_t));
+				hfsmp->hfs_syncroot_count = decoded_cnt;
+				lck_mtx_unlock(&hfsmp->hfs_syncroot_mutex);
+				printf("hfs: loaded %u FPFS sync-root(s) on %s\n",
+				    decoded_cnt, hfsmp->vcbVN);
+			}
+		}
+	}
+
+	hfs_free_data(recp, bufsize);
+	hfs_free_type(iterator, struct BTreeIterator);
+}
+
+bool
+hfs_syncroot_contains(struct hfsmount *hfsmp, cnid_t cnid)
+{
+	bool found;
+
+	if (hfsmp == NULL || cnid < HFS_SYNCROOT_MIN_CNID) {
+		return false;
+	}
+	lck_mtx_lock(&hfsmp->hfs_syncroot_mutex);
+	found = hfs_syncroot_list_contains(hfsmp->hfs_syncroot_ids,
+	    hfsmp->hfs_syncroot_count, (uint32_t)cnid);
+	lck_mtx_unlock(&hfsmp->hfs_syncroot_mutex);
+	return found;
+}
+
+int
+hfs_syncroot_set_flag(struct hfsmount *hfsmp, struct vnode *vp, uint32_t flag,
+    vfs_context_t context)
+{
+	struct cnode *cp;
+	uid_t cnode_uid;
+	cnid_t cnid;
+	uint32_t prev_ids[HFS_SYNCROOT_MAX_ENTRIES];
+	uint32_t snap_ids[HFS_SYNCROOT_MAX_ENTRIES];
+	uint32_t prev_cnt = 0;
+	uint32_t snap_cnt = 0;
+	bool changed = false;
+	int error;
+
+	if (hfsmp == NULL || vp == NULLVP) {
+		return EINVAL;
+	}
+	if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+		return EROFS;
+	}
+	if (!vnode_isdir(vp)) {
+		return ENOTDIR;
+	}
+
+	cp = VTOC(vp);
+	if ((error = hfs_lock(cp, HFS_SHARED_LOCK, HFS_LOCK_DEFAULT)) != 0) {
+		return error;
+	}
+	if (cp->c_flag & C_NOEXISTS) {
+		hfs_unlock(cp);
+		return ENOENT;
+	}
+	cnode_uid = cp->c_uid;
+	cnid = cp->c_fileid;
+	hfs_unlock(cp);
+
+	error = hfs_owner_rights(hfsmp, cnode_uid, vfs_context_ucred(context),
+	    vfs_context_proc(context), true);
+	if (error != 0) {
+		return error;
+	}
+
+	lck_mtx_lock(&hfsmp->hfs_syncroot_io_mutex);
+
+	lck_mtx_lock(&hfsmp->hfs_syncroot_mutex);
+	prev_cnt = hfsmp->hfs_syncroot_count;
+	if (prev_cnt > 0) {
+		bcopy(hfsmp->hfs_syncroot_ids, prev_ids, prev_cnt * sizeof(uint32_t));
+	}
+	if (flag != 0) {
+		error = hfs_syncroot_list_add(hfsmp->hfs_syncroot_ids,
+		    &hfsmp->hfs_syncroot_count, HFS_SYNCROOT_MAX_ENTRIES,
+		    (uint32_t)cnid, &changed);
+	} else {
+		error = hfs_syncroot_list_remove(hfsmp->hfs_syncroot_ids,
+		    &hfsmp->hfs_syncroot_count, (uint32_t)cnid, &changed);
+	}
+	snap_cnt = hfsmp->hfs_syncroot_count;
+	if (error == 0 && changed && snap_cnt > 0) {
+		bcopy(hfsmp->hfs_syncroot_ids, snap_ids, snap_cnt * sizeof(uint32_t));
+	}
+	lck_mtx_unlock(&hfsmp->hfs_syncroot_mutex);
+
+	if (error == 0 && changed) {
+		error = hfs_syncroot_persist_locked(hfsmp, snap_ids, snap_cnt);
+		if (error != 0) {
+			/* Roll back RAM state so in-memory table stays consistent with disk. */
+			lck_mtx_lock(&hfsmp->hfs_syncroot_mutex);
+			if (prev_cnt > 0) {
+				bcopy(prev_ids, hfsmp->hfs_syncroot_ids, prev_cnt * sizeof(uint32_t));
+			}
+			hfsmp->hfs_syncroot_count = prev_cnt;
+			lck_mtx_unlock(&hfsmp->hfs_syncroot_mutex);
+		}
+	}
+
+	lck_mtx_unlock(&hfsmp->hfs_syncroot_io_mutex);
+	return error;
+}
+
+int
+hfs_syncroot_find_ancestor(struct hfsmount *hfsmp, struct vnode *vp,
+    bool include_self, uint64_t *out_id)
+{
+	uint32_t snap_ids[HFS_SYNCROOT_MAX_ENTRIES];
+	uint32_t snap_cnt;
+	struct cnode *cp;
+	cnid_t self_cnid, walk_cnid;
+	vnode_t p = NULLVP;
+	mount_t mp;
+	uint32_t depth;
+	int error;
+
+	if (out_id == NULL) {
+		return EINVAL;
+	}
+	*out_id = 0;
+	if (hfsmp == NULL || vp == NULLVP) {
+		return EINVAL;
+	}
+
+	lck_mtx_lock(&hfsmp->hfs_syncroot_mutex);
+	snap_cnt = hfsmp->hfs_syncroot_count;
+	if (snap_cnt > 0) {
+		bcopy(hfsmp->hfs_syncroot_ids, snap_ids, snap_cnt * sizeof(uint32_t));
+	}
+	lck_mtx_unlock(&hfsmp->hfs_syncroot_mutex);
+
+	if (snap_cnt == 0) {
+		return 0;
+	}
+
+	cp = VTOC(vp);
+	if ((error = hfs_lock(cp, HFS_SHARED_LOCK, HFS_LOCK_DEFAULT)) != 0) {
+		return error;
+	}
+	self_cnid = cp->c_fileid;
+	if (cp->c_flag & C_HARDLINK) {
+		walk_cnid = hfs_currentparent(cp, true);
+	} else {
+		walk_cnid = cp->c_parentcnid;
+	}
+	hfs_unlock(cp);
+
+	if (include_self && hfs_syncroot_list_contains(snap_ids, snap_cnt, (uint32_t)self_cnid)) {
+		*out_id = (uint64_t)self_cnid;
+		return 0;
+	}
+
+	mp = HFSTOVFS(hfsmp);
+	p = vnode_getparent(vp);
+	if (p != NULLVP && (vnode_mount(p) != mp || VTOC(p) == NULL)) {
+		vnode_put(p);
+		p = NULLVP;
+	}
+
+	for (depth = 0; depth < HFS_SYNCROOT_MAX_WALK_DEPTH && walk_cnid >= kHFSRootFolderID; depth++) {
+		cnid_t next_cnid = 0;
+
+		if (hfs_syncroot_list_contains(snap_ids, snap_cnt, (uint32_t)walk_cnid)) {
+			*out_id = (uint64_t)walk_cnid;
+			break;
+		}
+		if (walk_cnid == kHFSRootFolderID) {
+			break;
+		}
+
+		if (p != NULLVP && vnode_mount(p) == mp && VTOC(p) != NULL &&
+		    VTOC(p)->c_fileid == walk_cnid) {
+			vnode_t gp = vnode_getparent(p);
+			if (gp != NULLVP && vnode_mount(gp) == mp && VTOC(gp) != NULL) {
+				next_cnid = VTOC(gp)->c_fileid;
+				vnode_put(p);
+				p = gp;
+			} else {
+				if (gp != NULLVP) {
+					vnode_put(gp);
+				}
+				vnode_put(p);
+				p = NULLVP;
+			}
+		} else if (p != NULLVP) {
+			vnode_put(p);
+			p = NULLVP;
+		}
+
+		if (next_cnid == 0) {
+			struct cat_desc desc;
+			int lockflags;
+			int cat_err;
+
+			bzero(&desc, sizeof(desc));
+			lockflags = hfs_systemfile_lock(hfsmp, SFL_CATALOG, HFS_SHARED_LOCK);
+			cat_err = cat_idlookup(hfsmp, walk_cnid, 0, 0, &desc, NULL, NULL);
+			hfs_systemfile_unlock(hfsmp, lockflags);
+			if (cat_err != 0) {
+				break;
+			}
+			next_cnid = desc.cd_parentcnid;
+			cat_releasedesc(&desc);
+		}
+
+		if (next_cnid == walk_cnid || next_cnid < kHFSRootFolderID) {
+			break;
+		}
+		walk_cnid = next_cnid;
+	}
+
+	if (p != NULLVP) {
+		vnode_put(p);
+	}
+	return 0;
+}
+
+void
+hfs_syncroot_on_rmdir(struct hfsmount *hfsmp, cnid_t cnid)
+{
+	uint32_t snap_ids[HFS_SYNCROOT_MAX_ENTRIES];
+	uint32_t snap_cnt = 0;
+	bool changed = false;
+
+	if (hfsmp == NULL || cnid < HFS_SYNCROOT_MIN_CNID) {
+		return;
+	}
+	if (!hfs_syncroot_contains(hfsmp, cnid)) {
+		return;
+	}
+
+	lck_mtx_lock(&hfsmp->hfs_syncroot_io_mutex);
+	lck_mtx_lock(&hfsmp->hfs_syncroot_mutex);
+	(void)hfs_syncroot_list_remove(hfsmp->hfs_syncroot_ids,
+	    &hfsmp->hfs_syncroot_count, (uint32_t)cnid, &changed);
+	snap_cnt = hfsmp->hfs_syncroot_count;
+	if (changed && snap_cnt > 0) {
+		bcopy(hfsmp->hfs_syncroot_ids, snap_ids, snap_cnt * sizeof(uint32_t));
+	}
+	lck_mtx_unlock(&hfsmp->hfs_syncroot_mutex);
+
+	if (changed && !(hfsmp->hfs_flags & HFS_READ_ONLY)) {
+		(void)hfs_syncroot_persist_locked(hfsmp, snap_ids, snap_cnt);
+	}
+	lck_mtx_unlock(&hfsmp->hfs_syncroot_io_mutex);
+}
+
 
 /*
  * hfs_attrkeycompare - compare two attribute b-tree keys.

@@ -44,6 +44,7 @@
 #include <sys/kauth.h>
 #include <sys/vnode.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <sys/vfs_context.h>
 #include <sys/disk.h>
 #include <sys/sysctl.h>
@@ -1676,6 +1677,225 @@ authorize_bsd_flags(vnode_t vp, vfs_context_t ctx, uint32_t flags)
 	return 0;
 }
 
+#if HFS_COMPRESSION
+static int
+hfs_apfs_set_dataless_cmpfs_attrs(struct hfsmount *hfsmp, struct vnode *vp,
+    caddr_t a_data, vfs_context_t context)
+{
+	struct hfs_apfs_dataless_cmpfs_arg arg;
+	struct cnode *cp;
+	uid_t cnode_uid;
+	uint8_t *kbuf = NULL;
+	size_t klen = 0;
+	uio_t uio = NULL;
+	bool unlock_truncate = false;
+	bool unlock_cp = false;
+	int error = 0;
+
+	if (a_data == NULL || vp == NULLVP) {
+		return EINVAL;
+	}
+	if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+		return EROFS;
+	}
+	if (VNODE_IS_RSRC(vp)) {
+		return EPERM;
+	}
+	if (!vnode_isreg(vp) && !vnode_isdir(vp)) {
+		return EINVAL;
+	}
+
+	bcopy(a_data, &arg, sizeof(arg));
+	if (arg.data_ptr == 0 || arg.data_len < HFS_FPFS_DECMPFS_HDR_SIZE ||
+	    arg.data_len > HFS_FPFS_MAX_DECMPFS_XATTR_SIZE) {
+		return EINVAL;
+	}
+	klen = (size_t)arg.data_len;
+
+	cp = VTOC(vp);
+	if (hfs_is_journal_file(hfsmp, cp)) {
+		return EPERM;
+	}
+	if ((error = hfs_lock(cp, HFS_SHARED_LOCK, HFS_LOCK_DEFAULT)) != 0) {
+		return error;
+	}
+	if (cp->c_flag & C_NOEXISTS) {
+		hfs_unlock(cp);
+		return ENOENT;
+	}
+	cnode_uid = cp->c_uid;
+	hfs_unlock(cp);
+
+	error = hfs_owner_rights(hfsmp, cnode_uid, vfs_context_ucred(context),
+	    vfs_context_proc(context), true);
+	if (error != 0) {
+		return error;
+	}
+
+	kbuf = hfs_malloc_data(klen);
+	error = copyin((user_addr_t)arg.data_ptr, kbuf, klen);
+	if (error != 0) {
+		goto out_free;
+	}
+	error = hfs_validate_dataless_cmpfs_hdr(kbuf, klen);
+	if (error != 0) {
+		goto out_free;
+	}
+
+	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
+	if (uio == NULL) {
+		error = ENOMEM;
+		goto out_free;
+	}
+	if (uio_addiov(uio, CAST_USER_ADDR_T(kbuf), (user_size_t)klen) != 0) {
+		error = EINVAL;
+		goto out_free;
+	}
+
+	if (vnode_isreg(vp)) {
+		hfs_lock_truncate(cp, HFS_EXCLUSIVE_LOCK, HFS_LOCK_DEFAULT);
+		unlock_truncate = true;
+	}
+	if ((error = hfs_lock(cp, HFS_EXCLUSIVE_LOCK, HFS_LOCK_DEFAULT)) != 0) {
+		goto out_unlock;
+	}
+	unlock_cp = true;
+
+	if (cp->c_flag & C_NOEXISTS) {
+		error = ENOENT;
+		goto out_unlock;
+	}
+
+	if (unlock_truncate) {
+		if (VTOF(vp) != NULL && VTOF(vp)->ff_size > 0) {
+			error = hfs_truncate(vp, 0, IO_NDELAY, 0, context);
+		}
+		hfs_unlock_truncate(cp, HFS_LOCK_DEFAULT);
+		unlock_truncate = false;
+		if (error != 0) {
+			goto out_unlock;
+		}
+	}
+
+	{
+		struct vnop_setxattr_args vsa;
+		bzero(&vsa, sizeof(vsa));
+		vsa.a_vp = vp;
+		vsa.a_name = DECMPFS_XATTR_NAME;
+		vsa.a_uio = uio;
+		vsa.a_options = 0;
+		vsa.a_context = context;
+		error = hfs_setxattr_internal(cp, kbuf, klen, &vsa, hfsmp, 0);
+	}
+	if (error != 0) {
+		goto out_unlock;
+	}
+
+	cp->c_bsdflags |= UF_COMPRESSED;
+	cp->c_flag |= C_MODIFIED;
+	cp->c_touch_chgtime = TRUE;
+	error = hfs_update(vp, 0);
+
+out_unlock:
+	if (unlock_truncate) {
+		hfs_unlock_truncate(cp, HFS_LOCK_DEFAULT);
+	}
+	if (unlock_cp) {
+		hfs_unlock(cp);
+	}
+out_free:
+	if (uio != NULL) {
+		uio_free(uio);
+	}
+	if (kbuf != NULL) {
+		hfs_free_data(kbuf, klen);
+	}
+
+	if (error == 0) {
+		decmpfs_cnode *dp = VTOCMP(vp);
+		if (dp == NULL) {
+			dp = hfs_lazy_init_decmpfs_cnode(cp);
+		}
+		if (dp != NULL) {
+			decmpfs_cnode_set_vnode_state(dp, FILE_TYPE_UNKNOWN, 0);
+			(void)hfs_file_is_compressed(cp, 0);
+		}
+	}
+	return error;
+}
+
+static int
+hfs_apfs_unset_dataless_cmpfs_attrs(struct hfsmount *hfsmp, struct vnode *vp,
+    vfs_context_t context)
+{
+	struct cnode *cp;
+	uid_t cnode_uid;
+	int error = 0;
+	int rm_err = 0;
+
+	if (vp == NULLVP) {
+		return EINVAL;
+	}
+	if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+		return EROFS;
+	}
+	if (VNODE_IS_RSRC(vp)) {
+		return EPERM;
+	}
+	if (!vnode_isreg(vp) && !vnode_isdir(vp)) {
+		return EINVAL;
+	}
+
+	cp = VTOC(vp);
+	if (hfs_is_journal_file(hfsmp, cp)) {
+		return EPERM;
+	}
+	if ((error = hfs_lock(cp, HFS_SHARED_LOCK, HFS_LOCK_DEFAULT)) != 0) {
+		return error;
+	}
+	if (cp->c_flag & C_NOEXISTS) {
+		hfs_unlock(cp);
+		return ENOENT;
+	}
+	cnode_uid = cp->c_uid;
+	hfs_unlock(cp);
+
+	error = hfs_owner_rights(hfsmp, cnode_uid, vfs_context_ucred(context),
+	    vfs_context_proc(context), true);
+	if (error != 0) {
+		return error;
+	}
+
+	if ((error = hfs_lock(cp, HFS_EXCLUSIVE_LOCK, HFS_LOCK_DEFAULT)) != 0) {
+		return error;
+	}
+	if (cp->c_flag & C_NOEXISTS) {
+		hfs_unlock(cp);
+		return ENOENT;
+	}
+	if (cp->c_bsdflags & UF_COMPRESSED) {
+		cp->c_bsdflags &= ~UF_COMPRESSED;
+		cp->c_flag |= C_MODIFIED;
+		cp->c_touch_chgtime = TRUE;
+		error = hfs_update(vp, 0);
+	}
+	hfs_unlock(cp);
+
+	if (error != 0) {
+		return error;
+	}
+	if (VTOCMP(vp) != NULL) {
+		decmpfs_cnode_set_vnode_state(VTOCMP(vp), FILE_TYPE_UNKNOWN, 0);
+	}
+	rm_err = VNOP_REMOVEXATTR(vp, DECMPFS_XATTR_NAME,
+	    XATTR_SHOWCOMPRESSION | XATTR_NOSECURITY, context);
+	if (rm_err == ENOATTR || rm_err == ENOENT) {
+		rm_err = 0;
+	}
+	return rm_err;
+}
+#endif /* HFS_COMPRESSION */
+
 /*
  * Control filesystem operating characteristics.
  */
@@ -3151,54 +3371,130 @@ fail_change_next_allocation:
 		return hfs_cas_bsdflags(hfsmp, vp, ap);
 
 	/*
-	 * iOS 26 FileProvider (LocalStorageFileProvider / fpfs_fget_parent_syncroot and
-	 * -[NSURL(FPAdditions) fp_isInSyncableRootFast]) unconditionally queries APFS
-	 * sync-root membership via ffsctl() on /private/var even when no cloud sync root
-	 * is active. Returning ENOTTY on HFSX aborts VFSItem creation (Cocoa 256 / FP -1005)
-	 * and breaks Files.app open & Share. HFS+ volumes never host APFS sync roots, so
-	 * answering these three pure read-only queries with 0 is semantically exact.
+	 * iOS 26 FileProvider (FPFS) & iCloud Drive (bird / iCloudDriveCore) APFS
+	 * compatibility layer on HFSX /private/var:
+	 *   - Real persistent sync-root tracking (kHFSRootParentID volume EA + RAM
+	 *     table + ancestor walk + EF_IS_SYNC_ROOT in getattr).
+	 *   - Real dataless decmpfs placeholder set/unset + SF_DATALESS synthesis +
+	 *     vfs_materialize_file/dir upcalls.
+	 *   - Dir-stats & non-destructive purgeable metadata ioctls required by
+	 *     FileProviderDaemon (wharf-enable-dirstat), FileProvider, and bird.
 	 */
-	case _IOR('J', 74, uint64_t):	/* APFSIOC_GET_SYNC_ROOT_ID (0x40084a4a) */
-	case _IOR('J', 115, uint64_t):	/* APFSIOC_GET_SYNC_ROOT    (0x40084a73) */
+	case HFS_APFSIOC_SYNC_ROOT_SET_FLAG:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		return hfs_syncroot_set_flag(hfsmp, vp, *(uint32_t *)ap->a_data, context);
+
+	case HFS_APFSIOC_SYNC_ROOT_GET_FLAG:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint32_t *)ap->a_data =
+		    (vnode_isdir(vp) && hfs_syncroot_contains(hfsmp, VTOC(vp)->c_fileid)) ? 1u : 0u;
+		return 0;
+
+	case HFS_APFSIOC_GET_SYNC_ROOT_ID:
+		/* Strict parent/ancestor sync root (_fpfs_fget_parent_syncroot). */
+		return hfs_syncroot_find_ancestor(hfsmp, vp, false, (uint64_t *)ap->a_data);
+
+	case HFS_APFSIOC_GET_SYNC_ROOT:
+		/* Self-or-ancestor sync root (XNU vfs_syscalls.c nspace.complete). */
+		return hfs_syncroot_find_ancestor(hfsmp, vp, true, (uint64_t *)ap->a_data);
+
+	case HFS_APFSIOC_MAINTAIN_DIR_STATS:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+			return EROFS;
+		}
+		if (!vnode_isdir(vp)) {
+			return ENOTDIR;
+		}
+		return 0;
+
+	case HFS_APFSIOC_GET_DIR_STATS:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		if (!vnode_isdir(vp)) {
+			return ENOTDIR;
+		}
+		hfs_apfs_dirstats_fill(ap->a_data);
+		return 0;
+
+#if HFS_COMPRESSION
+	case HFS_APFSIOC_SET_DATALESS_CMPFS_ATTRS:
+		return hfs_apfs_set_dataless_cmpfs_attrs(hfsmp, vp, ap->a_data, context);
+
+	case HFS_APFSIOC_UNSET_DATALESS_CMPFS_ATTRS:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		return hfs_apfs_unset_dataless_cmpfs_attrs(hfsmp, vp, context);
+#endif /* HFS_COMPRESSION */
+
+	case HFS_APFSIOC_GET_PURGEABLE_FILE_FLAGS:
 		if (ap->a_data == NULL) {
 			return EINVAL;
 		}
 		*(uint64_t *)ap->a_data = 0;
 		return 0;
 
-	case _IOR('J', 72, uint32_t):	/* APFSIOC_SYNC_ROOT_GET_FLAG (0x40044a48) */
-		if (ap->a_data == NULL) {
-			return EINVAL;
-		}
-		*(uint32_t *)ap->a_data = 0;
-		return 0;
-
-	/*
-	 * FileProvider's _fpfs_eviction_urgency_with_validation() also queries APFS
-	 * purgeable flags/info via read-only ffsctl() when building a VFSItem for
-	 * regular files inside LocalStorageFileProvider. HFS+ has no APFS purgeable
-	 * state, so returning zeroed flags/info is semantically exact while leaving
-	 * all mutating APFS ioctls returning ENOTTY.
-	 */
-	case _IOR('J', 71, uint64_t):	/* APFS_GET_PURGEABLE_FILE_FLAGS (0x40084a47) */
-		if (ap->a_data == NULL) {
-			return EINVAL;
-		}
-		*(uint64_t *)ap->a_data = 0;
-		return 0;
-
-	case _IOR('J', 123, uint8_t[16]):	/* APFS_GET_PURGEABLE_FILE_FLAGS_EXT (0x40104a7b) */
+	case HFS_APFSIOC_GET_PURGEABLE_FILE_FLAGS_EXT:
 		if (ap->a_data == NULL) {
 			return EINVAL;
 		}
 		bzero(ap->a_data, 16);
 		return 0;
 
-	case _IOR('J', 109, uint8_t[48]):	/* APFS_GET_PURGEABLE_STATS (0x40304a6d) */
+	case HFS_APFSIOC_GET_PURGEABLE_STATS:
 		if (ap->a_data == NULL) {
 			return EINVAL;
 		}
 		bzero(ap->a_data, 48);
+		return 0;
+
+	case HFS_APFSIOC_MARK_PURGEABLE:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+			return EROFS;
+		}
+		*(uint64_t *)ap->a_data = 0;
+		return 0;
+
+	case HFS_APFSIOC_UPDATE_PURGENCY_RESTORE:
+	case HFS_APFSIOC_SET_PURGEABLE_EXT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+			return EROFS;
+		}
+		return 0;
+
+	case HFS_APFSIOC_REVOKE_CHILDREN:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint64_t *)ap->a_data = 0;
+		return 0;
+
+	case HFS_APFSIOC_GET_PURGEABLE_STATS_EXT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		bzero(ap->a_data, 232);
+		return 0;
+
+	case HFS_APFSIOC_QUERY_PURGEABLE_BYTES:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		bzero(ap->a_data, 272);
 		return 0;
 
 	default:

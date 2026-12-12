@@ -413,6 +413,11 @@ hfs_uncompressed_size_of_compressed_file(struct hfsmount *hfsmp, struct vnode *v
 			if (cmp_type == DATALESS_CMPFS_TYPE) {
 				*size = decmpfs_cnode_get_vnode_cached_size(VTOCMP(vp));	/* file info will be cached now, so get size */
 				ret = 0;
+			} else if (cmp_type == DATALESS_PKG_CMPFS_TYPE) {
+				decmpfs_raw_item_size raw_sz;
+				raw_sz.value = (uint64_t)decmpfs_cnode_get_vnode_cached_size(VTOCMP(vp));
+				*size = (off_t)DECMPFS_PKG_SIZE(raw_sz);
+				ret = 0;
 			} else if (cmp_type >= CMP_MAX && VTOC(vp)->c_datafork) {
 				// if we don't recognize this type, just use the real data fork size
 				*size = VTOC(vp)->c_datafork->ff_size;
@@ -779,6 +784,7 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
 	/* we need to inspect the decmpfs state of the file before we take the hfs cnode lock */
 	int compressed = 0;
 	int hide_size = 0;
+	int is_dataless = 0;
 	off_t uncompressed_size = -1;
 	if (VATTR_IS_ACTIVE(vap, va_data_size) || VATTR_IS_ACTIVE(vap, va_total_alloc) || VATTR_IS_ACTIVE(vap, va_data_alloc) || VATTR_IS_ACTIVE(vap, va_total_size)) {
 		/* we only care about whether the file is compressed if asked for the uncompressed size */
@@ -802,6 +808,10 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
 			}
 		}
 	}
+	if (!VNODE_IS_RSRC(vp) && (cp->c_bsdflags & UF_COMPRESSED) && cp->c_decmp != NULL &&
+	    decmpfs_type_is_dataless(decmpfs_cnode_cmp_type(cp->c_decmp))) {
+		is_dataless = 1;
+	}
 #endif
 
 	/*
@@ -817,7 +827,11 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
 		vap->va_uid = cp->c_uid;
 		vap->va_gid = cp->c_gid;
 		vap->va_mode = cp->c_mode;
+#if HFS_COMPRESSION
+		vap->va_flags = cp->c_bsdflags | (is_dataless ? SF_DATALESS : 0);
+#else
 		vap->va_flags = cp->c_bsdflags;
+#endif
 		vap->va_supported |= VNODE_ATTR_AUTH & ~VNODE_ATTR_va_acl;
 
 		if ((cp->c_attr.ca_recflags & kHFSHasSecurityMask) == 0) {
@@ -1092,7 +1106,11 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
 	vap->va_uid = cp->c_uid;
 	vap->va_gid = cp->c_gid;
 	vap->va_mode = cp->c_mode;
+#if HFS_COMPRESSION
+	vap->va_flags = cp->c_bsdflags | (is_dataless ? SF_DATALESS : 0);
+#else
 	vap->va_flags = cp->c_bsdflags;
+#endif
 
 	/*
 	 * Exporting file IDs from HFS Plus:
@@ -1171,6 +1189,14 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
 		}
 
 		VATTR_SET_SUPPORTED(vap, va_write_gencount);
+	}
+
+	if (VATTR_IS_ACTIVE(vap, va_extflags)) {
+		uint64_t extflags = 0;
+		if (v_type == VDIR && hfs_syncroot_contains(hfsmp, cp->c_fileid)) {
+			extflags |= EF_IS_SYNC_ROOT;
+		}
+		VATTR_RETURN(vap, va_extflags, extflags);
 	}
 
 	/* Mark them all at once instead of individual VATTR_SET_SUPPORTED calls. */
@@ -3420,9 +3446,14 @@ hfs_vnop_rmdir(struct vnop_rmdir_args *ap)
 		}
 	}
 
+	cnid_t removed_cnid = cp->c_fileid;
 	error = hfs_removedir(dvp, vp, ap->a_cnp, 0, 0);
 
 	hfs_unlockpair(dcp, cp);
+
+	if (error == 0) {
+		hfs_syncroot_on_rmdir(VTOHFS(vp), removed_cnid);
+	}
 
 	return (error);
 }
@@ -7739,6 +7770,1010 @@ hfs_vnop_fsync(struct vnop_fsync_args *ap)
 	return (error);
 }
 
+/*
+ * HFS+ VNOP_CLONEFILE implementation (atomic copy-clone for VREG / VLNK / VDIR).
+ *
+ * FileProviderDaemon (FPFS) requires VOL_CAP_INT_CLONE on /private/var and calls
+ * clonefileat()/fclonefileat() for staging, wharf, and old-version snapshots.
+ * Key safety invariants:
+ *   - All working buffers and recursive per-level structs are heap-allocated to
+ *     stay well within XNU's 16 KiB kernel stack.
+ *   - Dataless & HFS-compressed objects (UF_COMPRESSED) are cloned via their
+ *     com.apple.decmpfs (+ ResourceFork) xattrs without reading the data fork
+ *     or invoking VNOP_READDIR, preventing unintended cloud materialization.
+ *   - Synthetic SF_DATALESS is stripped from persisted c_bsdflags so HFS+ only
+ *     stores real UF_COMPRESSED and synthesizes SF_DATALESS consistently.
+ *   - Directory clones check ancestor cycles, cap depth/entries, and roll back
+ *     newly created entries on failure.
+ */
+
+#define HFS_CLONE_IO_BUFSIZE        (64 * 1024)
+#define HFS_CLONE_READDIR_BUFSIZE   (8 * 1024)
+#define HFS_CLONE_MAX_XATTR_LIST    (256 * 1024)
+#define HFS_CLONE_MAX_XATTR_VAL     (8 * 1024 * 1024)
+#define HFS_CLONE_MAX_DEPTH         16
+#define HFS_CLONE_MAX_ENTRIES       8192
+#define HFS_CLONE_MAX_CYCLE_HOPS    256
+
+typedef int (*hfs_dir_clone_auth_fn)(
+	struct vnode_attr *, kauth_action_t, struct vnode_attr *,
+	vnode_t, mount_t, dir_clone_authorizer_op_t, uint32_t,
+	vfs_context_t, void *);
+
+struct hfs_clone_vreg_ctx {
+	struct vnode_attr src_va;
+	struct vnode_attr create_va;
+	struct vnode_attr final_va;
+	struct vnode_attr acl_va;
+};
+
+struct hfs_clone_dir_frame {
+	struct vnode_attr src_va;
+	struct vnode_attr create_va;
+	struct vnode_attr final_va;
+	struct vnode_attr acl_va;
+	struct vnode_attr child_va;
+	struct vnode_attr parent_va;
+	struct componentname child_cn;
+	char namebuf[NAME_MAX + 1];
+};
+
+static int
+hfs_clone_copy_xattrs(vnode_t fvp, vnode_t tvp, vfs_context_t ctx,
+    bool *copied_decmpfs_out)
+{
+	const int xopts = XATTR_NOSECURITY | XATTR_SHOWCOMPRESSION;
+	size_t list_size = 0;
+	size_t alloc_list_sz = 0;
+	char *namebuf = NULL;
+	uio_t uio = NULL;
+	int error = 0;
+
+	if (copied_decmpfs_out != NULL) {
+		*copied_decmpfs_out = false;
+	}
+
+	error = VNOP_LISTXATTR(fvp, NULL, &list_size, xopts, ctx);
+	if (error != 0 || list_size == 0) {
+		return error;
+	}
+	if (list_size > HFS_CLONE_MAX_XATTR_LIST) {
+		return E2BIG;
+	}
+
+	alloc_list_sz = list_size + 1;
+	namebuf = hfs_malloc_data(alloc_list_sz);
+	if (namebuf == NULL) {
+		return ENOMEM;
+	}
+
+	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+	if (uio == NULL) {
+		hfs_free_data(namebuf, alloc_list_sz);
+		return ENOMEM;
+	}
+	if (uio_addiov(uio, CAST_USER_ADDR_T(namebuf), (user_size_t)list_size) != 0) {
+		uio_free(uio);
+		hfs_free_data(namebuf, alloc_list_sz);
+		return EINVAL;
+	}
+
+	size_t out_list_sz = 0;
+	error = VNOP_LISTXATTR(fvp, uio, &out_list_sz, xopts, ctx);
+	if (error == ERANGE) {
+		/* One bounded retry if xattr list grew concurrently. */
+		size_t retry_sz = 0;
+		if (VNOP_LISTXATTR(fvp, NULL, &retry_sz, xopts, ctx) == 0 &&
+		    retry_sz > 0 && retry_sz <= HFS_CLONE_MAX_XATTR_LIST) {
+			hfs_free_data(namebuf, alloc_list_sz);
+			list_size = retry_sz;
+			alloc_list_sz = list_size + 1;
+			namebuf = hfs_malloc_data(alloc_list_sz);
+			if (namebuf == NULL) {
+				uio_free(uio);
+				return ENOMEM;
+			}
+			uio_reset(uio, 0, UIO_SYSSPACE, UIO_READ);
+			(void)uio_addiov(uio, CAST_USER_ADDR_T(namebuf), (user_size_t)list_size);
+			out_list_sz = 0;
+			error = VNOP_LISTXATTR(fvp, uio, &out_list_sz, xopts, ctx);
+		}
+	}
+	if (error != 0) {
+		uio_free(uio);
+		hfs_free_data(namebuf, alloc_list_sz);
+		return error;
+	}
+
+	size_t actual_len = list_size - (size_t)uio_resid(uio);
+	if (actual_len > list_size) {
+		actual_len = list_size;
+	}
+	namebuf[actual_len] = '\0';
+
+	size_t pos = 0;
+	while (pos < actual_len) {
+		const char *xname = namebuf + pos;
+		size_t nlen = strnlen(xname, actual_len - pos);
+		pos += nlen + 1;
+
+		if (nlen == 0) {
+			continue;
+		}
+		/*
+		 * ACLs are governed by ap->a_vap->va_acl (CLONE_ACL vs target
+		 * dir inheritance). Syncroot registry xattr lives only on the
+		 * volume root and must never be duplicated onto cloned items.
+		 */
+		if (strcmp(xname, KAUTH_FILESEC_XATTR) == 0 ||
+		    strcmp(xname, HFS_SYNCROOT_XATTR_NAME) == 0) {
+			continue;
+		}
+
+		size_t val_size = 0;
+		error = VNOP_GETXATTR(fvp, xname, NULL, &val_size, xopts, ctx);
+		if (error == ENOATTR || error == ENOENT) {
+			error = 0;
+			continue;
+		}
+		if (error != 0) {
+			break;
+		}
+		if (val_size > HFS_CLONE_MAX_XATTR_VAL) {
+			error = EFBIG;
+			break;
+		}
+
+		if (val_size == 0) {
+			char dummy = 0;
+			uio_reset(uio, 0, UIO_SYSSPACE, UIO_WRITE);
+			(void)uio_addiov(uio, CAST_USER_ADDR_T(&dummy), 0);
+			error = VNOP_SETXATTR(tvp, xname, uio, xopts, ctx);
+			if (error != 0) {
+				break;
+			}
+			continue;
+		}
+
+		uint8_t *valbuf = hfs_malloc_data(val_size);
+		if (valbuf == NULL) {
+			error = ENOMEM;
+			break;
+		}
+
+		uio_reset(uio, 0, UIO_SYSSPACE, UIO_READ);
+		(void)uio_addiov(uio, CAST_USER_ADDR_T(valbuf), (user_size_t)val_size);
+		size_t read_sz = val_size;
+		error = VNOP_GETXATTR(fvp, xname, uio, &read_sz, xopts, ctx);
+		if (error == ENOATTR || error == ENOENT) {
+			hfs_free_data(valbuf, val_size);
+			error = 0;
+			continue;
+		}
+		if (error != 0) {
+			hfs_free_data(valbuf, val_size);
+			break;
+		}
+
+		size_t got = val_size - (size_t)uio_resid(uio);
+		if (strcmp(xname, XATTR_FINDERINFO_NAME) == 0) {
+			bool all_zero = true;
+			if (got != 32) {
+				hfs_free_data(valbuf, val_size);
+				continue;
+			}
+			for (size_t i = 0; i < 32; i++) {
+				if (valbuf[i] != 0) {
+					all_zero = false;
+					break;
+				}
+			}
+			if (all_zero) {
+				hfs_free_data(valbuf, val_size);
+				continue;
+			}
+		}
+
+		uio_reset(uio, 0, UIO_SYSSPACE, UIO_WRITE);
+		(void)uio_addiov(uio, CAST_USER_ADDR_T(valbuf), (user_size_t)got);
+		error = VNOP_SETXATTR(tvp, xname, uio, xopts, ctx);
+		hfs_free_data(valbuf, val_size);
+		if (error != 0) {
+			if (strcmp(xname, XATTR_FINDERINFO_NAME) == 0 && error == EPERM) {
+				error = 0;
+				continue;
+			}
+			break;
+		}
+		if (copied_decmpfs_out != NULL &&
+		    strcmp(xname, DECMPFS_XATTR_NAME) == 0) {
+			*copied_decmpfs_out = true;
+		}
+	}
+
+	uio_free(uio);
+	hfs_free_data(namebuf, alloc_list_sz);
+	return error;
+}
+
+static uint32_t
+hfs_clone_sanitize_final_flags(uint32_t raw_flags, bool copied_decmpfs,
+    vfs_context_t ctx)
+{
+	uint32_t flags = raw_flags;
+
+#ifdef SF_DATALESS
+	/* HFS+ synthesizes SF_DATALESS dynamically from UF_COMPRESSED + decmpfs. */
+	flags &= ~SF_DATALESS;
+#endif
+	if (!copied_decmpfs) {
+		flags &= ~UF_COMPRESSED;
+	}
+	if (!vfs_context_issuser(ctx)) {
+		flags &= UF_SETTABLE;
+	}
+	return flags;
+}
+
+static void
+hfs_clone_apply_timestamps(struct vnode_attr *dst_va, const struct vnode_attr *src_va)
+{
+	if (VATTR_IS_SUPPORTED(src_va, va_create_time)) {
+		VATTR_SET(dst_va, va_create_time, src_va->va_create_time);
+	}
+	if (VATTR_IS_SUPPORTED(src_va, va_modify_time)) {
+		VATTR_SET(dst_va, va_modify_time, src_va->va_modify_time);
+	}
+	if (VATTR_IS_SUPPORTED(src_va, va_access_time)) {
+		VATTR_SET(dst_va, va_access_time, src_va->va_access_time);
+	}
+	if (VATTR_IS_SUPPORTED(src_va, va_backup_time)) {
+		VATTR_SET(dst_va, va_backup_time, src_va->va_backup_time);
+	}
+	if (VATTR_IS_SUPPORTED(src_va, va_encoding)) {
+		VATTR_SET(dst_va, va_encoding, src_va->va_encoding);
+	}
+}
+
+static int
+hfs_clone_check_no_cycle(vnode_t fvp, vnode_t dvp)
+{
+	vnode_t cur = dvp;
+
+	if (cur == fvp) {
+		return EINVAL;
+	}
+	if (vnode_get(cur) != 0) {
+		return ENOENT;
+	}
+
+	for (int hop = 0; hop < HFS_CLONE_MAX_CYCLE_HOPS; hop++) {
+		if (cur == fvp) {
+			vnode_put(cur);
+			return EINVAL;
+		}
+		if (vnode_isvroot(cur)) {
+			break;
+		}
+		vnode_t parent = vnode_getparent(cur);
+		vnode_put(cur);
+		cur = parent;
+		if (cur == NULLVP) {
+			return 0;
+		}
+	}
+
+	if (cur != NULLVP) {
+		vnode_put(cur);
+	}
+	return 0;
+}
+
+static void
+hfs_clone_cleanup_tree(vnode_t dvp, vnode_t vp, struct componentname *cnp,
+    vfs_context_t ctx, int depth)
+{
+	if (vp == NULLVP || depth > HFS_CLONE_MAX_DEPTH) {
+		return;
+	}
+
+	/* Clear immutable/append flags & ensure owner RWX before rollback removal. */
+	struct vnode_attr *cl_va = hfs_malloc_zero(sizeof(*cl_va));
+	if (cl_va != NULL) {
+		VATTR_INIT(cl_va);
+		VATTR_SET(cl_va, va_flags, 0);
+		if (vnode_isdir(vp)) {
+			VATTR_SET(cl_va, va_mode, 0700);
+		}
+		(void)vnode_setattr(vp, cl_va, ctx);
+		hfs_free(cl_va, sizeof(*cl_va));
+	}
+
+	if (vnode_isdir(vp)) {
+		uint8_t *dirbuf = hfs_malloc_data(HFS_CLONE_READDIR_BUFSIZE);
+		struct componentname *child_cn = hfs_malloc_zero(sizeof(*child_cn));
+		char *namebuf = hfs_malloc_data(NAME_MAX + 1);
+		uio_t uio = (dirbuf != NULL) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
+
+		if (dirbuf != NULL && child_cn != NULL && namebuf != NULL && uio != NULL) {
+			for (int round = 0; round < HFS_CLONE_MAX_ENTRIES; round++) {
+				int eofflag = 0;
+				uio_reset(uio, 0, UIO_SYSSPACE, UIO_READ);
+				(void)uio_addiov(uio, CAST_USER_ADDR_T(dirbuf), HFS_CLONE_READDIR_BUFSIZE);
+				if (VNOP_READDIR(vp, uio, 0, &eofflag, NULL, ctx) != 0) {
+					break;
+				}
+				size_t bytes = HFS_CLONE_READDIR_BUFSIZE - (size_t)uio_resid(uio);
+				if (bytes == 0) {
+					break;
+				}
+				bool removed_any = false;
+				size_t pos = 0;
+				while (pos + offsetof(struct dirent, d_name) <= bytes) {
+					struct dirent *dp = (struct dirent *)(void *)(dirbuf + pos);
+					if (dp->d_reclen < offsetof(struct dirent, d_name) ||
+					    pos + dp->d_reclen > bytes) {
+						break;
+					}
+					pos += dp->d_reclen;
+					if (dp->d_ino == 0 || dp->d_namlen == 0 || dp->d_namlen > NAME_MAX) {
+						continue;
+					}
+					if ((dp->d_namlen == 1 && dp->d_name[0] == '.') ||
+					    (dp->d_namlen == 2 && dp->d_name[0] == '.' && dp->d_name[1] == '.')) {
+						continue;
+					}
+					bcopy(dp->d_name, namebuf, dp->d_namlen);
+					namebuf[dp->d_namlen] = '\0';
+
+					bzero(child_cn, sizeof(*child_cn));
+					child_cn->cn_nameiop = DELETE;
+					child_cn->cn_flags = ISLASTCN | NOFOLLOW;
+					child_cn->cn_pnbuf = namebuf;
+					child_cn->cn_pnlen = dp->d_namlen + 1;
+					child_cn->cn_nameptr = namebuf;
+					child_cn->cn_namelen = dp->d_namlen;
+					child_cn->cn_context = ctx;
+
+					vnode_t cvp = NULLVP;
+					if (VNOP_LOOKUP(vp, &cvp, child_cn, ctx) == 0 && cvp != NULLVP) {
+						hfs_clone_cleanup_tree(vp, cvp, child_cn, ctx, depth + 1);
+						vnode_put(cvp);
+						removed_any = true;
+					}
+				}
+				if (!removed_any || eofflag) {
+					break;
+				}
+			}
+		}
+
+		if (uio != NULL) {
+			uio_free(uio);
+		}
+		if (namebuf != NULL) {
+			hfs_free_data(namebuf, NAME_MAX + 1);
+		}
+		if (child_cn != NULL) {
+			hfs_free(child_cn, sizeof(*child_cn));
+		}
+		if (dirbuf != NULL) {
+			hfs_free_data(dirbuf, HFS_CLONE_READDIR_BUFSIZE);
+		}
+		(void)VNOP_RMDIR(dvp, vp, cnp, ctx);
+	} else {
+		(void)VNOP_REMOVE(dvp, vp, cnp, 0, ctx);
+	}
+}
+
+static int hfs_clone_one(vnode_t fvp, vnode_t dvp, vnode_t *vpp,
+    struct componentname *cnp, struct vnode_attr *vap, uint32_t flags,
+    hfs_dir_clone_auth_fn dir_auth, vfs_context_t ctx,
+    int depth, uint32_t *entries_done);
+
+static int
+hfs_clone_vreg(vnode_t fvp, vnode_t dvp, vnode_t *vpp,
+    struct componentname *cnp, struct vnode_attr *vap, vfs_context_t ctx)
+{
+	struct hfs_clone_vreg_ctx *vc = NULL;
+	vnode_t tvp = NULLVP;
+	uint8_t *iobuf = NULL;
+	bool copied_decmpfs = false;
+	int error = 0;
+
+	vc = hfs_malloc_zero(sizeof(*vc));
+	if (vc == NULL) {
+		return ENOMEM;
+	}
+
+	VATTR_INIT(&vc->src_va);
+	VATTR_WANTED(&vc->src_va, va_data_size);
+	VATTR_WANTED(&vc->src_va, va_mode);
+	VATTR_WANTED(&vc->src_va, va_flags);
+	VATTR_WANTED(&vc->src_va, va_create_time);
+	VATTR_WANTED(&vc->src_va, va_modify_time);
+	VATTR_WANTED(&vc->src_va, va_access_time);
+	VATTR_WANTED(&vc->src_va, va_backup_time);
+	VATTR_WANTED(&vc->src_va, va_encoding);
+	error = vnode_getattr(fvp, &vc->src_va, ctx);
+	if (error != 0) {
+		hfs_free(vc, sizeof(*vc));
+		return error;
+	}
+
+	bool src_compressed = (VATTR_IS_SUPPORTED(&vc->src_va, va_flags) &&
+	    (vc->src_va.va_flags & UF_COMPRESSED) != 0);
+	mode_t target_mode = VATTR_IS_ACTIVE(vap, va_mode)
+	    ? (vap->va_mode & ALLPERMS)
+	    : (VATTR_IS_SUPPORTED(&vc->src_va, va_mode) ? (vc->src_va.va_mode & ALLPERMS) : 0644);
+
+	VATTR_INIT(&vc->create_va);
+	VATTR_SET(&vc->create_va, va_type, VREG);
+	VATTR_SET(&vc->create_va, va_mode, (target_mode & 0777) | S_IRUSR | S_IWUSR);
+	if (VATTR_IS_ACTIVE(vap, va_uid)) {
+		VATTR_SET(&vc->create_va, va_uid, vap->va_uid);
+	}
+	if (VATTR_IS_ACTIVE(vap, va_gid)) {
+		VATTR_SET(&vc->create_va, va_gid, vap->va_gid);
+	}
+	VATTR_SET(&vc->create_va, va_flags, 0);
+
+	error = VNOP_CREATE(dvp, &tvp, cnp, &vc->create_va, ctx);
+	if (error != 0) {
+		hfs_free(vc, sizeof(*vc));
+		return error;
+	}
+
+	/*
+	 * Copy data fork ONLY for non-compressed regular files.
+	 * Compressed & dataless (FPFS) files store their payload/placeholder
+	 * metadata in com.apple.decmpfs (+ ResourceFork), copied below without
+	 * materializing cloud placeholders.
+	 */
+	if (!src_compressed && VATTR_IS_SUPPORTED(&vc->src_va, va_data_size) &&
+	    vc->src_va.va_data_size > 0) {
+		off_t total = (off_t)vc->src_va.va_data_size;
+		off_t off = 0;
+
+		iobuf = hfs_malloc_data(HFS_CLONE_IO_BUFSIZE);
+		if (iobuf == NULL) {
+			error = ENOMEM;
+			goto fail;
+		}
+
+		while (off < total) {
+			int chunk = (int)MIN((off_t)HFS_CLONE_IO_BUFSIZE, total - off);
+			int resid = 0;
+			int wresid = 0;
+
+			error = vn_rdwr(UIO_READ, fvp, (caddr_t)iobuf, chunk, off,
+			    UIO_SYSSPACE, IO_NOAUTH | IO_NOCACHE,
+			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+			if (error != 0) {
+				goto fail;
+			}
+			int got = chunk - resid;
+			if (got <= 0) {
+				break;
+			}
+			error = vn_rdwr(UIO_WRITE, tvp, (caddr_t)iobuf, got, off,
+			    UIO_SYSSPACE, IO_NOAUTH | IO_NOCACHE,
+			    vfs_context_ucred(ctx), &wresid, vfs_context_proc(ctx));
+			if (error != 0) {
+				goto fail;
+			}
+			if (wresid != 0) {
+				error = EIO;
+				goto fail;
+			}
+			off += got;
+		}
+		hfs_free_data(iobuf, HFS_CLONE_IO_BUFSIZE);
+		iobuf = NULL;
+	}
+
+	error = hfs_clone_copy_xattrs(fvp, tvp, ctx, &copied_decmpfs);
+	if (error != 0) {
+		goto fail;
+	}
+
+	/* Apply ACL before immutable/compressed flags if caller supplied va_acl. */
+	if (VATTR_IS_ACTIVE(vap, va_acl) && vap->va_acl != NULL) {
+		VATTR_INIT(&vc->acl_va);
+		VATTR_SET(&vc->acl_va, va_acl, vap->va_acl);
+		if (vnode_setattr(tvp, &vc->acl_va, ctx) == 0) {
+			VATTR_SET_SUPPORTED(vap, va_acl);
+		}
+	}
+
+	VATTR_INIT(&vc->final_va);
+	VATTR_SET(&vc->final_va, va_mode, target_mode);
+	hfs_clone_apply_timestamps(&vc->final_va, &vc->src_va);
+	if (VATTR_IS_ACTIVE(vap, va_flags)) {
+		uint32_t f = hfs_clone_sanitize_final_flags(vap->va_flags,
+		    copied_decmpfs, ctx);
+		VATTR_SET(&vc->final_va, va_flags, f);
+	}
+	error = vnode_setattr(tvp, &vc->final_va, ctx);
+	if (error != 0) {
+		goto fail;
+	}
+
+	VATTR_SET_SUPPORTED(vap, va_type);
+	VATTR_SET_SUPPORTED(vap, va_uid);
+	VATTR_SET_SUPPORTED(vap, va_gid);
+	VATTR_SET_SUPPORTED(vap, va_mode);
+	VATTR_SET_SUPPORTED(vap, va_flags);
+
+	hfs_free(vc, sizeof(*vc));
+	*vpp = tvp;
+	return 0;
+
+fail:
+	if (iobuf != NULL) {
+		hfs_free_data(iobuf, HFS_CLONE_IO_BUFSIZE);
+	}
+	if (tvp != NULLVP) {
+		hfs_clone_cleanup_tree(dvp, tvp, cnp, ctx, HFS_CLONE_MAX_DEPTH);
+		vnode_put(tvp);
+	}
+	hfs_free(vc, sizeof(*vc));
+	*vpp = NULLVP;
+	return error;
+}
+
+static int
+hfs_clone_vlnk(vnode_t fvp, vnode_t dvp, vnode_t *vpp,
+    struct componentname *cnp, struct vnode_attr *vap, vfs_context_t ctx)
+{
+	struct hfs_clone_vreg_ctx *vc = NULL;
+	char *linkbuf = NULL;
+	uio_t uio = NULL;
+	vnode_t tvp = NULLVP;
+	bool copied_decmpfs = false;
+	int error = 0;
+
+	vc = hfs_malloc_zero(sizeof(*vc));
+	linkbuf = hfs_malloc_data(MAXPATHLEN + 1);
+	if (vc == NULL || linkbuf == NULL) {
+		if (linkbuf != NULL) {
+			hfs_free_data(linkbuf, MAXPATHLEN + 1);
+		}
+		if (vc != NULL) {
+			hfs_free(vc, sizeof(*vc));
+		}
+		return ENOMEM;
+	}
+
+	VATTR_INIT(&vc->src_va);
+	VATTR_WANTED(&vc->src_va, va_mode);
+	VATTR_WANTED(&vc->src_va, va_flags);
+	VATTR_WANTED(&vc->src_va, va_create_time);
+	VATTR_WANTED(&vc->src_va, va_modify_time);
+	VATTR_WANTED(&vc->src_va, va_access_time);
+	VATTR_WANTED(&vc->src_va, va_backup_time);
+	VATTR_WANTED(&vc->src_va, va_encoding);
+	error = vnode_getattr(fvp, &vc->src_va, ctx);
+	if (error != 0) {
+		goto out_err;
+	}
+
+	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+	if (uio == NULL) {
+		error = ENOMEM;
+		goto out_err;
+	}
+	if (uio_addiov(uio, CAST_USER_ADDR_T(linkbuf), MAXPATHLEN) != 0) {
+		error = EINVAL;
+		goto out_err;
+	}
+	error = VNOP_READLINK(fvp, uio, ctx);
+	if (error != 0) {
+		goto out_err;
+	}
+	size_t linklen = (size_t)MAXPATHLEN - (size_t)uio_resid(uio);
+	if (linklen > MAXPATHLEN) {
+		linklen = MAXPATHLEN;
+	}
+	linkbuf[linklen] = '\0';
+	uio_free(uio);
+	uio = NULL;
+
+	mode_t target_mode = VATTR_IS_ACTIVE(vap, va_mode)
+	    ? (vap->va_mode & ALLPERMS)
+	    : (VATTR_IS_SUPPORTED(&vc->src_va, va_mode) ? (vc->src_va.va_mode & ALLPERMS) : 0755);
+
+	VATTR_INIT(&vc->create_va);
+	VATTR_SET(&vc->create_va, va_type, VLNK);
+	VATTR_SET(&vc->create_va, va_mode, target_mode);
+	if (VATTR_IS_ACTIVE(vap, va_uid)) {
+		VATTR_SET(&vc->create_va, va_uid, vap->va_uid);
+	}
+	if (VATTR_IS_ACTIVE(vap, va_gid)) {
+		VATTR_SET(&vc->create_va, va_gid, vap->va_gid);
+	}
+	VATTR_SET(&vc->create_va, va_flags, 0);
+
+	error = VNOP_SYMLINK(dvp, &tvp, cnp, &vc->create_va, linkbuf, ctx);
+	hfs_free_data(linkbuf, MAXPATHLEN + 1);
+	linkbuf = NULL;
+	if (error != 0) {
+		goto out_err;
+	}
+
+	error = hfs_clone_copy_xattrs(fvp, tvp, ctx, &copied_decmpfs);
+	if (error != 0) {
+		goto fail_rm;
+	}
+
+	VATTR_INIT(&vc->final_va);
+	VATTR_SET(&vc->final_va, va_mode, target_mode);
+	hfs_clone_apply_timestamps(&vc->final_va, &vc->src_va);
+	if (VATTR_IS_ACTIVE(vap, va_flags)) {
+		uint32_t f = hfs_clone_sanitize_final_flags(vap->va_flags, false, ctx);
+		VATTR_SET(&vc->final_va, va_flags, f);
+	}
+	error = vnode_setattr(tvp, &vc->final_va, ctx);
+	if (error != 0) {
+		goto fail_rm;
+	}
+
+	VATTR_SET_SUPPORTED(vap, va_type);
+	VATTR_SET_SUPPORTED(vap, va_uid);
+	VATTR_SET_SUPPORTED(vap, va_gid);
+	VATTR_SET_SUPPORTED(vap, va_mode);
+	VATTR_SET_SUPPORTED(vap, va_flags);
+
+	hfs_free(vc, sizeof(*vc));
+	*vpp = tvp;
+	return 0;
+
+fail_rm:
+	if (tvp != NULLVP) {
+		hfs_clone_cleanup_tree(dvp, tvp, cnp, ctx, HFS_CLONE_MAX_DEPTH);
+		vnode_put(tvp);
+	}
+out_err:
+	if (uio != NULL) {
+		uio_free(uio);
+	}
+	if (linkbuf != NULL) {
+		hfs_free_data(linkbuf, MAXPATHLEN + 1);
+	}
+	hfs_free(vc, sizeof(*vc));
+	*vpp = NULLVP;
+	return error;
+}
+
+static int
+hfs_clone_vdir(vnode_t fvp, vnode_t dvp, vnode_t *vpp,
+    struct componentname *cnp, struct vnode_attr *vap, uint32_t flags,
+    hfs_dir_clone_auth_fn dir_auth, vfs_context_t ctx,
+    int depth, uint32_t *entries_done)
+{
+	struct hfs_clone_dir_frame *fr = NULL;
+	uint8_t *dirbuf = NULL;
+	uio_t uio = NULL;
+	vnode_t tvp = NULLVP;
+	bool copied_decmpfs = false;
+	int error = 0;
+
+	if (depth >= HFS_CLONE_MAX_DEPTH) {
+		return ELOOP;
+	}
+	if (depth == 0) {
+		error = hfs_clone_check_no_cycle(fvp, dvp);
+		if (error != 0) {
+			return error;
+		}
+	}
+
+	fr = hfs_malloc_zero(sizeof(*fr));
+	if (fr == NULL) {
+		return ENOMEM;
+	}
+
+	VATTR_INIT(&fr->src_va);
+	VATTR_WANTED(&fr->src_va, va_mode);
+	VATTR_WANTED(&fr->src_va, va_flags);
+	VATTR_WANTED(&fr->src_va, va_create_time);
+	VATTR_WANTED(&fr->src_va, va_modify_time);
+	VATTR_WANTED(&fr->src_va, va_access_time);
+	VATTR_WANTED(&fr->src_va, va_backup_time);
+	VATTR_WANTED(&fr->src_va, va_encoding);
+	error = vnode_getattr(fvp, &fr->src_va, ctx);
+	if (error != 0) {
+		hfs_free(fr, sizeof(*fr));
+		return error;
+	}
+
+	bool src_compressed = (VATTR_IS_SUPPORTED(&fr->src_va, va_flags) &&
+	    (fr->src_va.va_flags & UF_COMPRESSED) != 0);
+	mode_t target_mode = VATTR_IS_ACTIVE(vap, va_mode)
+	    ? (vap->va_mode & ALLPERMS)
+	    : (VATTR_IS_SUPPORTED(&fr->src_va, va_mode) ? (fr->src_va.va_mode & ALLPERMS) : 0755);
+
+	VATTR_INIT(&fr->create_va);
+	VATTR_SET(&fr->create_va, va_type, VDIR);
+	VATTR_SET(&fr->create_va, va_mode, (target_mode & 0777) | S_IRWXU);
+	if (VATTR_IS_ACTIVE(vap, va_uid)) {
+		VATTR_SET(&fr->create_va, va_uid, vap->va_uid);
+	}
+	if (VATTR_IS_ACTIVE(vap, va_gid)) {
+		VATTR_SET(&fr->create_va, va_gid, vap->va_gid);
+	}
+	VATTR_SET(&fr->create_va, va_flags, 0);
+
+	error = VNOP_MKDIR(dvp, &tvp, cnp, &fr->create_va, ctx);
+	if (error != 0) {
+		hfs_free(fr, sizeof(*fr));
+		return error;
+	}
+
+	error = hfs_clone_copy_xattrs(fvp, tvp, ctx, &copied_decmpfs);
+	if (error != 0) {
+		goto fail;
+	}
+
+	/*
+	 * Do not invoke VNOP_READDIR on a dataless directory (UF_COMPRESSED),
+	 * which would trigger vfs_materialize_dir().
+	 */
+	if (!src_compressed) {
+		dirbuf = hfs_malloc_data(HFS_CLONE_READDIR_BUFSIZE);
+		uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+		if (dirbuf == NULL || uio == NULL) {
+			error = ENOMEM;
+			goto fail;
+		}
+
+		off_t dir_off = 0;
+		int eofflag = 0;
+		for (;;) {
+			uio_reset(uio, dir_off, UIO_SYSSPACE, UIO_READ);
+			(void)uio_addiov(uio, CAST_USER_ADDR_T(dirbuf), HFS_CLONE_READDIR_BUFSIZE);
+			error = VNOP_READDIR(fvp, uio, 0, &eofflag, NULL, ctx);
+			if (error != 0) {
+				goto fail;
+			}
+			size_t bytes = HFS_CLONE_READDIR_BUFSIZE - (size_t)uio_resid(uio);
+			dir_off = uio_offset(uio);
+			if (bytes == 0) {
+				break;
+			}
+
+			size_t pos = 0;
+			while (pos + offsetof(struct dirent, d_name) <= bytes) {
+				struct dirent *dp = (struct dirent *)(void *)(dirbuf + pos);
+				if (dp->d_reclen < offsetof(struct dirent, d_name) ||
+				    pos + dp->d_reclen > bytes) {
+					error = EIO;
+					goto fail;
+				}
+				pos += dp->d_reclen;
+				if (dp->d_ino == 0 || dp->d_namlen == 0 || dp->d_namlen > NAME_MAX) {
+					continue;
+				}
+				if ((dp->d_namlen == 1 && dp->d_name[0] == '.') ||
+				    (dp->d_namlen == 2 && dp->d_name[0] == '.' && dp->d_name[1] == '.')) {
+					continue;
+				}
+
+				bcopy(dp->d_name, fr->namebuf, dp->d_namlen);
+				fr->namebuf[dp->d_namlen] = '\0';
+
+				bzero(&fr->child_cn, sizeof(fr->child_cn));
+				fr->child_cn.cn_nameiop = LOOKUP;
+				fr->child_cn.cn_flags = ISLASTCN | NOFOLLOW;
+				fr->child_cn.cn_pnbuf = fr->namebuf;
+				fr->child_cn.cn_pnlen = dp->d_namlen + 1;
+				fr->child_cn.cn_nameptr = fr->namebuf;
+				fr->child_cn.cn_namelen = dp->d_namlen;
+				fr->child_cn.cn_context = ctx;
+
+				vnode_t child_src = NULLVP;
+				error = VNOP_LOOKUP(fvp, &child_src, &fr->child_cn, ctx);
+				if (error == ENOENT) {
+					error = 0;
+					continue;
+				}
+				if (error != 0) {
+					goto fail;
+				}
+
+				enum vtype ctype = vnode_vtype(child_src);
+				if (vnode_isnamedstream(child_src) ||
+				    (ctype == VDIR && (vnode_isvroot(child_src) ||
+				    vnode_ismount(child_src) || vnode_mountedhere(child_src) != NULL))) {
+					vnode_put(child_src);
+					error = EINVAL;
+					goto fail;
+				}
+				if (ctype != VREG && ctype != VLNK && ctype != VDIR) {
+					vnode_put(child_src);
+					error = EINVAL;
+					goto fail;
+				}
+
+				VATTR_INIT(&fr->child_va);
+				VATTR_INIT(&fr->parent_va);
+				if (dir_auth != NULL) {
+					error = dir_auth(&fr->child_va, 0, &fr->parent_va, fvp,
+					    vnode_mount(tvp), OP_VATTR_SETUP, flags, ctx, NULL);
+					if (error == 0) {
+						error = vnode_getattr(child_src, &fr->child_va, ctx);
+					}
+					if (error == 0 && fr->parent_va.va_active != 0) {
+						error = vnode_getattr(tvp, &fr->parent_va, ctx);
+					}
+					if (error == 0) {
+						error = dir_auth(&fr->child_va,
+						    KAUTH_VNODE_GENERIC_READ_BITS, &fr->parent_va,
+						    fvp, vnode_mount(tvp), OP_AUTHORIZE,
+						    flags, ctx, NULL);
+					}
+					(void)dir_auth(&fr->child_va, 0, &fr->parent_va, fvp,
+					    vnode_mount(tvp), OP_VATTR_CLEANUP, flags, ctx, NULL);
+					if (VATTR_IS_SUPPORTED(&fr->child_va, va_acl) &&
+					    fr->child_va.va_acl != NULL) {
+						kauth_acl_free(fr->child_va.va_acl);
+						fr->child_va.va_acl = NULL;
+					}
+					VATTR_CLEAR_ACTIVE(&fr->child_va, va_acl);
+				} else {
+					VATTR_WANTED(&fr->child_va, va_type);
+					VATTR_WANTED(&fr->child_va, va_mode);
+					VATTR_WANTED(&fr->child_va, va_flags);
+					VATTR_WANTED(&fr->child_va, va_uid);
+					VATTR_WANTED(&fr->child_va, va_gid);
+					error = vnode_getattr(child_src, &fr->child_va, ctx);
+					if (error == 0) {
+						if ((flags & VNODE_CLONEFILE_NOOWNERCOPY) ||
+						    !vfs_context_issuser(ctx)) {
+							VATTR_SET(&fr->child_va, va_uid,
+							    kauth_cred_getuid(vfs_context_ucred(ctx)));
+							VATTR_SET(&fr->child_va, va_gid,
+							    kauth_cred_getgid(vfs_context_ucred(ctx)));
+						}
+						if (VATTR_IS_SUPPORTED(&fr->child_va, va_flags)) {
+							VATTR_SET(&fr->child_va, va_flags,
+							    fr->child_va.va_flags & ~(UF_DATAVAULT | SF_RESTRICTED));
+						}
+					}
+				}
+				if (error != 0) {
+					vnode_put(child_src);
+					goto fail;
+				}
+
+				fr->child_cn.cn_nameiop = CREATE;
+				fr->child_cn.cn_flags = ISLASTCN | MAKEENTRY;
+				vnode_t child_dst = NULLVP;
+				error = hfs_clone_one(child_src, tvp, &child_dst, &fr->child_cn,
+				    &fr->child_va, flags, dir_auth, ctx, depth + 1, entries_done);
+				vnode_put(child_src);
+				if (child_dst != NULLVP) {
+					vnode_put(child_dst);
+				}
+				if (error != 0) {
+					goto fail;
+				}
+			}
+
+			if (eofflag) {
+				break;
+			}
+		}
+
+		uio_free(uio);
+		uio = NULL;
+		hfs_free_data(dirbuf, HFS_CLONE_READDIR_BUFSIZE);
+		dirbuf = NULL;
+	}
+
+	if (VATTR_IS_ACTIVE(vap, va_acl) && vap->va_acl != NULL) {
+		VATTR_INIT(&fr->acl_va);
+		VATTR_SET(&fr->acl_va, va_acl, vap->va_acl);
+		if (vnode_setattr(tvp, &fr->acl_va, ctx) == 0) {
+			VATTR_SET_SUPPORTED(vap, va_acl);
+		}
+	}
+
+	VATTR_INIT(&fr->final_va);
+	VATTR_SET(&fr->final_va, va_mode, target_mode);
+	hfs_clone_apply_timestamps(&fr->final_va, &fr->src_va);
+	if (VATTR_IS_ACTIVE(vap, va_flags)) {
+		uint32_t f = hfs_clone_sanitize_final_flags(vap->va_flags,
+		    copied_decmpfs, ctx);
+		VATTR_SET(&fr->final_va, va_flags, f);
+	}
+	error = vnode_setattr(tvp, &fr->final_va, ctx);
+	if (error != 0) {
+		goto fail;
+	}
+
+	VATTR_SET_SUPPORTED(vap, va_type);
+	VATTR_SET_SUPPORTED(vap, va_uid);
+	VATTR_SET_SUPPORTED(vap, va_gid);
+	VATTR_SET_SUPPORTED(vap, va_mode);
+	VATTR_SET_SUPPORTED(vap, va_flags);
+
+	hfs_free(fr, sizeof(*fr));
+	*vpp = tvp;
+	return 0;
+
+fail:
+	if (uio != NULL) {
+		uio_free(uio);
+	}
+	if (dirbuf != NULL) {
+		hfs_free_data(dirbuf, HFS_CLONE_READDIR_BUFSIZE);
+	}
+	if (tvp != NULLVP) {
+		hfs_clone_cleanup_tree(dvp, tvp, cnp, ctx, depth);
+		vnode_put(tvp);
+	}
+	hfs_free(fr, sizeof(*fr));
+	*vpp = NULLVP;
+	return error;
+}
+
+static int
+hfs_clone_one(vnode_t fvp, vnode_t dvp, vnode_t *vpp,
+    struct componentname *cnp, struct vnode_attr *vap, uint32_t flags,
+    hfs_dir_clone_auth_fn dir_auth, vfs_context_t ctx,
+    int depth, uint32_t *entries_done)
+{
+	if (*entries_done >= HFS_CLONE_MAX_ENTRIES) {
+		return ENOMEM;
+	}
+	(*entries_done)++;
+
+	switch (vnode_vtype(fvp)) {
+	case VREG:
+		return hfs_clone_vreg(fvp, dvp, vpp, cnp, vap, ctx);
+	case VLNK:
+		return hfs_clone_vlnk(fvp, dvp, vpp, cnp, vap, ctx);
+	case VDIR:
+		return hfs_clone_vdir(fvp, dvp, vpp, cnp, vap, flags,
+		    dir_auth, ctx, depth, entries_done);
+	default:
+		return EINVAL;
+	}
+}
+
+int
+hfs_vnop_clonefile(struct vnop_clonefile_args *ap)
+{
+	vnode_t fvp = ap->a_fvp;
+	vnode_t dvp = ap->a_dvp;
+	struct hfsmount *hfsmp;
+	uint32_t entries_done = 0;
+
+	if (ap->a_vpp != NULL) {
+		*ap->a_vpp = NULLVP;
+	}
+	if (fvp == NULLVP || dvp == NULLVP || ap->a_vpp == NULL ||
+	    ap->a_cnp == NULL || ap->a_vap == NULL) {
+		return EINVAL;
+	}
+
+	hfsmp = VTOHFS(dvp);
+	if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+		return EROFS;
+	}
+	if (vnode_mount(fvp) != vnode_mount(dvp)) {
+		return EXDEV;
+	}
+	if (vnode_isnamedstream(fvp)) {
+		return ENOTSUP;
+	}
+
+	return hfs_clone_one(fvp, dvp, ap->a_vpp, ap->a_cnp, ap->a_vap,
+	    ap->a_flags, ap->a_dir_clone_authorizer, ap->a_context,
+	    0, &entries_done);
+}
+
 int (**hfs_vnodeop_p)(void *);
 
 #define VOPFUNC int (*)(void *)
@@ -7792,6 +8827,7 @@ const struct vnodeopv_entry_desc hfs_vnodeop_entries[] = {
     { &vnop_pagein_desc, (VOPFUNC)hfs_vnop_pagein },		/* pagein */
     { &vnop_pageout_desc,(VOPFUNC) hfs_vnop_pageout },		/* pageout */
     { &vnop_copyfile_desc, (VOPFUNC)err_copyfile },		/* copyfile */
+    { &vnop_clonefile_desc, (VOPFUNC)hfs_vnop_clonefile },	/* clonefile */
     { &vnop_blktooff_desc, (VOPFUNC)hfs_vnop_blktooff },		/* blktooff */
     { &vnop_offtoblk_desc, (VOPFUNC)hfs_vnop_offtoblk },		/* offtoblk */
     { &vnop_blockmap_desc, (VOPFUNC)hfs_vnop_blockmap },			/* blockmap */

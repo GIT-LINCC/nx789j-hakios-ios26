@@ -77,6 +77,7 @@
 #include "hfs_macos_defs.h"
 #include "hfs_hotfiles.h"
 #include "hfs_fsctl.h"
+#include "hfs_fpfs_compat.h"
 
 __BEGIN_DECLS
 
@@ -485,6 +486,12 @@ typedef struct hfsmount {
 	};
 	// These lists are not sorted like a range list usually is
 	struct rl_head hfs_reserved_ranges[2];
+
+	/* FPFS / iCloud Drive sync-root registry (persisted on kHFSRootParentID EA) */
+	lck_mtx_t  hfs_syncroot_io_mutex;  /* outer lock: serializes B-tree persistence */
+	lck_mtx_t  hfs_syncroot_mutex;     /* inner leaf lock: protects RAM table */
+	uint32_t   hfs_syncroot_count;
+	uint32_t   hfs_syncroot_ids[HFS_SYNCROOT_MAX_ENTRIES];
 } hfsmount_t;
 
 /*
@@ -934,6 +941,15 @@ extern int check_for_dataless_file(struct vnode *vp, uint64_t op_type);
 extern int hfs_generate_document_id(struct hfsmount *hfsmp, uint32_t *docid);
 extern void hfs_pin_fs_metadata(struct hfsmount *hfsmp);
 
+/* FPFS / iCloud Drive sync-root registry helpers (hfs_xattr.c) */
+extern void hfs_syncroot_load(struct hfsmount *hfsmp);
+extern bool hfs_syncroot_contains(struct hfsmount *hfsmp, cnid_t cnid);
+extern int hfs_syncroot_set_flag(struct hfsmount *hfsmp, struct vnode *vp,
+    uint32_t flag, vfs_context_t context);
+extern int hfs_syncroot_find_ancestor(struct hfsmount *hfsmp, struct vnode *vp,
+    bool include_self, uint64_t *out_id);
+extern void hfs_syncroot_on_rmdir(struct hfsmount *hfsmp, cnid_t cnid);
+
 /* Return information about number of metadata blocks for volume */
 extern int hfs_getinfo_metadata_blocks(struct hfsmount *hfsmp, struct hfsinfo_metadata *hinfo);
 
@@ -1228,6 +1244,8 @@ int hfs_chown(struct vnode *vp, uid_t uid, gid_t gid, kauth_cred_t cred, struct 
 int hfs_vnop_create(struct vnop_create_args *ap);
 
 int hfs_vnop_remove(struct vnop_remove_args*);
+
+int hfs_vnop_clonefile(struct vnop_clonefile_args *ap);
 
 #define  kMaxSecsForFsync	5
 #define  HFS_SYNCTRANS		1
