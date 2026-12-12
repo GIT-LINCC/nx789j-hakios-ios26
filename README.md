@@ -10,15 +10,18 @@
 
 ---
 
-## 一、版本与主分支进展（`main`: `v59-wave61` / 最新 Release: `v58-wave53`）
+## 一、版本与主分支进展（`main`: `v76` / 最新 Release: `v58-wave53`）
 
-当前主分支（`main`）已推进至 **`v59-wave61`**（`2026-12-12`，最新已发布预编译 Release 镜像为 **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**）。近期主要更新如下：
+当前主分支（`main`）已推进至 **`v76`**（`2026-12-13`，最新已发布预编译 Release 镜像仍为 **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**）。近期主要更新如下：
 
-- **Adreno 830 GPU 算力与壁纸 VSync 优化（Wave 54–57，`Turnip gpu26` + `RedwoodMetal_gpu39`）**：启用硬件 IO 一致性（IO-Coherency），Turnip 补齐 BDA preamble 提升、A830 32-wave 占用率与 `ldg.a/stg.a` 直寻址，`RedwoodMetal` 优化 sub-word gate 与 64-lane TEW；实测 Geekbench 5 Metal Compute 从 `11127` 提升至 **`~14915`**（`docs/bench/android_gb5_20261211/` 留存同机原厂安卓对照基线），并修复锁屏动态壁纸 VSync 掉帧。
-- **OpenGL ES 视频渲染与 B 站播放/退出稳定性修复（Wave 58–61，`RedwoodMetal_gpu42` + `audiomxd` 默认注入）**：
-  - `RedwoodMetal_gpu40..42` 补齐 `IOGPUMetalResource` `-isComplete` / `-isPurgeable`、writable swizzle 放行、`metal2vulkan-air` 对 GLIR `air.mad.*` 向量乘加与旧版 `MTLB < 2.2`（省略 `MDSZ`）的兼容，以及 `AppleMetalGLRenderer` 私有图元 `GL_TRIANGLE_FAN`（`6`）/ `GL_LINE_LOOP`（`5`）前端降阶，解决 B 站等 OpenGL ES 播放器视频黑屏与卡顿；
-  - `pack_t155_full_platform.py` 将 `libredwood26_audiomxd.dylib` 改为默认从源码编译并写入 `etc/inject.conf`，消除 `airplayd` 禁用时 `com.apple.coremedia.endpointmanager.xpc` 死循环导致的内存压爆与 `audiomxd` `SIGTRAP` 崩溃（解决视频播放约 1 分钟后退出卡死与闪退）。
-- **一键单次试跑刷机脚本**：新增 [scripts/host/flash_trial.py](scripts/host/flash_trial.py)，自动识别手机当前处于 iOS（`hotd`）或 Android（`adb`），一键完成离线预检、安全切回 Slot B 与 Slot A 单次试跑（`retry=1`）刷入。
+- **免 SEP iCloud / AuthKit / `cloudd` 全链路身份对齐（`fd5d0bb`–`9771b89`）**：补齐 GSA `GsService2` / 4-tuple 与 `23G90` Anisette daemon 方法、阻止同步 MID 轮转、修复 2FA `-8004` 推送与 `redwood_anisetted` Jetsam 内存上限、打通 `accountsd` `AAAbsintheSigner` NAC 桥并严格对齐 `*.icloud.com` 与 `cloudd` 下游 ADI/GSA 令牌，实现脱离虚拟机的 iCloud 存储空间、备忘录同步与独立 APNs 推送（详见 [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)）。
+- **HFS+ 原生 FPFS / iCloud 云盘与全量 MTP 文件浏览（`v74–v76`）**：
+  - 在 XNU HFS+ 内核补齐 23G90 FileProvider / `bird` 所需的 APFS `fsctl`（持久化 sync-root、dataless `decmpfs` 占位、dir-stats/purgeable）、`VOL_CAP_INT_CLONE` 能力声明与原子语义 `hfs_vnop_clonefile`（支持 `VREG`/`VLNK`/`VDIR` 克隆与 dataless 免物化克隆），`bird` 与 `fileproviderd` 在 HFSX `/private/var` 上完整激活 `Mobile Documents` 并稳态保持 `0.0% CPU`、零崩溃；
+  - `redwood_mtpd` 开放完整 `/private/var/mobile` USB MTP 根目录浏览，`inject_fp26` 覆盖 `com.apple.DocumentManager.Service` 改善“我的 iPhone”/文件选择器目录可见性。
+- **Adreno 830 GPU 提速、Iris 硬解与系统温控优化（`v64–v73`，`RedwoodMetal_gpu53` + `Turnip gpu32`）**：
+  - 持续迭代 `RedwoodMetal` / `Turnip` 并引入进程外着色器缓存预热（`redwood-metal-primer`），Geekbench 5 Metal Compute 从 `~14915` 提升至 **`~19905`**；Geekbench 7 GPU 实测 `9931`（同机原厂安卓 Vulkan 基线 `19221`：纯算力子项如 Path Tracer / Face Tracking / Fluid Simulation 已达原生 `77%–80%`，2D 图像/纹理滤波子项约 `32%–36%`，仍在持续优化）；
+  - 完善 Iris 硬件视频解码（`nx789j_iris*` + `iris_vt_decoder.c`）与 CPU/GPU 功耗温控策略，并关闭开机进入苹果 logo 前的提示音（`hakios_dada_audio.c`）。
+- **OpenGL ES 视频渲染、B 站播放稳定性与一键试跑刷机（Wave 54–63）**：启用硬件 IO-Coherency、修复锁屏动态壁纸 VSync、补齐 OpenGL ES `GL_TRIANGLE_FAN`/`GL_LINE_LOOP` 降阶与 `audiomxd` 默认注入（解决 B 站视频黑屏与退出卡死/闪退），新增 [scripts/host/flash_trial.py](scripts/host/flash_trial.py) 自动完成 iOS/Android 识别与 Slot A 单次试跑刷入。
 - **前期基线（Wave 41–53，`v58-wave53`）**：
   - 内核按页透明 FairPlay 解密（`/dev/hakios_fp` + `/var/jb` VFS 隔离），原版 App Store 应用（含微信登录与短信切后台验证）保留原厂密文与签名正常运行；
   - `RedwoodMetal` 原生 OpenGL ES 3.0 与统一 EL3 TrustZone SCM 锁；
@@ -32,17 +35,17 @@
 | 模块 | 状态 | 说明 |
 | :--- | :---: | :--- |
 | 显示与触控 | 正常 | 1216×2688 @ 120 Hz 单层零拷贝直扫，支持真 0-nit 息屏，GT9916 240 Hz 触控 |
-| GPU（Adreno 830） | 正常 | 最高 1100 MHz，`RedwoodMetal_gpu42`（Metal + OpenGL ES 3.0，GB5 Metal `~14915`）+ `Turnip gpu26` |
+| GPU（Adreno 830） | 正常 | 最高 1100 MHz，`RedwoodMetal_gpu53`（Metal + OpenGL ES 3.0，GB5 Metal 最高 `~19905`、GB7 GPU `9931`）+ `Turnip gpu32` |
 | 硬件视频编解码 | 正常 | Iris VPU v3.5 系统级 `libredwood-vt.dylib`，支持 H.264/HEVC 4K 及 10-bit P010/HLG |
 | CPU 与温控风扇 | 正常 | Oryon 3 档策略（`hw.nx789j_cpu_profile`），Geekbench 5 实测 2071 / 7375，支持主动风扇温控 |
 | 5G/LTE 基带与通话 | 正常 | 5G/LTE 数据、VoLTE 通话、短信、独立听筒与 `AMIC3` 主麦，`LUN 5` 永久只读 |
 | Wi-Fi 7 与蓝牙 5.4 | 正常 | WCN7860 80 MHz 2SS（L1.1 省电 + 固件异常自动切 5G），QCC2072 蓝牙与蓝牙音频 |
-| 存储与持久化 | 正常 | 只读 APFS 系统卷（7.72 GiB）+ 可写 HFSX+Journal `/private/var`（5.5 GiB）+ CJK 字体包 |
+| 存储与持久化 | 正常 | 只读 APFS 系统卷（7.72 GiB）+ 可写 HFSX+Journal `/private/var`（5.5 GiB，支持 FPFS `fsctl` 与原子 `clonefile`）+ 完整 `/private/var/mobile` USB MTP + CJK 字体包 |
 | 相机（四摄） | 可用（持续调优） | 主摄 / 超广角 / 2x ISZ / 前置 UDC 接入原厂多帧与 HDR 库；暗室场景较接近原厂，户外逆光/夜景及 `pLTMStats` 仍在完善 |
 | 传感器、GNSS 与 NFC | 正常 | ADSP 传感器、L1+L5 GNSS、ST21NFC、AW86927 线性马达与物理静音滑块 |
-| Apple ID、App Store 与 iCloud | 正常（非 ADP） | 本地 `redwood_anisetted` + GSA/`*.icloud.com`/`cloudd` 全链路身份对齐 + 内核透明 FairPlay 解密；支持脱离虚拟机的 iCloud 存储空间、备忘录同步与独立 APNs 推送 |
+| Apple ID、App Store 与 iCloud | 正常（非 ADP） | 本地 `redwood_anisetted` + GSA/`*.icloud.com`/`cloudd` 全链路身份对齐 + HFSX FPFS（`bird`/`fileproviderd`）+ 内核透明 FairPlay 解密；支持脱离虚拟机的 iCloud 存储空间、备忘录/云盘基础能力与独立 APNs 推送 |
 | 越狱与 USB 调试 | 正常 | `/var/jb` 无根越狱（Procursus / Sileo / OpenSSH），Dual-CDC 串口 + `hotd` 高速 USB 通道与 SSH 隧道 |
-| 受限项 | 受限 | 不支持 Face ID / Touch ID、iCloud 高级数据保护（缺 SEP）、iCloud 云盘 FPFS、Apple Intelligence（无 ANE）、肩键与 RGB 灯效 |
+| 受限项 | 受限 | 不支持 Face ID / Touch ID、iCloud 高级数据保护（缺 SEP）、Apple Intelligence（无 ANE）、肩键与 RGB 灯效 |
 
 ---
 

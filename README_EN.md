@@ -10,15 +10,18 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 ---
 
-## 1. Status & Main Branch Progress (`main`: `v59-wave61` / Latest Release: `v58-wave53`)
+## 1. Status & Main Branch Progress (`main`: `v76` / Latest Release: `v58-wave53`)
 
-The `main` branch is now at **`v59-wave61`** (`2026-12-12`; latest published pre-built Release assets remain **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**). Recent highlights:
+The `main` branch is now at **`v76`** (`2026-12-13`; latest published pre-built Release assets remain **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**). Recent highlights:
 
-- **Adreno 830 GPU Compute & Wallpaper VSync (Wave 54–57, `Turnip gpu26` + `RedwoodMetal_gpu39`)**: Enabled hardware IO-coherency, Turnip BDA preamble hoisting, A830 32-wave occupancy, and direct `ldg.a/stg.a` addressing, plus `RedwoodMetal` sub-word gate and 64-lane TEW optimizations. Live Geekbench 5 Metal Compute climbed from `11127` to **`~14915`** (stock Android reference runs archived under `docs/bench/android_gb5_20261211/`), and lock-screen live wallpaper VSync stuttering is fixed.
-- **OpenGL ES Video Playback & Stability (Wave 58–61, `RedwoodMetal_gpu42` + Default-On `audiomxd` Stub)**:
-  - `RedwoodMetal_gpu40..42` adds `IOGPUMetalResource` `-isComplete`/`-isPurgeable`, writable swizzle handling, `metal2vulkan-air` support for GLIR `air.mad.*` vector FMAs and legacy `MTLB < 2.2` (omitted `MDSZ`), and frontend lowering of `AppleMetalGLRenderer` private `GL_TRIANGLE_FAN` (`6`) / `GL_LINE_LOOP` (`5`) primitives — fixing black video and hangs in OpenGL ES players such as Bilibili.
-  - `pack_t155_full_platform.py` now builds and injects `libredwood26_audiomxd.dylib` into `etc/inject.conf` by default, eliminating the `com.apple.coremedia.endpointmanager.xpc` retry storm (when `airplayd` is disabled), memory pressure sweeps, and `audiomxd` `SIGTRAP` crashes that froze/crashed video exit.
-- **Unified Trial Flasher**: Added [scripts/host/flash_trial.py](scripts/host/flash_trial.py), which auto-detects whether the phone is currently in iOS (`hotd`) or Android (`adb`), runs offline pre-flight checks, reboots cleanly to Slot B if needed, and flashes Slot A in single-trial (`retry=1`) mode.
+- **Full Non-SEP iCloud / AuthKit / `cloudd` Identity Alignment (`fd5d0bb`–`9771b89`)**: Aligned GSA `GsService2` / 4-tuple headers and missing `23G90` Anisette daemon methods, stopped sync MID rotation, fixed 2FA `-8004` push and `redwood_anisetted` Jetsam limits, enabled the `accountsd` `AAAbsintheSigner` NAC bridge, and aligned downstream `*.icloud.com` + `cloudd` ADI/GSA tokens for standalone iCloud Storage, Notes sync, and APNs push without a macOS VM (see [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)).
+- **Native HFS+ FPFS / iCloud Drive & Full MTP Root (`v74–v76`)**:
+  - Implemented 23G90 FileProvider / `bird` APFS `fsctl` compatibility (persistent sync-root table, dataless `decmpfs` placeholders, dir-stats/purgeable), `VOL_CAP_INT_CLONE`, and atomic `hfs_vnop_clonefile` (`VREG`/`VLNK`/`VDIR` + non-materializing dataless clones) in XNU HFS+; `bird` and `fileproviderd` activate `/private/var/mobile/Library/Mobile Documents/` cleanly and settle to `0.0% CPU` with zero crashes.
+  - Opened the full `/private/var/mobile` root in `redwood_mtpd` (instead of only `DCIM`/`Downloads`) and added `com.apple.DocumentManager.Service` coverage to `inject_fp26` for "On My iPhone" / document-picker visibility.
+- **Adreno 830 GPU Scaling, Iris HW Decode & Thermal Tuning (`v64–v73`, `RedwoodMetal_gpu53` + `Turnip gpu32`)**:
+  - Continued `RedwoodMetal` / `Turnip` tuning and added out-of-process Metal shader cache priming (`redwood-metal-primer`), lifting Geekbench 5 Metal Compute from `~14915` to **`~19905`**; Geekbench 7 GPU scores `9931` vs `19221` on stock Android Vulkan (pure compute subtests such as Path Tracer / Face Tracking / Fluid Simulation reach `77%–80%` of stock, while 2D image/texture filtering sits at `32%–36%` and remains an active optimization target).
+  - Expanded Iris hardware video decode (`nx789j_iris*` + `iris_vt_decoder.c`), tuned CPU/GPU power/thermal curves, and silenced the pre-Apple-logo boot beep (`hakios_dada_audio.c`).
+- **OpenGL ES Video Playback, Stability & Unified Flasher (Wave 54–63)**: Enabled hardware IO-coherency, fixed lock-screen live wallpaper VSync, added OpenGL ES `GL_TRIANGLE_FAN`/`GL_LINE_LOOP` lowering and default-on `audiomxd` stub injection (fixing Bilibili black screens and video-exit hangs/crashes), and added [scripts/host/flash_trial.py](scripts/host/flash_trial.py) for one-command iOS/Android auto-detection and Slot A single-trial flashing.
 - **Prior Baseline (Wave 41–53, `v58-wave53`)**:
   - In-kernel per-page FairPlay decryption (`/dev/hakios_fp` + `/var/jb` VFS isolation) preserving stock `cryptid=1` ciphertext and Apple signatures (WeChat login and SMS app-switching work normally);
   - Native OpenGL ES 3.0 and unified EL3 TrustZone SCM lock (`hakios_scm_call_ex()`);
@@ -32,17 +35,17 @@ The `main` branch is now at **`v59-wave61`** (`2026-12-12`; latest published pre
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
 | Display & Touch | Working | 1216×2688 @ 120 Hz single-layer zero-copy DPU scanout, true 0-nit OLED sleep, GT9916 240 Hz touch |
-| GPU (Adreno 830) | Working | Up to 1100 MHz, `RedwoodMetal_gpu42` (Metal + OpenGL ES 3.0, GB5 Metal `~14915`) + `Turnip gpu26` |
+| GPU (Adreno 830) | Working | Up to 1100 MHz, `RedwoodMetal_gpu53` (Metal + OpenGL ES 3.0, GB5 Metal up to `~19905`, GB7 GPU `9931`) + `Turnip gpu32` |
 | Hardware Video Codec | Working | System-wide Iris VPU v3.5 `libredwood-vt.dylib` (H.264/HEVC 4K and 10-bit P010/HLG) |
 | CPU & Cooling Fan | Working | 3 Oryon profiles (`hw.nx789j_cpu_profile`), Geekbench 5 2071 / 7375, PWM fan thermal control |
 | 5G/LTE Baseband & Calls | Working | 5G/LTE data, VoLTE calls, SMS, earpiece + `AMIC3` voice mic; `LUN 5` permanently read-only |
 | Wi-Fi 7 & Bluetooth 5.4 | Working | WCN7860 80 MHz 2SS (L1.1 power saving + RDDM failover to 5G), QCC2072 BT & BT audio |
-| Storage & Persistence | Working | Read-only APFS `/` (7.72 GiB) + writable HFSX+Journal `/private/var` (5.5 GiB) + CJK font bundle |
+| Storage & Persistence | Working | Read-only APFS `/` (7.72 GiB) + writable HFSX+Journal `/private/var` (5.5 GiB, FPFS `fsctl` & atomic `clonefile`) + full `/private/var/mobile` USB MTP + CJK font bundle |
 | Multi-Camera (4 Lenses) | Usable (Tuning) | Main / UW / 2x ISZ / Front UDC running stock MFNR/HDR libs; desk shots match stock closely, outdoor/night & `pLTMStats` still in progress |
 | Sensors, GNSS & NFC | Working | ADSP sensors, L1+L5 GNSS, ST21NFC, AW86927 linear haptics, mute slider HUD |
-| Apple ID, App Store & iCloud | Working (non-ADP) | Local `redwood_anisetted` + full GSA/`*.icloud.com`/`cloudd` identity alignment + in-kernel FairPlay pager; standalone iCloud Storage, Notes sync & APNs push (no VM required) |
+| Apple ID, App Store & iCloud | Working (non-ADP) | Local `redwood_anisetted` + full GSA/`*.icloud.com`/`cloudd` identity alignment + HFSX FPFS (`bird`/`fileproviderd`) + in-kernel FairPlay pager; standalone iCloud Storage, Notes/Drive basics & APNs push (no VM required) |
 | Jailbreak & USB Debug | Working | `/var/jb` rootless jailbreak (Procursus / Sileo / OpenSSH), Dual-CDC console + `hotd` high-speed USB/SSH tunnel |
-| Known Limits | Limited | No Face ID / Touch ID or iCloud ADP (no Apple SEP), no iCloud Drive FPFS, no Apple Intelligence (no ANE), shoulder triggers/RGB deferred |
+| Known Limits | Limited | No Face ID / Touch ID or iCloud ADP (no Apple SEP), no Apple Intelligence (no ANE), shoulder triggers/RGB deferred |
 
 ---
 
