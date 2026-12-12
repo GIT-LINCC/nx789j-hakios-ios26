@@ -245,10 +245,18 @@ def gate1_static_and_lf() -> None:
     assert "rw_apsd_secure_zero" in mtxt
     # GSA GsService2 identity alignment & missing AKAnisetteProvisioningDaemonProtocol hooks
     assert 'strcmp(base, "AppleIDAuthSupport") == 0' in mtxt
-    assert "rw_url_is_gsa_grandslam" in mtxt and "rw_gsa_prov_headers_valid" in mtxt
+    assert "rw_url_is_gsa_host" in mtxt and "rw_url_is_gsa_grandslam" in mtxt and "rw_gsa_prov_headers_valid" in mtxt
+    assert "rw_gsa_safe_op_name" in mtxt and "rw_gsa_format_safe_path" in mtxt
     assert "rw_hdr_is_redwood_internal" in mtxt and "rw_anisette_reprov_cooldown_allow" in mtxt
     assert "rw_fetch_anisette_headers_ex" in mtxt and "rw_trigger_anisette_reprovision" in mtxt
     assert "X-Redwood-GSA-Client-Info" in mtxt and "X-Redwood-GSA-Device-Id" in mtxt
+    assert "X-Apple-I-Provisioning-Device-Id" in mtxt
+    assert "gsas.apple.com" in mtxt and "idmsa.apple.com" in mtxt
+    assert "ak_addAttestationDataHeaders" in mtxt and "hook_ak_add_attest_hdrs" in mtxt
+    assert "ak_addClientInfoHeader" in mtxt and "hook_ak_add_client_info_hdr" in mtxt
+    assert "ak_addDeviceUDIDHeader" in mtxt and "hook_ak_add_device_udid_hdr" in mtxt
+    assert "ak_addProvisioningUDIDHeader" in mtxt and "hook_ak_add_prov_udid_hdr" in mtxt
+    assert "RW_AKD_GSA_DIAG_LOG_PATH" in mtxt and "rw_gsa_diag_append" in mtxt
     assert "AIASSession" in mtxt and "hook_aias_request_with_url" in mtxt
     assert "eraseAnisetteWithCompletion:" in mtxt and "hook_nat_erase" in mtxt
     assert "eraseAnisetteForDevice:completion:" in mtxt and "hook_svc_erase_dev" in mtxt
@@ -256,6 +264,11 @@ def gate1_static_and_lf() -> None:
     assert "setTimeAdjustmentWithServerTime:completion:" in mtxt and "hook_svc_set_time_adj" in mtxt and "hook_apc_set_time_adj" in mtxt
     assert "refreshBAADeviceTokenWithCompletion:" in mtxt and "hook_svc_refresh_baa" in mtxt and "hook_apc_refresh_baa" in mtxt
     assert "eraseWithCompletion:" in mtxt and "hook_apc_erase_comp" in mtxt
+    # sync* MUST NOT wipe profile.bin / rotate MID mid-login (only erase*/resetDeviceIdentity reprovision)
+    assert 'rw_trigger_anisette_reprovision("svc_sync")' not in mtxt
+    assert 'rw_trigger_anisette_reprovision("nat_sync")' not in mtxt
+    assert 'rw_trigger_anisette_reprovision("svc_sync_dev")' not in mtxt
+    assert 'rw_trigger_anisette_reprovision("apc_sync")' not in mtxt
     settings_py = REPO / "scripts/userland/build_settings_fix_t113.py"
     assert settings_py.is_file() and b"\r\n" not in settings_py.read_bytes()
     st113 = settings_py.read_text(encoding="utf-8")
@@ -1703,6 +1716,36 @@ int main(void) {
     assert(rw_url_is_gsa_grandslam("https://gsa.apple.com/grandslam\\GsService2") == false);
     assert(rw_url_is_gsa_grandslam("") == false);
     assert(rw_url_is_gsa_grandslam(NULL) == false);
+
+    assert(rw_url_is_gsa_host("https://gsa.apple.com/grandslam/GsService2") == true);
+    assert(rw_url_is_gsa_host("https://gsa.apple.com/grandslam/GsService2/fetchUserInfo") == true);
+    assert(rw_url_is_gsa_host("https://gsa.apple.com/appleid/settings/account/manage") == true);
+    assert(rw_url_is_gsa_host("https://gsa.apple.com/auth/verify/trusteddevice") == true);
+    assert(rw_url_is_gsa_host("https://gsas.apple.com/grandslam/GsService2/fetchconfigdata") == true);
+    assert(rw_url_is_gsa_host("HTTPS://IDMSA.APPLE.COM:443/appleauth/auth/signin") == true);
+    assert(rw_url_is_gsa_host("https://gsa.apple.com") == true);
+    assert(rw_url_is_gsa_host("http://gsa.apple.com/appleid") == false);
+    assert(rw_url_is_gsa_host("https://gsa.apple.com:8443/appleid") == false);
+    assert(rw_url_is_gsa_host("https://gsa.apple.com.evil.com/appleid") == false);
+    assert(rw_url_is_gsa_host("https://idmsa.apple.com.evil.com/auth") == false);
+    assert(rw_url_is_gsa_host("https://setup.icloud.com/setup/iosbuddy/loginDelegates") == false);
+    assert(rw_url_is_gsa_host("https://p26-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct") == false);
+    assert(rw_url_is_gsa_host("https://evil@gsa.apple.com/grandslam/GsService2") == false);
+    assert(rw_url_is_gsa_host("") == false);
+    assert(rw_url_is_gsa_host(NULL) == false);
+
+    assert(strcmp(rw_gsa_safe_op_name("init"), "init") == 0);
+    assert(strcmp(rw_gsa_safe_op_name("complete"), "complete") == 0);
+    assert(strcmp(rw_gsa_safe_op_name("apptokens"), "apptokens") == 0);
+    assert(strcmp(rw_gsa_safe_op_name("secret@email.com"), "other") == 0);
+    assert(strcmp(rw_gsa_safe_op_name(NULL), "none") == 0);
+    {
+        char sp[104];
+        rw_gsa_format_safe_path("https://gsa.apple.com/grandslam/GsService2/fetchUserInfo?token=SECRET#frag", sp, sizeof(sp));
+        assert(strcmp(sp, "gsa.apple.com/grandslam/GsService2/fetchUserInfo") == 0);
+        rw_gsa_format_safe_path(NULL, sp, sizeof(sp));
+        assert(sp[0] == '\0');
+    }
 
     assert(rw_gsa_prov_headers_valid(
         "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
