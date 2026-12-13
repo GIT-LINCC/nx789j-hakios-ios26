@@ -79,8 +79,8 @@ def test_static() -> None:
     gpu_s = GPU_C.read_text(encoding="utf-8")
     cpu_s = CPU_C.read_text(encoding="utf-8")
 
-    # Zero new boot-args
-    assert len(re.findall(r"\bTUNABLE\s*\(", gpu_s)) == 15
+    # Keep the source contract aligned with the 18 GPU tunables, including v80 LLCC controls.
+    assert len(re.findall(r"\bTUNABLE\s*\(", gpu_s)) == 18
     assert len(re.findall(r"\bPE_parse_boot_argn\s*\(", gpu_s)) == 4
 
     # FP_ARITH=0 on all new w23e pure helpers
@@ -149,11 +149,11 @@ static uint64_t next_u64(void) {{
 }}
 
 int main(void) {{
-    /* 1. dada_gpu_r1_inflight_burst_active: 12 ms threshold, dark=false, >500 ms false */
+    /* 1. dada_gpu_r1_inflight_burst_active: 12 ms threshold, dark=false, >2000 ms false (v77) */
     assert(!dada_gpu_r1_inflight_burst_active(1011999999ULL, 1000000000ULL, false));
     assert( dada_gpu_r1_inflight_burst_active(1012000000ULL, 1000000000ULL, false));
-    assert( dada_gpu_r1_inflight_burst_active(1500000000ULL, 1000000000ULL, false));
-    assert(!dada_gpu_r1_inflight_burst_active(1500000001ULL, 1000000000ULL, false));
+    assert( dada_gpu_r1_inflight_burst_active(3000000000ULL, 1000000000ULL, false));
+    assert(!dada_gpu_r1_inflight_burst_active(3000000001ULL, 1000000000ULL, false));
     assert(!dada_gpu_r1_inflight_burst_active(1020000000ULL, 1000000000ULL, true));
     assert(!dada_gpu_r1_inflight_burst_active(1020000000ULL, 0ULL, false));
     assert(!dada_gpu_r1_inflight_burst_active(999999999ULL,  1000000000ULL, false));

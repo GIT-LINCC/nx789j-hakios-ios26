@@ -138,7 +138,23 @@ hold(void)
 #define CMD_DB_PHYS             0x81c60000UL    /* dt: aop_cmd_db_region */
 #define CMD_DB_SIZE             0x20000UL
 
+/* Wave-81: SM8750 LLCC v6 (nx789j-stock.dts cache-controller@24800000, Linux llcc-qcom.c)
+ * NOTE: 0x41000..0x4208c (ATTR/WRS) are QHEE XPU-locked after UEFI exit on retail NX789J;
+ * XBL pre-programs slice attributes, so XNU ONLY reads HW_INFO/STATUS0 and toggles ACT_CTRL/STATUS/CLEAR. */
+#define LLCC0_PHYS              0x24800000UL
+#define LLCC_BCAST_OR_PHYS      0x26800000UL
+#define LLCC_BCAST_AND_PHYS     0x26c00000UL
+#define LLCC_MAP_SIZE           0x80000UL       /* covers 0..0x3f008 ACT/STATUS/CLEAR and 0x64000..0x6400c HW_INFO/STATUS0 */
+#define LLCC_V6_HW_INFO_OFF     0x64000UL
+#define LLCC_V6_STATUS0_OFF     0x6400cUL
+#define LLCC_ACT_CTRL_OFF(sid)  ((uint64_t)(sid) * 0x1000UL)
+#define LLCC_STATUS_OFF(sid)    (4UL + (uint64_t)(sid) * 0x1000UL)
+#define LLCC_ACT_CLEAR_OFF(sid) (8UL + (uint64_t)(sid) * 0x1000UL)
+#define LLCC_GPU_SCID           9u              /* sun_data: LLCC_GPU (5632 KiB, bonus_ways=0xffffffff) */
+#define LLCC_GPUHTW_SCID        11u             /* sun_data: LLCC_GPUHTW (512 KiB, bonus_ways=0xffffffff) */
+
 static vm_offset_t gcc, gpucc, gpu, smmu;
+static vm_offset_t llcc0, llcc_bcast_or, llcc_bcast_and;
 
 static uint32_t
 G(uint32_t reg)                         /* a register of the GPU block, by its word number */
@@ -355,6 +371,7 @@ phase_power(void)
 #define PTE_UNPRIVILEGED        (1ull << 6)
 #define PTE_READ_ONLY           (1ull << 7)
 #define PTE_ATTR_CACHE          (1ull << 2)     /* MAIR0[1] = 0xff: Normal Inner/Outer WB-RWA (Linux ARM_LPAE_MAIR_ATTR_IDX_CACHE) */
+#define PTE_ATTR_OUTER_CACHE    (3ull << 2)     /* MAIR0[3] = 0xf4: Normal Inner NC, Outer WB-RWA (Linux ARM_LPAE_MAIR_ATTR_IDX_INC_OCACHE / QCOM LLCC) */
 #define PTE_SHARED              (2ull << 8)
 #define PTE_INNER_SHARED        (3ull << 8)     /* SH = 0b11: Inner Shareable (Linux ARM_LPAE_PTE_SH_IS) */
 #define PTE_ACCESSED            (1ull << 10)
@@ -363,12 +380,28 @@ phase_power(void)
 #define PTE_GMU                 (PTE_SHARED | PTE_ACCESSED | PTE_NOT_GLOBAL)
 #define PTE_CORE                (PTE_GMU | PTE_UNPRIVILEGED)
 #define PTE_CORE_COHERENT       (PTE_ATTR_CACHE | PTE_INNER_SHARED | PTE_ACCESSED | PTE_NOT_GLOBAL | PTE_UNPRIVILEGED)
+#define PTE_CORE_LLCC           (PTE_ATTR_OUTER_CACHE | PTE_SHARED | PTE_ACCESSED | PTE_NOT_GLOBAL | PTE_UNPRIVILEGED)
 
 /* Pure-integer Wave-54 SMMU PTE & boot-time hardware IO-coherency verifier (host-testable, FP_ARITH=0). */
 static inline uint64_t
 dada_gpu_pte_for_attrs_w54(bool read_only, bool coherent, bool iocoher_ready)
 {
 	uint64_t base = (coherent && iocoher_ready) ? PTE_CORE_COHERENT : PTE_CORE;
+	return base | (read_only ? PTE_READ_ONLY : 0ull);
+}
+
+static inline uint64_t
+dada_gpu_pte_for_attrs_v81(bool read_only, bool coherent, bool iocoher_ready, bool llcc_pte_en, bool llcc_ready)
+{
+	uint64_t base;
+
+	if (coherent && iocoher_ready) {
+		base = PTE_CORE_COHERENT;
+	} else if (llcc_pte_en && llcc_ready) {
+		base = PTE_CORE_LLCC;
+	} else {
+		base = PTE_CORE;
+	}
 	return base | (read_only ? PTE_READ_ONLY : 0ull);
 }
 
@@ -1085,8 +1118,81 @@ static TUNABLE(uint32_t, gpu_active_floor_cfg, "dadagpu_active_floor", 7);     /
 static TUNABLE(uint32_t, gpu_active_hold_ms, "dadagpu_active_hold_ms", 400);   /* hold window (ms) after slow GPU submit */
 static TUNABLE(uint32_t, gpu_active_hot_dc, "dadagpu_floor_hot_dc", 810);      /* thermal cutoff in 0.1 C (default 81.0 C < dadahot 85 C) */
 static TUNABLE(uint32_t, gpu_splash_zc_cfg, "dadascan_zc", 0);                 /* opt-in zero-copy DPU splash scanout probe (0=off until verified) */
+/* Pure-integer Wave-80 SM8750 LLCC v6 & A8XX GBIF_SCACHE helpers (host-testable, FP_ARITH=0). */
+static inline bool
+dada_gpu_llcc_v6_valid(uint32_t hw_info, uint32_t status0, uint32_t *num_banks_out)
+{
+	if (hw_info < 0x06000000u || hw_info == 0xffffffffu) {
+		return false;
+	}
+	uint32_t banks = (status0 >> 28) & 0xfu;
+	if (banks < 1u || banks > 8u) {
+		return false;
+	}
+	if (num_banks_out != NULL) {
+		*num_banks_out = banks;
+	}
+	return true;
+}
+
+static inline uint32_t
+dada_gpu_llcc_v6_attr2(uint32_t cache_mode, bool fixed_size, uint32_t priority)
+{
+	return (cache_mode & 0x3u) | (fixed_size ? (1u << 8) : 0u) | ((priority & 0x7u) << 12);
+}
+
+static inline uint32_t
+dada_gpu_llcc_v6_attr3_lines(uint32_t max_cap_kb, uint32_t num_banks)
+{
+	if (num_banks == 0u) {
+		return 0u;
+	}
+	return ((max_cap_kb * 1024u) / num_banks) >> 6;
+}
+
+static inline uint32_t
+dada_gpu_gbif_scache_cntl1_a8xx(uint32_t gpu_scid)
+{
+	uint32_t s = gpu_scid & 0x3fu;
+	return (s << 24) | (s << 18) | (s << 12) | (s << 6) | s;
+}
+
+static inline uint32_t
+dada_gpu_gbif_scache_cntl0_a8xx(uint32_t gpu_scid)
+{
+	uint32_t s = gpu_scid & 0x3fu;
+	return (s << 22) | (s << 16) | (s << 10) | (1u << 8);
+}
+
+static inline bool
+dada_gpu_llcc_slice_is_programmed(uint32_t attr1_bonus_ways, uint32_t attr3_max_cap)
+{
+	return attr1_bonus_ways != 0u || attr3_max_cap != 0u;
+}
+
+static inline uint32_t
+dada_gpu_llcc_pte_attr_idx_v81(bool coherent, bool iocoher_ready, bool llcc_pte_en, bool llcc_ready)
+{
+	if (coherent && iocoher_ready) {
+		return 1u;      /* MAIR0[1] = 0xff (Inner/Outer WB-RWA) */
+	}
+	if (llcc_pte_en && llcc_ready) {
+		return 3u;      /* MAIR0[3] = 0xf4 (Inner NC, Outer WB-RWA / QCOM LLCC) */
+	}
+	return 0u;              /* MAIR0[0] = 0x44 (Inner/Outer NC) */
+}
+/* ---- End pure v80 SM8750 LLCC v6 & A8XX GBIF_SCACHE helpers ---- */
+
 static TUNABLE(uint32_t, gpu_iocoher_arg, "dadagpu_iocoher", 1);               /* Wave-54: hardware IO-coherency probe & MSM_BO_CACHED_COHERENT (0=WC only) */
+static TUNABLE(uint32_t, gpu_llcc_arg, "dadagpu_llcc", 1);                     /* Wave-81: XPU-safe SM8750 LLCC v6 (1=on, 0=off; never touches 0x41000 ATTR) */
+static TUNABLE(uint32_t, gpu_llcc_pte_arg, "dadagpu_llcc_pte", 0);             /* Wave-81: opt-in MAIR0[3]=0xf4 Outer-WBWA PTE for non-coherent BOs (runtime A/B) */
 static bool gpu_iocoher_ok;                                                    /* verified true ONLY after boot-time bidirectional CPU<->GPU snoop self-test */
+static bool gpu_llcc_ready;                                                    /* true when SM8750 LLCC v6 + SCID 9/11 are verified & armed */
+static volatile uint32_t gpu_llcc_en;                                          /* runtime sysctl hw.nx789j_gpu_llcc (0=off, 1=on) */
+static volatile uint32_t gpu_llcc_pte_en;                                      /* runtime sysctl hw.nx789j_gpu_llcc_pte (0=off, 1=MAIR0[3]=0xf4 for user BOs) */
+static volatile uint32_t gpu_llcc_active;                                      /* 1 while LLCC_GPU / GBIF_SCACHE_CNTL0/1 is currently active */
+static volatile uint32_t gpu_llcc_slices_on;                                   /* 1 if ACT_CTRL slices 9/11 were activated by us */
+static volatile uint64_t gpu_llcc_activations;                                 /* telemetry: LLCC_GPU activate transitions */
 static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw, gpu_splash_zc_ok;
 static volatile uint32_t gpu_submit_inflight, gpu_hfi_inflight;
 static volatile uint64_t gpu_slumber_entries, gpu_slumber_wakes;
@@ -1101,7 +1207,7 @@ static uint32_t gpu_cur_bus;                    /* actual GMU RPMh DDR bus level
 static uint32_t gpu_slumber_entry_bus;          /* GMU DDR bus level captured at OOB_GPU clear (0=clean) */
 static uint64_t gpu_slumber_bw_blocked;         /* slumber entries aborted because DDR BW was non-zero */
 static uint64_t gpu_preempt_log_windows;        /* active 10 s preemption windows (COM6 log rate-limit) */
-static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx;
+static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx, gpu_therm_cap_idx;
 static uint32_t gpu_last_requested_speed = 9;
 static uint64_t gpu_last_mid_ns, gpu_last_heavy_ns, gpu_last_burst_ns, gpu_r1_active_since_ns;
 static uint64_t gpu_last_r1_submit_ns, gpu_last_r1_launch_ns;
@@ -1888,6 +1994,149 @@ ring_run(const char *what)
 }
 
 static bool
+gpu_llcc_slice_op(uint32_t sid, bool activate)
+{
+	if (llcc_bcast_or == 0 || llcc_bcast_and == 0 || sid >= 64u) {
+		return false;
+	}
+	uint32_t st_now = rd(llcc_bcast_or + LLCC_STATUS_OFF(sid));
+	if (activate && (st_now & 1u) != 0u && (st_now & 2u) == 0u) {
+		return true;
+	}
+	if (!activate && (st_now & 2u) != 0u && (st_now & 1u) == 0u) {
+		return true;
+	}
+	uint32_t opcode = activate ? (1u << 1) : (2u << 1);
+	uint32_t wait_clear_bit = activate ? 2u : 1u;
+	wr(llcc_bcast_or + LLCC_ACT_CTRL_OFF(sid), opcode | 1u);
+	wr(llcc_bcast_or + LLCC_ACT_CTRL_OFF(sid), opcode);
+
+	bool done = false;
+	for (int i = 0; i < 200; i++) {
+		if ((rd(llcc_bcast_and + LLCC_STATUS_OFF(sid)) & (1u << 4)) != 0u) {
+			done = true;
+			break;
+		}
+		sleep_us(5);
+	}
+	if (!done) {
+		return false;
+	}
+	done = false;
+	for (int i = 0; i < 200; i++) {
+		if ((rd(llcc_bcast_or + LLCC_STATUS_OFF(sid)) & wait_clear_bit) == 0u) {
+			done = true;
+			break;
+		}
+		sleep_us(5);
+	}
+	wr(llcc_bcast_or + LLCC_ACT_CLEAR_OFF(sid), 1u);
+	return done;
+}
+
+static void
+gpu_llcc_set_active_locked(bool on)
+{
+	uint32_t en = __atomic_load_n(&gpu_llcc_en, __ATOMIC_ACQUIRE);
+	if (on) {
+		if (!gpu_llcc_ready || en == 0u) {
+			return;
+		}
+		if (gpu_llcc_slice_op(LLCC_GPU_SCID, true)) {
+			(void)gpu_llcc_slice_op(LLCC_GPUHTW_SCID, true);
+			__atomic_store_n(&gpu_llcc_slices_on, 1u, __ATOMIC_RELEASE);
+			Gw(G8_GBIF_SCACHE_CNTL1, dada_gpu_gbif_scache_cntl1_a8xx(LLCC_GPU_SCID));
+			Gw(G8_GBIF_SCACHE_CNTL0, dada_gpu_gbif_scache_cntl0_a8xx(LLCC_GPU_SCID));
+			__atomic_store_n(&gpu_llcc_active, 1u, __ATOMIC_RELEASE);
+			__atomic_add_fetch(&gpu_llcc_activations, 1ull, __ATOMIC_RELAXED);
+		}
+	} else {
+		if (__atomic_load_n(&gpu_llcc_active, __ATOMIC_ACQUIRE) == 0u) {
+			return;
+		}
+		Gw(G8_GBIF_SCACHE_CNTL0, 0u);
+		Gw(G8_GBIF_SCACHE_CNTL1, 0u);
+		(void)G(G8_GBIF_SCACHE_CNTL0);
+		if (__atomic_load_n(&gpu_llcc_slices_on, __ATOMIC_ACQUIRE) != 0u) {
+			(void)gpu_llcc_slice_op(LLCC_GPU_SCID, false);
+			(void)gpu_llcc_slice_op(LLCC_GPUHTW_SCID, false);
+			__atomic_store_n(&gpu_llcc_slices_on, 0u, __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&gpu_llcc_active, 0u, __ATOMIC_RELEASE);
+	}
+}
+
+static bool
+gpu_llcc_enable_locked(bool enable)
+{
+	if (!enable) {
+		gpu_llcc_set_active_locked(false);
+		__atomic_store_n(&gpu_llcc_en, 0u, __ATOMIC_RELEASE);
+		return true;
+	}
+	if (llcc0 == 0) {
+		llcc0 = ml_io_map(LLCC0_PHYS, LLCC_MAP_SIZE);
+	}
+	if (llcc_bcast_or == 0) {
+		llcc_bcast_or = ml_io_map(LLCC_BCAST_OR_PHYS, LLCC_MAP_SIZE);
+		llcc_bcast_and = ml_io_map(LLCC_BCAST_AND_PHYS, LLCC_MAP_SIZE);
+	}
+	if (llcc0 == 0 || llcc_bcast_or == 0 || llcc_bcast_and == 0) {
+		say("llcc: MMIO map failed\n");
+		return false;
+	}
+	if (!gpu_llcc_ready) {
+		uint32_t hw_info = rd(llcc_bcast_or + LLCC_V6_HW_INFO_OFF);
+		uint32_t status0 = rd(llcc0 + LLCC_V6_STATUS0_OFF);
+		uint32_t num_banks = 0u;
+		bool ok_v6 = dada_gpu_llcc_v6_valid(hw_info, status0, &num_banks);
+		say("llcc: SM8750 v6 probe ok=%u info=%08x st0=%08x banks=%u\n",
+		    ok_v6 ? 1u : 0u, hw_info, status0, num_banks);
+		if (!ok_v6) {
+			return false;
+		}
+		gpu_llcc_ready = true;
+	}
+	uint32_t st9_pre = rd(llcc_bcast_or + LLCC_STATUS_OFF(LLCC_GPU_SCID));
+	uint32_t st11_pre = rd(llcc_bcast_or + LLCC_STATUS_OFF(LLCC_GPUHTW_SCID));
+	bool s9_ok = gpu_llcc_slice_op(LLCC_GPU_SCID, true);
+	bool s11_ok = gpu_llcc_slice_op(LLCC_GPUHTW_SCID, true);
+	if (!s9_ok) {
+		say("llcc: slice 9 activate TIMEOUT (pre=%08x now=%08x)\n",
+		    st9_pre, rd(llcc_bcast_or + LLCC_STATUS_OFF(LLCC_GPU_SCID)));
+		return false;
+	}
+	Gw(G8_GBIF_SCACHE_CNTL1, dada_gpu_gbif_scache_cntl1_a8xx(LLCC_GPU_SCID));
+	Gw(G8_GBIF_SCACHE_CNTL0, dada_gpu_gbif_scache_cntl0_a8xx(LLCC_GPU_SCID));
+	uint32_t c0 = G(G8_GBIF_SCACHE_CNTL0);
+	uint32_t c1 = G(G8_GBIF_SCACHE_CNTL1);
+	__atomic_store_n(&gpu_llcc_en, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_llcc_slices_on, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_llcc_active, 1u, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&gpu_llcc_activations, 1ull, __ATOMIC_RELAXED);
+	say("llcc: ACTIVE s9=%08x->%08x s11=%08x(ok=%u) gbif=%08x/%08x pte=%u\n",
+	    st9_pre, rd(llcc_bcast_or + LLCC_STATUS_OFF(LLCC_GPU_SCID)),
+	    st11_pre, s11_ok ? 1u : 0u, c0, c1,
+	    __atomic_load_n(&gpu_llcc_pte_en, __ATOMIC_RELAXED));
+	return true;
+}
+
+static void
+gpu_llcc_boot_init(void)
+{
+	gpu_llcc_ready = false;
+	__atomic_store_n(&gpu_llcc_active, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_llcc_slices_on, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_llcc_pte_en, gpu_llcc_pte_arg != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+	if (gpu_llcc_arg == 0u) {
+		__atomic_store_n(&gpu_llcc_en, 0u, __ATOMIC_RELEASE);
+		say("6: GPU LLCC disabled (dadagpu_llcc=0)\n");
+		return;
+	}
+	(void)gpu_llcc_enable_locked(true);
+}
+
+static bool
 phase_core_start(void)
 {
 	const uint8_t *sqe, *aqe;
@@ -1961,6 +2210,7 @@ phase_core_start(void)
 		}
 	}
 	aperture(PIPE_NONE);
+
 	Gw(G8_RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | 0xcfffff);
 	Gw(G8_RBBM_SLICE_INTERFACE_HANG_INT_CNTL, 1u << 30);
 	/* a8xx_set_ubwc_config for sm8750 (UBWC 5.0, highest bank bit 16: hbb 3, swizzling on, version tag 4) */
@@ -2254,6 +2504,7 @@ phase_core_commands(void)
 			say("6: hardware IO-coherency self-test: SKIP (map failed, WC fallback)\n");
 		}
 	}
+	gpu_llcc_boot_init();
 	return true;
 }
 
@@ -2487,8 +2738,10 @@ bool dada_gpu_map_ex(uint64_t address, uint64_t phys, bool read_only, bool coher
 bool
 dada_gpu_map_ex(uint64_t address, uint64_t phys, bool read_only, bool coherent)
 {
+	bool llcc_pte = __atomic_load_n(&gpu_llcc_pte_en, __ATOMIC_ACQUIRE) != 0u;
+	bool llcc_ok = gpu_llcc_ready && __atomic_load_n(&gpu_llcc_en, __ATOMIC_ACQUIRE) != 0u;
 	return space_map(&core_space, address, phys,
-	    dada_gpu_pte_for_attrs_w54(read_only, coherent, dada_gpu_iocoher_ready()));
+	    dada_gpu_pte_for_attrs_v81(read_only, coherent, dada_gpu_iocoher_ready(), llcc_pte, llcc_ok));
 }
 
 bool
@@ -2505,7 +2758,10 @@ dada_gpu_map_range_ex(uint64_t address, uint64_t phys, uint64_t size, bool read_
 	if (size == 0 || ((address | phys | size) & 4095ull) != 0) {
 		return false;
 	}
-	uint64_t attr = dada_gpu_pte_for_attrs_w54(read_only, coherent, dada_gpu_iocoher_ready()) | PTE_PAGE;
+	bool llcc_pte = __atomic_load_n(&gpu_llcc_pte_en, __ATOMIC_ACQUIRE) != 0u;
+	bool llcc_ok = gpu_llcc_ready && __atomic_load_n(&gpu_llcc_en, __ATOMIC_ACQUIRE) != 0u;
+	uint64_t attr = dada_gpu_pte_for_attrs_v81(read_only, coherent, dada_gpu_iocoher_ready(),
+	    llcc_pte, llcc_ok) | PTE_PAGE;
 	uint64_t off = 0;
 
 	while (off < size) {
@@ -2705,7 +2961,9 @@ gpu_panel_is_dark(void)
 }
 
 /* Pure-integer submission duration filter & active-floor classifier (host-testable, FP_ARITH=0):
- * - Rejects >500 ms (9,600,000 ticks @ 19.2 MHz) corrupted/cross-slumber spans so busy_us & DVFS never spike.
+ * - Rejects >2000 ms (38,400,000 ticks @ 19.2 MHz; raised from 500 ms in v77 so 500..1500 ms heavy
+ *   compute passes like Fluid Simulation keep full busy_us / DDR 0x3fff / 1100 MHz DVFS while still
+ *   rejecting multi-second corrupted/cross-slumber spans).
  * - Filters preempted Ring-1 wall-time spans (which include Ring-0 foreground work in between) from double-counting
  *   busy_ticks and falsely spiking active floor to 607/734 MHz while preserving 100% Ring-0 120 Hz/3D responsiveness.
  * - Suppresses active-floor stamping during dark screen so wakeups never inherit stale high-frequency spikes.
@@ -2714,7 +2972,7 @@ static inline uint32_t
 dada_gpu_classify_submit_ticks(uint64_t ticks, uint32_t ring_idx, bool preempted, bool panel_dark,
     uint64_t *busy_ticks_out)
 {
-	if (ticks == 0ull || ticks > 9600000ull) {
+	if (ticks == 0ull || ticks > 38400000ull) {
 		if (busy_ticks_out != NULL) {
 			*busy_ticks_out = 0ull;
 		}
@@ -2754,7 +3012,7 @@ dada_gpu_r1_preempt_net_ticks(uint64_t wall_ticks, uint64_t r0_delta_ticks, uint
 	if (busy_ticks_out != NULL) {
 		*busy_ticks_out = 0ull;
 	}
-	if (ring_idx == 0u || !preempted || wall_ticks == 0ull || wall_ticks > 9600000ull) {
+	if (ring_idx == 0u || !preempted || wall_ticks == 0ull || wall_ticks > 38400000ull) {
 		return 0u;
 	}
 	uint64_t net = (wall_ticks > r0_delta_ticks) ? (wall_ticks - r0_delta_ticks) : 0ull;
@@ -2789,7 +3047,7 @@ dada_gpu_inflight_ticks(uint64_t t0, uint64_t t1, uint64_t hw_now, uint32_t ring
 		return 0ull;
 	}
 	uint64_t dt = hw_now - t0;
-	if (dt > 9600000ull) {
+	if (dt > 38400000ull) {
 		return 0ull;
 	}
 	if (ring_idx != 0u) {
@@ -2824,7 +3082,7 @@ dada_gpu_r1_preempt_floor_tier(uint64_t ticks, uint32_t ring_idx, bool preempted
 	if (panel_dark || ring_idx == 0u || !preempted) {
 		return 0u;
 	}
-	if (ticks < 384000ull || ticks > 9600000ull) {
+	if (ticks < 384000ull || ticks > 38400000ull) {
 		return 0u;
 	}
 	if (ticks >= 768000ull) {
@@ -2843,7 +3101,7 @@ dada_gpu_r1_preempt_floor_tier(uint64_t ticks, uint32_t ring_idx, bool preempted
 static inline uint32_t
 dada_gpu_compute_burst_floor_tier(uint64_t ticks, bool panel_dark)
 {
-	if (panel_dark || ticks < 288000ull || ticks > 9600000ull) {
+	if (panel_dark || ticks < 288000ull || ticks > 38400000ull) {
 		return 0u;
 	}
 	return 3u;
@@ -2859,7 +3117,7 @@ dada_gpu_r1_inflight_burst_active(uint64_t now_ns, uint64_t r1_since_ns, bool pa
 		return false;
 	}
 	uint64_t elapsed = now_ns - r1_since_ns;
-	return elapsed >= 12000000ull && elapsed <= 500000000ull;
+	return elapsed >= 12000000ull && elapsed <= 2000000000ull;
 }
 
 /* Pure-integer hardware-gated Ring-1 in-flight burst detector (v71, host-testable, FP_ARITH=0):
@@ -3933,6 +4191,9 @@ gpu_oob_wake_locked(void)
 		granted = G(G8_GMU_GMU2HOST_INTR_INFO);
 	}
 	Gw(G8_GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	if ((granted & (1u << 31)) != 0u) {
+		gpu_llcc_set_active_locked(true);
+	}
 	__atomic_store_n(&gpu_slumber_entry_bus, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
 	{
@@ -5136,6 +5397,7 @@ gpu_block_stop_for(bool poweroff)
 	if (core_powered && gmu_runs) {
 		uint32_t empty[2] = { 0, 0 };
 
+		gpu_llcc_set_active_locked(false);
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);         /* OOB GPU clear */
 		sleep_ms(5);
 		/* Poweroff bounds HFI prepare-slumber to 30 ms before CM3 reset + CX collapse; reboot keeps full 1000 ms. */
@@ -5653,27 +5915,124 @@ dada_gpu_active_floor_index_v70(uint32_t active_floor_cfg, bool panel_dark_or_id
 	    speed_count);
 }
 
+/* Pure-integer v78 thermal-aligned active-render GPU floor & cap coordination (host-testable, FP_ARITH=0):
+ * - Coordinates with hakios_dada_cpu.c via gpu_temp_dc & therm_cap_idx so active_floor NEVER
+ *   overrides a lowered thermal gpu_cap (eliminating the 660 <-> 1100 MHz bang-bang sawtooth).
+ * - When v78_en is true (default hw.nx789j_gpu_therm_v78=1), aligns the default 81.0 C floor
+ *   cutoff to 88.0 C (clamped 60.0..90.0 C, safely below 92.0 C passive hot & 110.0 C Stock DT)
+ *   and monitors MAX(soc_temp_dc, gpu_temp_dc) instead of soc_temp_dc alone.
+ * - Preserves 100% legacy v70 behavior when v78_en==false or panel_dark_or_idle==true. */
+static inline int32_t
+dada_gpu_active_hot_cutoff_v78(int32_t hot_dc, bool v78_en)
+{
+	int32_t eff = (v78_en && hot_dc == 810) ? 880 : hot_dc;
+	int32_t hi = v78_en ? 900 : 840;
+	if (eff < 600) {
+		return 600;
+	}
+	return eff > hi ? hi : eff;
+}
+
+static inline uint32_t
+dada_gpu_effective_min_v78(uint32_t user_min_idx, uint32_t active_floor, uint32_t therm_cap_idx)
+{
+	uint32_t bounded_floor = active_floor;
+	if (therm_cap_idx >= 1u && bounded_floor > therm_cap_idx) {
+		bounded_floor = therm_cap_idx;
+	}
+	return user_min_idx > bounded_floor ? user_min_idx : bounded_floor;
+}
+
+static inline uint32_t
+dada_gpu_active_floor_index_v78(uint32_t active_floor_cfg, bool panel_dark_or_idle,
+    int32_t soc_temp_dc, int32_t gpu_temp_dc, int32_t hot_dc, bool v78_en,
+    uint64_t now_ns, uint64_t last_mid_ns, uint64_t last_heavy_ns, uint64_t last_burst_ns,
+    uint64_t last_r1_launch_ns, uint64_t r1_since_ns, uint32_t hold_ms,
+    uint32_t boot_cap_idx, uint32_t therm_cap_idx, uint32_t speed_count)
+{
+	if (!v78_en) {
+		uint32_t leg = dada_gpu_active_floor_index_v70(active_floor_cfg, panel_dark_or_idle,
+		    soc_temp_dc, hot_dc, now_ns, last_mid_ns, last_heavy_ns, last_burst_ns,
+		    last_r1_launch_ns, r1_since_ns, hold_ms, boot_cap_idx, speed_count);
+		if (therm_cap_idx >= 1u && leg > therm_cap_idx) {
+			return therm_cap_idx;
+		}
+		return leg;
+	}
+	if (active_floor_cfg == 0u || panel_dark_or_idle || speed_count <= 1u) {
+		return 0u;
+	}
+	bool valid_s = (soc_temp_dc > -2000 && soc_temp_dc < 1500);
+	bool valid_g = (gpu_temp_dc > -2000 && gpu_temp_dc < 1500);
+	int32_t eff_temp = valid_s ? soc_temp_dc : -2730;
+	if (valid_g && (!valid_s || gpu_temp_dc > eff_temp)) {
+		eff_temp = gpu_temp_dc;
+	}
+	int32_t cutoff = dada_gpu_active_hot_cutoff_v78(hot_dc, true);
+	if (eff_temp >= cutoff) {
+		return 0u;
+	}
+	uint32_t top = speed_count - 1u;
+	if (boot_cap_idx >= 1u && boot_cap_idx < top) {
+		top = boot_cap_idx;
+	}
+	if (therm_cap_idx >= 1u && therm_cap_idx < top) {
+		top = therm_cap_idx;
+	}
+	uint32_t clamped_hold = hold_ms < 50u ? 50u : (hold_ms > 2000u ? 2000u : hold_ms);
+	uint64_t hold_ns = (uint64_t)clamped_hold * 1000000ull;
+	if (last_r1_launch_ns != 0ull && now_ns >= last_r1_launch_ns &&
+	    (now_ns - last_r1_launch_ns) < DADA_GPU_R1_LAUNCH_HOLD_NS_V70) {
+		return top;
+	}
+	bool burst_held = (last_burst_ns != 0ull && now_ns >= last_burst_ns && (now_ns - last_burst_ns) < hold_ns);
+	bool burst_inflight = dada_gpu_r1_inflight_burst_active(now_ns, r1_since_ns, panel_dark_or_idle);
+	if (burst_held || burst_inflight) {
+		return top;
+	}
+	uint32_t floor = active_floor_cfg < top ? active_floor_cfg : top;
+	if (last_heavy_ns != 0u && now_ns >= last_heavy_ns && (now_ns - last_heavy_ns) < hold_ns) {
+		uint32_t heavy = floor + 2u;
+		if (heavy < 9u) {
+			heavy = 9u;
+		}
+		if (heavy > 10u) {
+			heavy = 10u;
+		}
+		return heavy < top ? heavy : top;
+	}
+	if (last_mid_ns != 0u && now_ns >= last_mid_ns && (now_ns - last_mid_ns) < hold_ns) {
+		return floor;
+	}
+	return 0u;
+}
+
 static uint32_t
 gpu_current_active_floor(void)
 {
 	extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
+	extern int hakios_dada_cpu_gpu_temp_dc(void) __attribute__((weak));
+	extern bool hakios_dada_cpu_gpu_therm_v78_enabled(void) __attribute__((weak));
 	bool dark_or_idle = __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE) ||
 	    gpu_panel_is_dark();
 	int32_t temp_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? (int32_t)hakios_dada_cpu_soc_temp_dc() : -2730;
+	int32_t gpu_dc = (hakios_dada_cpu_gpu_temp_dc != NULL) ? (int32_t)hakios_dada_cpu_gpu_temp_dc() : -2730;
+	bool v78_en = (hakios_dada_cpu_gpu_therm_v78_enabled != NULL) ? hakios_dada_cpu_gpu_therm_v78_enabled() : true;
+	uint32_t therm_cap = __atomic_load_n(&gpu_therm_cap_idx, __ATOMIC_ACQUIRE);
 	uint64_t now_ns = 0;
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	uint64_t r1_since_eff = gpu_r1_hw_busy()
 	    ? __atomic_load_n(&gpu_r1_active_since_ns, __ATOMIC_ACQUIRE) : 0ull;
-	return dada_gpu_active_floor_index_v70(gpu_active_floor_cfg, dark_or_idle, temp_dc,
-	    (int32_t)gpu_active_hot_dc, now_ns,
+	return dada_gpu_active_floor_index_v78(gpu_active_floor_cfg, dark_or_idle, temp_dc, gpu_dc,
+	    (int32_t)gpu_active_hot_dc, v78_en, now_ns,
 	    __atomic_load_n(&gpu_last_mid_ns, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&gpu_last_heavy_ns, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&gpu_last_burst_ns, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&gpu_last_r1_launch_ns, __ATOMIC_ACQUIRE),
 	    r1_since_eff,
-	    gpu_active_hold_ms, gpu_boot_cap_idx, GPU_SPEEDS);
+	    gpu_active_hold_ms, gpu_boot_cap_idx, therm_cap, GPU_SPEEDS);
 }
 
 /* Pure-integer helper: convert requested MHz (0 = disabled) to highest OPP index <= mhz (min 1). */
@@ -5756,7 +6115,8 @@ gpu_apply_effective_speed_ex(uint32_t requested, bool wake_idle_bw)
 	uint32_t min_i = __atomic_load_n(&gpu_min_idx, __ATOMIC_ACQUIRE);
 	uint32_t max_i = __atomic_load_n(&gpu_max_idx, __ATOMIC_ACQUIRE);
 	uint32_t lock_i = __atomic_load_n(&gpu_lock_idx, __ATOMIC_ACQUIRE);
-	uint32_t eff_min = min_i > active_floor ? min_i : active_floor;
+	uint32_t therm_cap = __atomic_load_n(&gpu_therm_cap_idx, __ATOMIC_ACQUIRE);
+	uint32_t eff_min = dada_gpu_effective_min_v78(min_i, active_floor, therm_cap);
 	uint32_t eff = dada_gpu_clamp_speed_index(requested, eff_min, max_i, lock_i, GPU_SPEEDS);
 
 	if (eff == 0 || !core_powered || !gmu_runs) {
@@ -5821,6 +6181,14 @@ hakios_dada_gpu_set_speed(uint32_t index)
 	return gpu_apply_effective_speed(index);
 }
 
+void hakios_dada_gpu_set_thermal_cap(uint32_t cap_idx);
+void
+hakios_dada_gpu_set_thermal_cap(uint32_t cap_idx)
+{
+	uint32_t v = (cap_idx >= 1u && cap_idx < GPU_SPEEDS) ? cap_idx : 0u;
+	__atomic_store_n(&gpu_therm_cap_idx, v, __ATOMIC_RELEASE);
+}
+
 static uint32_t
 gpu_speed_mhz_at(uint32_t idx)
 {
@@ -5865,10 +6233,65 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_lock_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFL
     &gpu_lock_idx, 0, sysctl_nx789j_gpu_bound, "I", "NX789J Adreno 830 runtime locked GPU frequency MHz (0=unlocked)");
 
 static int
+sysctl_nx789j_gpu_llcc(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)__atomic_load_n(&gpu_llcc_en, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	if (!kept || !core_powered || !gmu_runs) {
+		return ENXIO;
+	}
+	if (preempt_on && preempt_lock != NULL) {
+		lck_mtx_lock(preempt_lock);
+	}
+	if (__atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE)) {
+		gpu_oob_wake_locked();
+	}
+	for (int i = 0; i < 500 && !all_done(); i++) {
+		sleep_us(100);
+	}
+	bool ok = gpu_llcc_enable_locked(val != 0);
+	if (preempt_on && preempt_lock != NULL) {
+		lck_mtx_unlock(preempt_lock);
+	}
+	return ok ? 0 : EIO;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_llcc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_gpu_llcc, "I", "NX789J SM8750 GPU LLCC v6 runtime toggle (0=off, 1=on)");
+
+static int
+sysctl_nx789j_gpu_llcc_pte(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)__atomic_load_n(&gpu_llcc_pte_en, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gpu_llcc_pte_en, (uint32_t)val, __ATOMIC_RELEASE);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_llcc_pte, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_gpu_llcc_pte, "I", "NX789J GPU SMMU Outer-WBWA (MAIR0[3]=0xf4) PTE for non-coherent BOs (0=off, 1=on)");
+
+static int
 sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[640];
+	char buf[704];
 	uint32_t cur_sp = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
 	uint32_t idx = cur_sp < GPU_SPEEDS ? cur_sp : 0;
 	bool is_slumb = __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE);
@@ -5892,7 +6315,7 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "submits_r0=%llu submits_r1=%llu preempts=%llu scratch_nc=%u ring_flushes=%llu "
 	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u floor_hot_dc=%u splash_zc=%u "
 	    "slumb_e=%llu slumb_w=%llu ring_nc=%u rec_nc=%u nc_sub=%llu pre_wakes=%llu dk_sup=%llu spk_flt=%llu "
-	    "sl_def=%llu r1_def=%llu rclm=%u/%u pre_flt=%llu slumber_bus_kbps=%u sl_bw_blk=%llu in_pre=%llu sm_step=%llu wk_coal=%llu iocoher=%u",
+	    "sl_def=%llu r1_def=%llu rclm=%u/%u pre_flt=%llu slumber_bus_kbps=%u sl_bw_blk=%llu in_pre=%llu sm_step=%llu wk_coal=%llu iocoher=%u llcc=%u/%u llcc_pte=%u",
 	    kept ? 1u : 0u, gpu_speed_mhz_at(idx), idx, GPU_SPEEDS > 0 ? GPU_SPEEDS - 1u : 0u,
 	    GPU_SPEEDS > 1 ? gpu_speeds[GPU_SPEEDS - 1u].hz / 1000000u : 0u,
 	    bus, bus_kbps, (unsigned long long)hakios_dada_gpu_busy_us(),
@@ -5923,7 +6346,10 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)__atomic_load_n(&gpu_inline_preempts, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&gpu_smooth_steps, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&gpu_wake_coalesced, __ATOMIC_RELAXED),
-	    dada_gpu_iocoher_ready() ? 1u : 0u);
+	    dada_gpu_iocoher_ready() ? 1u : 0u,
+	    __atomic_load_n(&gpu_llcc_en, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gpu_llcc_active, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gpu_llcc_pte_en, __ATOMIC_ACQUIRE));
 
 	if (len < 0) {
 		return EINVAL;
@@ -6103,6 +6529,7 @@ hakios_dada_gpu_set_slumber(bool sleep)
 		}
 		__atomic_store_n(&gpu_slumber_entry_bus,
 		    __atomic_load_n(&gpu_cur_bus, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+		gpu_llcc_set_active_locked(false);
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);   /* OOB GPU clear -> GMU collapses GX via IFPC */
 		__atomic_store_n(&gpu_last_mid_ns, 0ull, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_last_heavy_ns, 0ull, __ATOMIC_RELEASE);

@@ -273,6 +273,7 @@ static uint32_t gGPURingSyncTimeoutStreak, gGPURingSyncSkipLeft, gGPURingSyncCle
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static TUNABLE(uint32_t, gGPUWaitSpinUs, "gpu_wait_spin_us", 40);
 static TUNABLE(uint32_t, gGPUWaitSpinBrightUs, "gpu_wait_spin_bright_us", 120);
+static TUNABLE_WRITEABLE(uint32_t, gGPUHostIocoher, "gpu_host_iocoher", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
 
 /*
@@ -368,6 +369,7 @@ static struct {
 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
 	uint64_t making;                        /* ... and the time it took to make the others */
 	uint64_t coher_made, coher_reused;      /* Wave-54: MSM_BO_CACHED_COHERENT allocations & fKept reuses */
+	uint64_t host_coher_made, host_coher_skipped; /* v77: IO-coherent RW_HOST imports & skipped flush bytes */
 } gGPUStat;
 
 /* Pure-integer Wave-54 IO-coherent BO classification, zpool isolation & bright-screen wait latency helpers (host-testable, FP_ARITH=0). */
@@ -1711,7 +1713,7 @@ static int
 sysctl_redwood_gpu_zpool_stats SYSCTL_HANDLER_ARGS
 {
 	struct redwood_zpool_core snap;
-	char buf[320];
+	char buf[384];
 
 	(void)oidp;
 	(void)arg1;
@@ -1736,7 +1738,8 @@ sysctl_redwood_gpu_zpool_stats SYSCTL_HANDLER_ARGS
 	int len = snprintf(buf, sizeof(buf),
 	    "enabled=%u cap_mb=%llu ready=%u(%lluMB) pending=%u(%lluMB) inflight=%lluMB "
 	    "hit=%llu miss=%llu zeroed=%llu enq=%llu drop=%llu drain=%llu "
-	    "hit32=%llu miss32=%llu ready32=%u prewarm=%llu evict_mid=%llu coher_made=%llu coher_reuse=%llu",
+	    "hit32=%llu miss32=%llu ready32=%u prewarm=%llu evict_mid=%llu coher_made=%llu coher_reuse=%llu "
+	    "host_coher=%llu host_skip_mb=%llu",
 	    (gGPUZeroPool != 0 && !gGPUCached && !snap.shutdown) ? 1u : 0u,
 	    (unsigned long long)(GPU_ZPOOL_MAX_BYTES >> 20),
 	    readyCount, (unsigned long long)(readyBytes >> 20),
@@ -1754,7 +1757,9 @@ sysctl_redwood_gpu_zpool_stats SYSCTL_HANDLER_ARGS
 	    (unsigned long long)snap.prewarmed,
 	    (unsigned long long)snap.evicted_mid,
 	    (unsigned long long)__atomic_load_n(&gGPUStat.coher_made, __ATOMIC_RELAXED),
-	    (unsigned long long)__atomic_load_n(&gGPUStat.coher_reused, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&gGPUStat.coher_reused, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUStat.host_coher_made, __ATOMIC_RELAXED),
+	    (unsigned long long)(__atomic_load_n(&gGPUStat.host_coher_skipped, __ATOMIC_RELAXED) >> 20));
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -1774,6 +1779,9 @@ static SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_zeroed,
 static SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_redwood_gpu_zpool_stats, "A", "RedwoodGPU async zero-pool summary");
+static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_host_iocoher,
+    CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gGPUHostIocoher, 0, "RedwoodGPU hardware IO-coherency for RW_HOST buffers (1=on, 0=legacy dc civac)");
 
 void
 RedwoodGPUStart(void)
@@ -2770,6 +2778,39 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 	return kIOReturnSuccess;
 }
 
+/* Pure-integer v77 RW_HOST hardware IO-coherency helpers (host-testable, FP_ARITH=0):
+ * Ordinary userland pages imported via newBufferWithBytesNoCopy (RW_HOST) are already Normal
+ * Inner/Outer WB-RWA Inner-Shareable on CPU. When SM8750 boot-verified hardware IO-coherency
+ * (iocoher=1) is active, mapping them with PTE_CORE_COHERENT (MSM_BO_CACHED_COHERENT) eliminates
+ * both kernel VA mapping overhead and 130-630 MB/submit dc civac storms under gGPULock. */
+static inline bool
+redwood_host_is_coherent_w77(uint32_t cfg_enable, bool hw_iocoher_ready)
+{
+	return cfg_enable != 0u && hw_iocoher_ready;
+}
+
+static inline uint32_t
+redwood_host_flags_w77(bool readonly, bool coherent)
+{
+	uint32_t f = GPU_BUFFER_HOST;
+	if (readonly) {
+		f |= MSM_BO_GPU_READONLY;
+	}
+	if (coherent) {
+		f |= MSM_BO_CACHED_COHERENT;
+	}
+	return f;
+}
+
+static inline bool
+redwood_host_needs_flush_w77(uint32_t flags)
+{
+	if ((flags & GPU_BUFFER_HOST) == 0u) {
+		return false;
+	}
+	return (flags & (MSM_BO_GPU_READONLY | MSM_BO_CACHED_COHERENT)) == 0u;
+}
+
 IOReturn
 RedwoodGPUUserClient::hostBuffer(struct redwood_host * request)
 {
@@ -2804,37 +2845,48 @@ RedwoodGPUUserClient::hostBuffer(struct redwood_host * request)
 			return ret;
 		}
 	}
-	IOMemoryMap * map = memory->map(kIOMapAnywhere | (readonly ? kIOMapReadOnly : 0));       /* the kernel's view, to push the program's writes out of the cache */
-	if (map == NULL) {
-		memory->complete();
-		memory->release();
-		return kIOReturnVMError;
+	bool hostCoherent = redwood_host_is_coherent_w77(__atomic_load_n(&gGPUHostIocoher, __ATOMIC_RELAXED),
+	    hakios_dada_gpu_ready() && dada_gpu_iocoher_ready());
+	IOMemoryMap * map = NULL;
+	if (!hostCoherent) {
+		map = memory->map(kIOMapAnywhere | (readonly ? kIOMapReadOnly : 0)); /* kernel view for legacy dc civac */
+		if (map == NULL) {
+			memory->complete();
+			memory->release();
+			return kIOReturnVMError;
+		}
+		/* Clean CPU D-cache once at import (outside gGPULock) so immutable read-only pages and
+		 * freshly imported host buffers are immediately coherent with DRAM before first GPU read. */
+		redwood_gpu_to_memory((uint8_t *) map->getVirtualAddress() + from, request->bytes);
+		redwood_gpu_to_memory(NULL, 0);
 	}
-	/* Clean CPU D-cache once at import (outside gGPULock) so immutable read-only pages and
-	 * freshly imported host buffers are immediately coherent with DRAM before first GPU read. */
-	redwood_gpu_to_memory((uint8_t *) map->getVirtualAddress() + from, request->bytes);
-	redwood_gpu_to_memory(NULL, 0);
+	uint32_t hostFlags = redwood_host_flags_w77(readonly, hostCoherent);
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (readonly ? MSM_BO_GPU_READONLY : 0), &request->handle);
+	b = newBuffer(memory, from, size, hostFlags, &request->handle);
 	if (b != NULL && size >= (12u << 20)) {
 		static uint32_t said;
 
 		/* (dada, flicker hunt: a full-screen buffer of a program's own pages is not tied to a surface -- nothing waits for it) */
 		if (gpu_log != 0 && said++ < 24) {
-			IOLog("RedwoodGPU: pid %d: %llu bytes of its own memory at %#llx as buffer %u (no surface)\n", proc_selfpid(),
-			    (unsigned long long) size, (unsigned long long) request->address, request->handle);
+			IOLog("RedwoodGPU: pid %d: %llu bytes of its own memory at %#llx as buffer %u (no surface, coher=%u)\n", proc_selfpid(),
+			    (unsigned long long) size, (unsigned long long) request->address, request->handle, hostCoherent ? 1u : 0u);
 		}
 	}
 	if (b != NULL) {
 		b->memory = memory;
 		b->map = map;
-		b->kernel = (uint8_t *) map->getVirtualAddress() + from;
+		b->kernel = (map != NULL) ? ((uint8_t *) map->getVirtualAddress() + from) : NULL;
 		b->flushSize = request->bytes;
-		b->seen = true;                 /* the program writes it whenever it likes: pushed out for every submission */
+		b->seen = !hostCoherent;        /* non-coherent legacy host pages are flushed before every submit */
+		if (hostCoherent) {
+			__atomic_fetch_add(&gGPUStat.host_coher_made, 1ull, __ATOMIC_RELAXED);
+		}
 	}
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
-		map->release();
+		if (map != NULL) {
+			map->release();
+		}
 		memory->complete();
 		memory->release();
 		return kIOReturnNoMemory;
@@ -3279,9 +3331,14 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 				b->pushed = began;
 			}
 		} else if (b->flags & GPU_BUFFER_HOST) {
-			if (b->flags & MSM_BO_GPU_READONLY) {
-				/* Read-only host pages were flushed once in hostBuffer(); CPU cannot modify them. */
-				gGPUStat.host_ro_skipped += b->flushSize ? b->flushSize : b->size;
+			if (!redwood_host_needs_flush_w77(b->flags)) {
+				uint64_t skip_len = b->flushSize ? b->flushSize : b->size;
+				if (b->flags & MSM_BO_CACHED_COHERENT) {
+					__atomic_fetch_add(&gGPUStat.host_coher_skipped, skip_len, __ATOMIC_RELAXED);
+				} else {
+					/* Read-only host pages were flushed once in hostBuffer(); CPU cannot modify them. */
+					gGPUStat.host_ro_skipped += skip_len;
+				}
 				continue;
 			}
 		} else if (!b->seen || !gGPUCached) {
