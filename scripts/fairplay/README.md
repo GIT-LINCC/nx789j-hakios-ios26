@@ -63,4 +63,6 @@ cp scripts/fairplay/probe_arm64e_main.go unfairplay/cmd/probe_arm64e/main.go
 cd unfairplay
 go run ./cmd/probe_arm64e --sinf <任意本账号App的.sinf> --sidb <SC Info.sidb> --mac <VM_EN0_MAC> --out credential.bin
 ```
-验证输出 `PASS! selector=<8hex_user>:<8hex_key>` 后，按主指南使用 `/redwood/bin/redwood_fpdec --import` 导入手机，并清理 `/tmp/fp_test/` 与 VM 临时目录、还原 VM SIP。
+验证输出 `PASS! selector=<8hex_user>:<8hex_key>` 后，按主指南 [docs/fairplay_appstore_guide.md](../../docs/fairplay_appstore_guide.md) 使用 `/redwood/bin/redwood_fpdec --import` 导入手机，并清理 `/tmp/fp_test/` 与 VM 临时目录、还原 VM SIP。
+
+> 导入后在 `v58-wave43+` / `v76+` 内核上，`redwood_anisetted` 与 `redwood_fpdec` 默认通过 XNU 内核 `/dev/hakios_fp`（`apple_protect_pager`）按 4 KB 页透明解密运行 App Store 原版应用（零磁盘改写、零 `ldid` 重签，保留磁盘原厂 `cryptid=1` 与苹果官方 CMS 签名），可用 `redwood_fpdec --kernel-status` 或 `sysctl hw.nx789j_fp_stats` 随时核验状态。

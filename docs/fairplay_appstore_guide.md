@@ -1,28 +1,35 @@
-# 红魔 10 Pro (`NX789J`) 原生 iOS 26 + App Store 自动解密完整指南（GitHub 发布版方法论 & 脚本手册）
+# 红魔 10 Pro (`NX789J`) 原生 iOS 26 + App Store 内核按页透明解密完整指南（GitHub 发布版方法论 & 脚本手册）
 
-> 本文档面向 [GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) 整理，涵盖**同机型用户的完整复现流程与全脚本用法**：从零刷入双系统 → 开启端侧 Anisette 登录 Apple ID → 配合 Intel macOS 虚拟机一次性提取个人 `credential.bin` → App Store 下载安装完成即可秒开使用。
+> 本文档面向 [GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) 整理，涵盖**同机型用户的完整复现流程与全脚本用法**：从零刷入双系统 → 开启端侧 Anisette 登录 Apple ID → 配合 Intel macOS 虚拟机一次性提取个人 `credential.bin` → App Store 下载安装**保留 100% 原版密文与苹果官方签名**并通过 XNU 内核 `/dev/hakios_fp`（`apple_protect_pager`）按 4 KB 页实时透明解密秒开使用。
+>
+> 如需进一步配置完整免 SEP iCloud 同步与原生独立 APNs 推送，请继续参阅 [docs/icloud_apns_guide.md](icloud_apns_guide.md)。
 
 ---
 
 ## 一、核心原理与全链路架构
 
-在无 Apple SEP（安全隔区）的第三方硬件上，原版 App Store 流程会在两个环节受阻：
-1. **下载端（Variant A / Variant B 错配）**：iOS 默认向苹果请求需硬件 FairPlay 密钥协商的 Variant A，且即使 `AppInstallDownloadTask` 在内存中改写了 Variant B IPA 与 SINF，`AppInstallInstallTask` 仍会从 `storeSystem.db` 读回 Variant A 的旧 SINF 交给 `installd`。
-2. **安装与运行期（`cryptid=1` 加密二进制）**：App Store 下发的 IPA 内 `__TEXT` 页经过 Apple FairPlay 对称加密，需用户自己的 16 字节账号凭证 `credential.bin = modelKey XOR 0x30`（按 `user_id:key_id` 选择器索引）在设备端原地解密并以 ad-hoc 重签。若安装动画结束后才异步解密，用户刚一完成下载立刻点击图标就会触发 `cryptid=1` 闪退。
+在无 Apple SEP（安全隔区）的第三方硬件上，原版 App Store 流程会在三个环节受阻：
+1. **下载端（Variant A / Variant B 错配 & 设备能力门禁）**：iOS 默认向苹果请求需硬件 FairPlay 密钥协商的 Variant A，且即使 `AppInstallDownloadTask` 在内存中改写了 Variant B IPA 与 SINF，`AppInstallInstallTask` 仍会从 `storeSystem.db` 读回 Variant A 的旧 SINF 交给 `installd`；此外，部分高规格大型游戏/应用（如需要光线追踪/高阶芯片的应用）会校验设备 `ChipID` 与硬件能力导致“此 App 与此设备不兼容”。
+2. **安装与运行期（`cryptid=1` 加密二进制）**：App Store 下发的 IPA 内 `__TEXT` 页经过 Apple FairPlay 对称加密，需用户自己的 16 字节账号凭证 `credential.bin = modelKey XOR 0x30`（按 `user_id:key_id` 选择器索引）参与解密。
+   - **早期离线模式（旧架构，现仅作兜底回退）**：在磁盘上解密明文并把 `cryptid` 改为 `0`，随后用 `ldid` 做 ad-hoc 重签；这种方式会破坏磁盘原始文件与苹果官方 CMS 证书链。
+   - **当前默认架构（Wave 43+ / `v76+` 真原版内核按页透明解密）**：XNU 内核集成 `HakiosFairPlayCore` + `apple_protect_pager` 驱动（`/dev/hakios_fp`，纯整数 `FP_ARITH=0` 零分配热路径）。安装结束前由 `redwood_fpdec` 仅将密钥与 SUPF 页表经 `HAKIOS_FP_IOC_REGISTER` 注册到内核内存，**对磁盘零写入、零 `ldid` 重签**——磁盘上 100% 保留苹果原厂 `cryptid=1` 密文、CMS 证书链、`CodeDirectory`、`TeamIdentifier` 与 `entitlements`，App 运行缺页读入内存时由内核实时按 4 KB 页透明解密（与真 iPhone 机制一致）。
+3. **运行期身份与风控隔离（Wave 42+）**：内核 MiniMAC 为 `/private/var/containers/Bundle/Application/` 下的 App Store 应用取消误标 `CS_PLATFORM_BINARY`（`miniamfi_app_no_platform=1`），正确赋予 `CS_VALIDATION_CATEGORY_APP_STORE (4)` 与 `CS_OPS_TEAMID`，并在 VFS `namei()` 层仅对 `APP_STORE` 类别应用隐身 `/var/jb` 与 `/private/var/jb`（`hakios_hide_jb_apps=1`，不影响 root/SSH/系统进程），配合完整苹果官方 CMS 签名可稳定通过微信登录与短信切后台验证等强校验场景。
 
-本项目通过以下**四段闭环架构**解决上述全部问题（无需借用 Apple Silicon Mac 或越狱 iPhone）：
+本项目通过以下**闭环架构**解决上述全部问题（提取完 16 字节凭证后即可永久关闭虚拟机，日常完全机内闭环）：
 
 ```mermaid
 flowchart TD
     A["1. 设备准备与系统刷入 (Android Slot B -> Slot A 单次试跑)"] --> B["2. 端侧 Anisette 与 Apple ID 登录 (127.0.0.1:6969)"]
     B --> C["3. 一次性跨机凭证提取 (NX789J arm64e kbsync <-> Intel macOS VM Music.app 4-HWBP 中继)"]
     C --> D["4. 导入个人 credential.bin 至 /private/var/hakios/fairplay/ (0600)"]
-    D --> E["5. App Store 点击获取/下载"]
+    D --> E["5. App Store 点击获取/下载 (可选 store-compat on 放行高规格游戏)"]
     E --> F["inject_store26: AppInstallDownloadTask 改写 Variant B IPA + SINF 缓存 -> AppInstallInstallTask 同步注入 SINF"]
     F --> G["inject_fp26: installd finalizeInstallationWithError (80% 进度动画保持旋转)"]
-    G --> H["redwood_anisetted + redwood_fpdec + ldid 同步完成 4KB 页解密与保留 Entitlements 重签"]
-    H --> I["LaunchServices 注册完成 -> 安装动画结束 -> 秒开零闪退"]
+    G --> H["redwood_anisetted + redwood_fpdec 自动探测 /dev/hakios_fp -> 注册密钥页表 (零改盘/零重签, 保留原版 cryptid=1 与 CMS 签名)"]
+    H --> I["LaunchServices 注册完成 -> 安装动画结束 -> 秒开真原版 (内核 apple_protect_pager 缺页透明解密 + /var/jb VFS 隔离)"]
 ```
+
+> **冷启动自动恢复**：内核 `/dev/hakios_fp` 注册表位于内存中（上限 512 切片 / 64 MiB 元数据）。每次重启进入 iOS 后，`launchd` 按 `PathState` 自动拉起 `redwood_anisetted`，其监控线程会在开机时自动执行一次 `redwood_fpdec --scan-installed`，在数百毫秒内将全部已安装的原版 `cryptid=1` 应用重新注册回内核，全程无感。只有在旧内核不存在 `/dev/hakios_fp`、引导参数设置 `hakios_fp_pager=0` 或手动指定 `--offline-decrypt` 时，`redwood_fpdec` 才会自动回退到“离线解密写盘 + `ldid` 保留 `CodeDirectory.identifier` / `TeamIdentifier` 重签”的兼容模式。
 
 ---
 
@@ -32,7 +39,7 @@ flowchart TD
 
 | 脚本路径 | 职责与适用对象 | 关键参数与用法 |
 | :--- | :--- | :--- |
-| [scripts/userland/build_jb_t114.py](../scripts/userland/build_jb_t114.py) | 普通用户构建 `/var/jb` 无根越狱树（Procursus + Sileo + ElleKit + OpenSSH + `ldid` + `libredwood-tweaks.dylib`）；`ldid` 为重签必备组件 | `--cache-dir <dir>` `--stage-dir <dir>` `--offline` `--dylib-only` |
+| [scripts/userland/build_jb_t114.py](../scripts/userland/build_jb_t114.py) | 普通用户构建 `/var/jb` 无根越狱树（Procursus + Sileo + ElleKit + OpenSSH + `ldid` + `libredwood-tweaks.dylib`）；当前默认内核按页解密不依赖 `ldid`，仅在 `--offline-decrypt` 兜底回退时使用 | `--cache-dir <dir>` `--stage-dir <dir>` `--offline` `--dylib-only` |
 | [scripts/userland/build_system_full_t119.py](../scripts/userland/build_system_full_t119.py) | **所有新用户必跑**：基于自备 `iPhone18,1_26.6.2_23G90_Restore.ipsw` 本地组装 `7.72 GiB` 的只读系统卷 `system-full-t119.apfs` | 修改文件顶部 `BASE`/`IPSW`/`OUT_DIR` 后执行：`--local --workers 6`（或 `--dry-run` 仅离线核验清单） |
 | [scripts/fairplay/](../scripts/fairplay/README.md) | **一次性个人凭证提取套件**：含 `prepare_arm64e_relay.py`、`vm_catch_swap.py`、`probe_export.go` + `probe_arm64e_main.go`（零硬编码/零专有二进制） | 配合自备 Intel macOS Sequoia VM 与 `DrWhax/unfairplay` 恢复个人 16 字节 `credential.bin` |
 | [scripts/uefi/extract-uefi-drivers.py](../scripts/uefi/extract-uefi-drivers.py) | 开发者重编 UEFI 时，从自己设备原厂固件提取闭源 `.efi` 驱动 | 参照 [scripts/uefi/build_uefi_nx789j.sh](../scripts/uefi/build_uefi_nx789j.sh) |
@@ -47,6 +54,7 @@ flowchart TD
 | [scripts/host/flash_hkfont01.py](../scripts/host/flash_hkfont01.py) | 校验并刷入 73 MiB CJK 中文字体包至 `unixnu @ 20 GiB`（首次安装需刷入，写入后全程硬件只读） | `--image ./release/hkfont01.bin` `--dry-run` / `--backup-dir ./work/backup` `[--serial <ID>]` |
 | [scripts/host/flash_system_full_t119.py](../scripts/host/flash_system_full_t119.py) | 以 512 MiB 分块流式安全刷入 `system-full-t119.apfs` 到 `unixnu[0..13.8 GiB)`，写前写后强制回读保护 `Slot B`、`[14 GiB] HFSX` 与 `[20 GiB] HKFONT01` | `--image ./release/system-full-t119.apfs`（或 `--parts-dir`）`--dry-run` / `--backup-dir ./work/backup` `[--allow-blank-hfs]` `[--allow-blank-hkfont]` |
 | [scripts/host/run_stage1_trial.py](../scripts/host/run_stage1_trial.py) | 核验 Slot B 黄金哈希与 6 LUN GPT CRC，刷入 `boot_a` + `vendor_boot_a` 并 96 MiB 回读比对，武装 Slot A `retries=1` 单次试启进入 iOS 26 | `--trial-dir <DIR>` `--backup-dir ./work/backup` `--run-dir ./work/run` `[--allow-any-prior-a]` `[--boot-b-sha <SHA>]` `[--collect-only --restore-a]` |
+| [scripts/host/flash_trial.py](../scripts/host/flash_trial.py) | 一体化单次试跑包装脚本：若设备当前在 iOS 则先经 `COM7` 自动重启回 Android，再调用 `run_stage1_trial.py` 刷入 Slot A（`retry=1`） | `--trial-dir <DIR>` `--backup-dir ./work/backup` `[--com7 <COMx>]` `[--dry-run]` |
 | [scripts/host/hot.py](../scripts/host/hot.py) | iOS 启动后走 Dual-CDC USB 高速通道（`VID_1209&PID_316E&MI_02`，`~22 MiB/s`）与设备交互 | `ping`、`push <local> <remote> [--mode 0755] [--respring]`、`pull <remote> <local>`、`run <cmd...>`、`tunnel <local_port> <host:port>`、`respring`、`sysctl <name> [val]`、`ps`、`stat` |
 | [dualboot/scripts/deploy_dualboot.py](../dualboot/scripts/deploy_dualboot.py) | **可选**：安全试跑/固化/回滚开机双系统菜单 | `--mode slot-a\|boot-b\|restore-boot-b` `--image <img_path>` `--backup-dir ./work/backup` `[--confirm-boot-b]` `[--allow-custom-boot-b]` `[--boot-b-sha <SHA>]` |
 
@@ -54,11 +62,13 @@ flowchart TD
 
 | 组件 / 二进制 | 安装位置 / 注入目标 | 关键命令与接口 |
 | :--- | :--- | :--- |
-| `redwood_bio_ctl`（[userland/redwood_bio_ctl.c](../userland/redwood_bio_ctl.c)） | 随镜像内置 `/redwood/bin/redwood_bio_ctl` | `redwood_bio_ctl anisette local`（写入 `/private/var/hakios_sapd/anisette_url.txt` 并拉起 `com.redwood.anisetted`）、`anisette`（查状态）、`anisette off`、`test-anisette` |
-| `redwood_anisetted`（[userland/redwood_anisetted.mm](../userland/redwood_anisetted.mm)） | `/redwood/bin/redwood_anisetted`（监听严格绑定 `127.0.0.1:6969`） | HTTP：`GET /health`、`GET /v1/fairplay/status`、`POST /v1/fairplay/scan`、`POST /v1/fairplay/decrypt`；自动维护 `/private/var/containers/Bundle/Application/.rw_fpdec_armed`（`0644`），并通过 `kqueue` 零防抖处理 `.rw_fpdec_req_*` 与兜底热扫 |
-| `redwood_fpdec`（[userland/redwood_fpdec.c](../userland/redwood_fpdec.c)） | `/redwood/bin/redwood_fpdec`（纯 C CommonCrypto 流式解密器，默认凭据目录 `/private/var/hakios/fairplay`，默认 `/var/jb/usr/bin/ldid`） | `--import <cred_or_fpsenr2> [--dir <dir>] [--selector <8hex_user:8hex_key>] [--json]`<br>`--inspect <bundle_or_macho> [--cred <file> \| --cred-dir <dir>] [--json]`<br>`--bundle <App.app> [--cred <file> \| --cred-dir <dir>] [--resign <ldid> \| --no-resign] [--dry-run] [--json]`<br>`--scan-installed [--apps-root <dir>] [--cred-dir <dir>] [--resign <ldid> \| --no-resign] [--dry-run] [--json]` |
-| `libredwood26_store.dylib`（[userland/inject_store26.m](../userland/inject_store26.m)） | `/etc/inject.conf` 注入 `AppStore`、`appstored`、`accountsd`、`akd`、`Preferences` 等 | 自动下载改写（`ClonedAppStoreBuy` / 5 级回退）并将 Variant B `sinf` 经内存 LRU + `/private/var/tmp/rw_sinf_<itemId>.bin`（`0600`）传递给 `AppInstallInstallTask` |
-| `libredwood26_fp.dylib`（[userland/inject_fp26.c](../userland/inject_fp26.c)） | `/etc/inject.conf` 注入 `installd`、`installcoordinationd`、`fileproviderd` 等 | `MIFileManager` HFSX `/private/var` 兼容、`MIExecutableBundle validateSinfWithError:` 放行、及 `-[MIInstallableBundle finalizeInstallationWithError:]`（80% 安装阶段同步触发 `redwood_fpdec` + `ldid` 重签） |
+| `redwood_bio_ctl`（[userland/redwood_bio_ctl.c](../userland/redwood_bio_ctl.c)） | 随镜像内置 `/redwood/bin/redwood_bio_ctl` | `anisette local`（写入 `/private/var/hakios_sapd/anisette_url.txt` 并拉起 `com.redwood.anisetted`）、`anisette`、`anisette off`、`test-anisette`、`store-compat <on\|off\|status>`（按需开关 App Store 高规格能力上报 `ChipID=0x8150`） |
+| `redwood_anisetted`（[userland/redwood_anisetted.mm](../userland/redwood_anisetted.mm)） | `/redwood/bin/redwood_anisetted`（监听严格绑定 `127.0.0.1:6969`，`EnablePressuredExit=false` / `JetsamPriority=100` 防被杀） | HTTP：`GET /health`、`GET /v1/fairplay/status`、`POST /v1/fairplay/scan`、`POST /v1/fairplay/decrypt`；自动维护 `/private/var/containers/Bundle/Application/.rw_fpdec_armed`（`0644`），开机自动执行 `--scan-installed` 恢复 `/dev/hakios_fp` 注册，并通过 `kqueue` 零防抖处理 `.rw_fpdec_req_*` 与兜底热扫 |
+| `redwood_fpdec`（[userland/redwood_fpdec.c](../userland/redwood_fpdec.c)） | `/redwood/bin/redwood_fpdec`（纯 C FairPlay 引擎，默认 `RW_FPDEC_BACKEND_AUTO`：优先 `/dev/hakios_fp` 内核按页注册零改盘，无驱动时回退离线解密 + `ldid` 重签；默认凭据目录 `/private/var/hakios/fairplay`） | `--import <cred_or_fpsenr2> [--dir <dir>] [--selector <8hex_user:8hex_key>] [--json]`<br>`--inspect <bundle_or_macho> [--cred <file> \| --cred-dir <dir>] [--json]`<br>`--bundle <App.app> [--cred <file> \| --cred-dir <dir>] [--kernel-register \| --offline-decrypt] [--resign <ldid> \| --no-resign] [--dry-run] [--json]`<br>`--scan-installed [--apps-root <dir>] [--cred-dir <dir>] [--kernel-register \| --offline-decrypt] [--resign <ldid> \| --no-resign] [--dry-run] [--json]`<br>`--kernel-status [--json]`、`--kernel-flush [--json]`、`--stamp-teamid <teamid> <macho_file>` |
+| `/dev/hakios_fp`（[HakiosFairPlayCore.h](../patches/xnu-12377/added/bsd/dev/HakiosFairPlayCore.h) / [hakios_fairplay.c](../patches/xnu-12377/added/bsd/dev/hakios_fairplay.c)） | XNU 内核 `apple_protect_pager` 透明解密器（Wave 43+，仅 root 可打开） | 控制面：`HAKIOS_FP_IOC_REGISTER` / `UNREGISTER` / `FLUSH_ALL` / `GET_STATS`；只读统计：`sysctl hw.nx789j_fp_stats`；引导参数 kill-switch：`hakios_fp_pager=0` |
+| 内核 MiniMAC & VFS 隔离（[kern_minimac.c](../patches/xnu-12377/added/bsd/kern/kern_minimac.c) / [vfs-hide-jb-apps.patch](../patches/xnu-12377/vfs-hide-jb-apps.patch)） | XNU 内核代码签名与 VFS `namei()`（Wave 42+） | 为 App Store 应用设置 `CS_VALIDATION_CATEGORY_APP_STORE (4)`、取消 `CS_PLATFORM_BINARY`（`miniamfi_app_no_platform=1`）、支持 `CS_OPS_TEAMID` 回退，并仅对 `APP_STORE` 类别隐藏 `/var/jb` 与 `/private/var/jb`（`hakios_hide_jb_apps=1`） |
+| `libredwood26_store.dylib`（[userland/inject_store26.m](../userland/inject_store26.m)） | `/etc/inject.conf` 注入 `AppStore`、`appstored`、`accountsd`、`akd`、`Preferences`、`installd`、`ind`、`familycircled` 等 | 自动下载改写（`ClonedAppStoreBuy` / 5 级回退）、Variant B `sinf` 内存 LRU + `/private/var/tmp/rw_sinf_<itemId>.bin`（`0600`）传递给 `AppInstallInstallTask`、可选 `store_compat_all` 高规格设备能力上报（`0x8150`），以及 iCloud/GSA 身份对齐 |
+| `libredwood26_fp.dylib`（[userland/inject_fp26.c](../userland/inject_fp26.c)） | `/etc/inject.conf` 注入 `installd`、`installcoordinationd`、`fileproviderd` 等 | `MIFileManager` HFSX `/private/var` 兼容、`MIExecutableBundle validateSinfWithError:` 放行、及 `-[MIInstallableBundle finalizeInstallationWithError:]`（80% 安装阶段同步触发 `redwood_fpdec` 完成内核注册或离线回退解密） |
 | [scripts/kernel/verify_store_install_live.py](../scripts/kernel/verify_store_install_live.py) | 宿主机只读验收脚本 | `--com7 <COMx>`、`--offline-fixture all`、`--serial-log <log>`、`--report-md <out.md>` |
 | [scripts/kernel/run_all_host_tests.py](../scripts/kernel/run_all_host_tests.py) | 开发者全量主机回归门禁 | `--tier fast\|core\|full`、`--subsystem store`、`--filter <glob>`、`--jobs <N>` |
 
@@ -234,7 +244,7 @@ python3 scripts/fairplay/prepare_arm64e_relay.py \
 
 ---
 
-### 阶段 4：导入 `credential.bin` 并享受 App Store 无感自动解密安装
+### 阶段 4：导入 `credential.bin` 并享受真原版 App Store 内核按页透明解密安装
 
 1. **推送并持久化导入个人凭据（自动启用 `0600` 保护与触发器）**：
    ```bash
@@ -244,28 +254,51 @@ python3 scripts/fairplay/prepare_arm64e_relay.py \
    # 调用内置 /redwood/bin/redwood_fpdec 导入并规范化存储到 /private/var/hakios/fairplay/<8hex_user>_<8hex_key>.cred (0600)
    python scripts/host/hot.py run /redwood/bin/redwood_fpdec --import /private/var/tmp/my_cred.bin --selector <8hex_user>:<8hex_key> --json
 
-   # 立即删除临时明文；redwood_anisetted 通过 kqueue 监听到新凭据后会自动置位 .rw_fpdec_armed 并补扫已有应用
+   # 立即删除临时明文；redwood_anisetted 通过 kqueue 监听到新凭据后会自动置位 .rw_fpdec_armed 并把已有加密应用注册进 /dev/hakios_fp
    python scripts/host/hot.py run /bin/rm -f /private/var/tmp/my_cred.bin
    ```
-   > 若需手动确认守护进程状态，可在电脑端开启一次 USB 端口转发后查看：
+   > 若需手动确认守护进程与内核注册表状态：
    > ```bash
-   > # 终端 1：建立本地转发
-   > python scripts/host/hot.py tunnel 16969 127.0.0.1:6969
-   > # 终端 2：查询 status（期望看到 "cred_count":1 及你的 selector）
-   > curl -fsS http://127.0.0.1:16969/v1/fairplay/status
+   > # 查看 /dev/hakios_fp 内核按页解密状态（可见已注册切片数 reg_count、总页数 total_pages 与实时解密页数 pages_decrypted）
+   > python scripts/host/hot.py run /redwood/bin/redwood_fpdec --kernel-status --json
+   > python scripts/host/hot.py sysctl hw.nx789j_fp_stats
+   >
+   > # 可选：通过 USB 端口转发查看 redwood_anisetted 的 FairPlay HTTP 状态
+   > # 终端 1：python scripts/host/hot.py tunnel 16969 127.0.0.1:6969
+   > # 终端 2：curl -fsS http://127.0.0.1:16969/v1/fairplay/status
    > ```
    > （如未自动生效，可再执行 `redwood_bio_ctl anisette off` 后 `redwood_bio_ctl anisette local` 手动拉起刷新。）
 
-2. **日常 App Store 下载体验（安装动画同步解密，下载即用）**：
+2. **日常 App Store 下载体验（保留真原版，安装动画同步完成内核注册，下载即用）**：
    - 现在直接在 NX789J **App Store** 中点击任意已购/免费应用下载：
    - 下载阶段由 `libredwood26_store.dylib`（[inject_store26.m](../userland/inject_store26.m)）切换至 Variant B 并透传配套 `.sinf` 到 `AppInstallInstallTask`；
-   - 安装阶段当 `installd` 执行到 **`-[MIInstallableBundle finalizeInstallationWithError:]`（桌面转圈进度约 80%）** 时，[inject_fp26.c](../userland/inject_fp26.c) 检测到 `.rw_fpdec_armed` 后会**同步阻塞通知 `redwood_anisetted`** 调用 `redwood_fpdec --bundle <App.app> --resign /var/jb/usr/bin/ldid`；
-   - **只有全部主二进制与 App Extensions/Frameworks 解密重签完成后**，`installd` 才会继续执行 `LaunchServices` 注册并结束桌面安装转圈动画。因此**安装动画刚一结束即可直接点击秒开**，无需再额外等待！
+   - 安装阶段当 `installd` 执行到 **`-[MIInstallableBundle finalizeInstallationWithError:]`（桌面转圈进度约 80%）** 时，[inject_fp26.c](../userland/inject_fp26.c) 检测到 `.rw_fpdec_armed` 后会**同步阻塞通知 `redwood_anisetted`** 调用 `redwood_fpdec --bundle <App.app>`；
+   - 在默认 **`v58-wave43+` / `v76+` 内核**下，`redwood_fpdec` 自动检测到 `/dev/hakios_fp` 后走**内核按页透明解密注册路径**（**零磁盘修改、零 `ldid` 重签**，原样保留磁盘上 `cryptid=1` 密文与苹果官方 CMS 证书链、`CodeDirectory`、`TeamIdentifier`、`entitlements`）；
+   - **只有全部主二进制与 App Extensions/Frameworks 完成内核页表注册（或旧内核回退完成离线解密）后**，`installd` 才会继续执行 `LaunchServices` 注册并结束桌面安装转圈动画。因此**安装动画刚一结束即可直接点击秒开真原版 App**，无需再额外等待！
 
-3. **补救处理（针对导入凭证前已下载但尚未解密的老应用）**：
+3. **可选：开启高规格设备能力上报（解决“此 App 与此设备不兼容”无法下载大型游戏/应用）**：
+   部分 3A 游戏（如《生化危机 4》）或高要求 App 会检查 `AppStore`/`appstored`/`installd` 上报的芯片与硬件能力。可在需要时按需开启 `store-compat`（仅作用于上述 3 个商店/安装进程，上报 `ChipID=0x8150` 及完整 Metal/光追/Mesh Shaders/MetalFX/传感器能力，**不修改全局设备树 `chip-id`**，不影响相机/ARKit 标定，3 秒内热生效）：
    ```bash
-   python scripts/host/hot.py run /redwood/bin/redwood_fpdec --scan-installed --resign /var/jb/usr/bin/ldid --json
+   # 开启高规格兼容上报
+   python scripts/host/hot.py run /redwood/bin/redwood_bio_ctl store-compat on
+   # 查看状态 / 关闭恢复默认
+   python scripts/host/hot.py run /redwood/bin/redwood_bio_ctl store-compat status
+   python scripts/host/hot.py run /redwood/bin/redwood_bio_ctl store-compat off
    ```
+
+4. **手动补扫与模式切换（导入凭证前的老应用 / 切换离线模式）**：
+   ```bash
+   # 1. 默认自动模式补扫所有已装应用（有 /dev/hakios_fp 则全部注册到内核，零改盘）
+   python scripts/host/hot.py run /redwood/bin/redwood_fpdec --scan-installed --json
+
+   # 2. 仅强制内核按页注册（不回退写盘）或清空内核注册表后重新注册
+   python scripts/host/hot.py run /redwood/bin/redwood_fpdec --scan-installed --kernel-register --json
+   python scripts/host/hot.py run /redwood/bin/redwood_fpdec --kernel-flush --json
+
+   # 3. 仅用于旧内核或排查对比：显式强制离线解密写盘 + ldid 重签（会自动保留 CodeDirectory.identifier 与 TeamIdentifier）
+   python scripts/host/hot.py run /redwood/bin/redwood_fpdec --bundle /private/var/containers/Bundle/Application/<UUID>/<App>.app --offline-decrypt --resign /var/jb/usr/bin/ldid --json
+   ```
+   > **从旧版离线砸壳升级到真原版**：若某些强风控 App（如微信）是在 Wave 43 之前用旧版离线模式解密重签过的，升级到 `v76+` 后建议直接在 App Store 卸载重装一次，即可自动切换为磁盘未改动、保留苹果原厂 CMS 签名的真原版。
 
 ---
 
@@ -277,10 +310,14 @@ python3 scripts/fairplay/prepare_arm64e_relay.py \
 # 1. 一键只读体检（需当前仓库 verify_store_install_live.py 通过检查）
 python scripts/kernel/verify_store_install_live.py --com7 <COM_PORT>
 
-# 2. 检查 FairPlay 凭据与激活标记
+# 2. 检查内核 /dev/hakios_fp 按页透明解密实时计数器（reg_count / hit_attach / pages_decrypted / decrypt_errors）
+python scripts/host/hot.py run /redwood/bin/redwood_fpdec --kernel-status
+python scripts/host/hot.py sysctl hw.nx789j_fp_stats
+
+# 3. 检查 FairPlay 凭据与激活标记
 python scripts/host/hot.py run /var/jb/usr/bin/ls -la /private/var/containers/Bundle/Application/.rw_fpdec_armed /private/var/hakios/fairplay/
 
-# 3. 查看最新下载改写与安装动画同步解密日志（注意：切勿把含个人 token 的原始网络日志直接公开上传）
+# 4. 查看最新下载改写与安装动画同步注册/解密日志（注意：切勿把含个人 token 的原始网络日志直接公开上传）
 python scripts/host/hot.py run /var/jb/usr/bin/tail -n 50 /private/var/tmp/store_console.log
 python scripts/host/hot.py run /var/jb/usr/bin/tail -n 30 /private/var/log/redwood_fpdec.log
 ```
@@ -289,8 +326,10 @@ python scripts/host/hot.py run /var/jb/usr/bin/tail -n 30 /private/var/log/redwo
 
 | 现象 / 错误 | 根因位置 | 排查与解决方法 |
 | :--- | :--- | :--- |
-| 下载后点击“打开”或桌面图标立刻闪退 | 解密未触发或失败，二进制仍为 `cryptid=1` | 1. 查 `/private/var/log/redwood_fpdec.log` 是否有 `trigger=installd_http` 或 `trigger=installd_req` 且 `errors=0`；<br>2. 用 `redwood_fpdec --inspect /private/var/containers/Bundle/Application/<UUID>/<App>.app --json` 检查 `encrypted_binaries` 与 `credential_match`；<br>3. 若 `key_mismatch`，说明机内 `.cred` 对应的 Apple ID 与下载该 App 的账号不一致。 |
+| 下载后或重启后点击桌面图标立刻闪退（退出码 `137` / `SIGBUS`） | 未注册进 `/dev/hakios_fp`（`miss_attach` 递增）或凭据不匹配 | 1. 跑 `redwood_fpdec --kernel-status` 检查 `reg_count`、`miss_attach` 与 `decrypt_errors`；<br>2. 查 `/private/var/log/redwood_fpdec.log` 是否有 `trigger=installd_http`、`trigger=installd_req` 或开机扫描且 `errors=0`；<br>3. 用 `redwood_fpdec --inspect /private/var/containers/Bundle/Application/<UUID>/<App>.app --json` 检查 `encrypted_binaries` 与 `credential_match`（若 `key_mismatch`，说明 `.cred` 对应的 Apple ID 与下载该 App 的账号不一致）；<br>4. 手动补一次 `redwood_fpdec --scan-installed --json` 重新注册。 |
+| 某些 App 仍被检测为越狱/重签（如微信风控） | 该 App 是在旧版离线模式下被重签过的，或 `/var/jb` 隐藏未生效 | 1. 用 `redwood_fpdec --inspect <App.app> --json` 确认主二进制仍为 `cryptid=1`（真原版未改盘）；若是早期 `cryptid=0` 离线砸壳包，卸载后在 App Store 重装一次即可恢复原版 CMS 签名；<br>2. 确认引导参数未禁用 `hakios_hide_jb_apps=1` 与 `miniamfi_app_no_platform=1`。 |
+| App Store 提示“此 App 与此设备不兼容”或灰显无法下载 | 默认设备树能力上报不包含高阶芯片/光追特性 | 执行 `redwood_bio_ctl store-compat on`，等待 3 秒后杀掉重开 App Store 即可。 |
 | 新装 App 日志未出现 `installd_http` / `installd_req` | `.rw_fpdec_armed` 未生成或镜像尚无该挂钩 | 1. 确认 `vendor_boot_a` 包含最新 `inject_fp26.c`（`wave30-fpinstall` 及之后版本）；<br>2. 确认 `/private/var/containers/Bundle/Application/.rw_fpdec_armed` 存在且 `/redwood/bin/redwood_anisetted` 存活。 |
 | `PRE_DEC` 页面校验全 0 匹配或 `sig_binding_mismatch` | `AppInstallInstallTask` 读取了 Variant A 的旧 `.sinf` | 检查 `/private/var/tmp/store_console.log` 是否出现 `AppInstallInstallTask injected rewritten SINF (... src=mem_item|disk_tmp)`（需使用修复后的 `inject_store26.m` 版本）。 |
-| `Anisette` 服务掉线或无法连接认证服务器 | `anisette_url.txt` 缺失或网络 DNS 问题 | 重新执行 `redwood_bio_ctl anisette local` 与 `redwood_bio_ctl test-anisette`。 |
+| `Anisette` 服务掉线或无法连接认证服务器 | `anisette_url.txt` 缺失、网络 DNS 异常或需刷新凭证 | 重新执行 `redwood_bio_ctl anisette local` 与 `redwood_bio_ctl test-anisette`；若为 iCloud 登录/储存空间相关异常请参照 [docs/icloud_apns_guide.md](icloud_apns_guide.md)。 |
 | 开机失败或升级 `vendor_boot_a` 后卡死 | 单次试跑触发保护机制 | 强制长按电源键重启即自动回落至原厂无损 **Android Slot `_b`**；在 Android `_b` 执行 `run_stage1_trial.py ... --collect-only --restore-a` 即可恢复原厂 Slot A。 |
