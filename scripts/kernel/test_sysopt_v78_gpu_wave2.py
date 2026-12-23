@@ -92,6 +92,9 @@ def gate1_static() -> tuple[str, str]:
         "/* Pure-integer v78 thermal-aligned active-render GPU floor",
         "\nstatic uint32_t\ngpu_current_active_floor(",
     )
+    cap_start = gpu_txt.index("static inline uint32_t\ngpu_auto_cap_idx(void)")
+    cap_end = gpu_txt.index("\n}", cap_start) + 2
+    gpu_v78_blk += gpu_txt[cap_start:cap_end]
 
     for name, blk in (("hakios_dada_cpu.c", cpu_v78_blk), ("hakios_dada_gpu.c", gpu_v78_blk)):
         code_only = re.sub(r"/\*.*?\*/", "", blk, flags=re.S)
@@ -218,6 +221,8 @@ static inline uint32_t dada_gpu_active_floor_index_v70(uint32_t active_floor_cfg
 
 {cpu_v78_blk}
 
+#define GPU_SPEEDS 15u
+static uint32_t gpu_therm_cap_idx, gpu_max_idx, gpu_boot_cap_idx;
 {gpu_v78_blk}
 
 static uint64_t rng = 0x78c0deface987654ULL;
@@ -229,6 +234,37 @@ static uint64_t next_u64(void) {{
 }}
 
 int main(void) {{
+    assert(gpu_auto_cap_idx() == 14u);
+    gpu_max_idx = 11u;
+    assert(dada_gpu_effective_min_v78(0u, 14u, gpu_auto_cap_idx()) == 11u);
+    gpu_therm_cap_idx = 9u;
+    assert(gpu_auto_cap_idx() == 9u);
+    gpu_boot_cap_idx = 8u;
+    assert(gpu_auto_cap_idx() == 8u);
+    assert(dada_gpu_frame_headroom(false, 500000, 60, 180000));
+    assert(!dada_gpu_frame_headroom(false, 500000, 50, 150000));
+    assert(!dada_gpu_frame_headroom(false, 500000, 60, 300000));
+    assert(!dada_gpu_frame_headroom(false, 500000, 0, 0));
+    assert(!dada_gpu_frame_headroom(false, 1000000, 120, 360000));
+    assert(dada_gpu_frame_headroom(true, 125000, 15, 75000));
+    assert(!dada_gpu_frame_headroom(true, 125000, 13, 50000));
+    assert(!dada_gpu_frame_headroom(true, 125000, 15, 81000));
+    assert(dada_touch_age_ticks(100, 99) == 1);
+    assert(dada_touch_age_ticks(100, 100) == 0);
+    assert(dada_touch_age_ticks(100, 101) == 0);
+    uint32_t spare_us = 0;
+    assert(dada_gpu_frame_cap(0, &spare_us, false, 500000, 60, 180000, 500) == 11);
+    for (unsigned i = 0; i < 3; i++) {{
+        assert(dada_gpu_frame_cap(11, &spare_us, false, 125000, 15, 54000, 500) == 11);
+    }}
+    assert(dada_gpu_frame_cap(11, &spare_us, false, 125000, 15, 54000, 500) == 10);
+    assert(dada_gpu_frame_cap(10, &spare_us, false, 125000, 15, 63000, 500) == 10);
+    assert(dada_gpu_frame_cap(10, &spare_us, false, 125000, 15, 66001, 500) == 11);
+    assert(spare_us == 0);
+    assert(dada_gpu_frame_cap(11, &spare_us, false, 125000, 15, 54000, 750) == 11);
+    assert(spare_us == 0);
+    assert(dada_gpu_frame_cap(10, &spare_us, true, 125000, 15, 54000, 500) == 0);
+    assert(dada_gpu_frame_cap(11, &spare_us, false, 125000, 13, 54000, 500) == 0);
     /* 1. dada_gpu_thermal_step_cap_v78: holds 1100 MHz through 91.9 C passive / 94.9 C fan; critical >= 105 C */
     assert(dada_gpu_thermal_step_cap_v78(true, true, true, 1, 0, 919, 820, 750, 700, 850, 1050, 13u, 3u, 13u) == 13u);
     assert(dada_gpu_thermal_step_cap_v78(true, true, true, 1, 0, 921, 820, 750, 700, 850, 1050, 13u, 3u, 13u) == 12u);

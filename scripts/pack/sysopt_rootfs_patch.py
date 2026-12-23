@@ -425,6 +425,15 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "EnablePressuredExit": False,
         "EnergyEfficiencyMode": "UserInterface",
     },
+    # Native stock Goodix GT9916 THP daemon (20 MHz SE4 GSI DMA + Bionic libgdix_{tsc,tsa,afe}; ~131 MiB BSS RSS)
+    "com.redwood.thpd": {
+        "ActiveSoftMemoryLimit": 256,
+        "InactiveHardMemoryLimit": 256,
+        "JetsamPriority": 150,
+        "ThreadLimit": 64,
+        "EnablePressuredExit": False,
+        "EnergyEfficiencyMode": "UserInterface",
+    },
     # Protect Redwood system daemons in V53 table as well (never fall back to 6 MiB Global)
     "com.redwood.hotd": {
         "ActiveSoftMemoryLimit": 128,

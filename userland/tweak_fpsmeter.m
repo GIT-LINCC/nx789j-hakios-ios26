@@ -21,12 +21,21 @@
 #import <stdarg.h>
 #import <stdio.h>
 #import <string.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 static NSString *const kPrefsDomain = @"com.redwood.fpsmeter";
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.redwood.fpsmeter.plist";
 static const char *const kReloadNotifyName = "com.redwood.fpsmeter/reload";
 static const char *const kBlankNotifyName = "com.apple.springboard.hasBlankedScreen";
+
+static BOOL
+readPresentedFrames(uint64_t *frames)
+{
+    size_t size = sizeof(*frames);
+    return sysctlbyname("hw.nx789j_fb_presented", frames, &size, NULL, 0) == 0 &&
+           size == sizeof(*frames);
+}
 
 static void
 fps_log(const char *fmt, ...)
@@ -107,6 +116,7 @@ fps_log(const char *fmt, ...)
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, assign) CFTimeInterval windowStart;
 @property (nonatomic, assign) NSUInteger frameCount;
+@property (nonatomic, assign) uint64_t presentedStart;
 @property (nonatomic, assign) NSInteger lastShownValue;
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) NSInteger corner;   /* 0=右上状态栏旁, 1=左上, 2=右上, 3=右下, 4=左下 */
@@ -151,7 +161,7 @@ fps_log(const char *fmt, ...)
 {
     BOOL enabled = YES;
     NSInteger corner = 0;
-    NSInteger format = 0;
+    NSInteger format = 1;
 
     CFPreferencesAppSynchronize((__bridge CFStringRef)kPrefsDomain);
     NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:kPrefsPath];
@@ -198,7 +208,10 @@ fps_log(const char *fmt, ...)
 
     self.enabled = enabled;
     self.corner = corner;
-    self.format = format;
+    uint64_t frames;
+    self.format = format != 0 && !readPresentedFrames(&frames) ? 0 : format;
+    self.windowStart = 0.0;
+    self.frameCount = 0;
     self.lastShownValue = -1;
 }
 
@@ -324,7 +337,7 @@ fps_log(const char *fmt, ...)
     label.backgroundColor = [UIColor clearColor];
     label.adjustsFontSizeToFitWidth = YES;
     label.minimumScaleFactor = 0.8;
-    label.text = @"-- Hz";
+    label.text = @"--";
 
     [pill addSubview:label];
     [vc.view addSubview:pill];
@@ -334,13 +347,6 @@ fps_log(const char *fmt, ...)
     self.fpsLabel = label;
 
     CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
-    if (@available(iOS 15.0, *)) {
-        NSInteger maxHz = (scene != nil) ? scene.screen.maximumFramesPerSecond : UIScreen.mainScreen.maximumFramesPerSecond;
-        if (maxHz < 60) {
-            maxHz = 120;
-        }
-        link.preferredFrameRateRange = CAFrameRateRangeMake(10.0f, (float)maxHz, (float)maxHz);
-    }
     [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     self.displayLink = link;
 
@@ -431,6 +437,9 @@ fps_log(const char *fmt, ...)
         return;
     }
     self.window.hidden = !self.enabled;
+    NSInteger maxHz = self.window.windowScene.screen.maximumFramesPerSecond;
+    float rate = self.format == 0 ? (float)MAX(maxHz, 60) : 10.0f;
+    self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(10.0f, rate, rate);
     [self layoutPill];
     [self updateDisplayLinkPauseState];
 }
@@ -466,8 +475,18 @@ fps_log(const char *fmt, ...)
 
 - (void)onDisplayLink:(CADisplayLink *)link
 {
-    CFTimeInterval now = link.timestamp;
+    BOOL useSwaps = self.format != 0;
+    CFTimeInterval now = useSwaps ? CACurrentMediaTime() : link.timestamp;
     if (self.windowStart <= 0.0) {
+        if (useSwaps) {
+            uint64_t frames;
+            if (!readPresentedFrames(&frames)) {
+                self.fpsLabel.text = @"--";
+                self.lastShownValue = -1;
+                return;
+            }
+            self.presentedStart = frames;
+        }
         self.windowStart = now;
         self.frameCount = 0;
         return;
@@ -478,7 +497,19 @@ fps_log(const char *fmt, ...)
         return;
     }
 
-    double rawFps = (double)self.frameCount / dt;
+    uint64_t count = self.frameCount;
+    if (useSwaps) {
+        uint64_t frames;
+        if (!readPresentedFrames(&frames) || frames < self.presentedStart) {
+            self.windowStart = 0.0;
+            self.fpsLabel.text = @"--";
+            self.lastShownValue = -1;
+            return;
+        }
+        count = frames - self.presentedStart;
+        self.presentedStart = frames;
+    }
+    double rawFps = (double)count / dt;
     NSInteger maxHz = self.window.windowScene
         ? self.window.windowScene.screen.maximumFramesPerSecond
         : UIScreen.mainScreen.maximumFramesPerSecond;

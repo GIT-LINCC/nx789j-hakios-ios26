@@ -227,6 +227,12 @@ int main(void) {{
     assert(dada_gpu_pte_for_attrs_w54(false, true, false) == PTE_CORE); /* fail-closed when self-test failed */
     assert(dada_gpu_pte_for_attrs_w54(false, false, true) == PTE_CORE); /* WC BOs stay NC */
     assert(dada_gpu_pte_for_attrs_w54(true, false, true) == (PTE_CORE | PTE_READ_ONLY));
+    /* 1b. v81 LLCC Outer-Cacheable PTE selection (AttrIndx=3 -> 0xf4 INC_OCACHE) */
+    assert(dada_gpu_pte_for_attrs_v81(false, true, true, true, true) == PTE_CORE_COHERENT);
+    assert(dada_gpu_pte_for_attrs_v81(false, false, true, true, true) == PTE_CORE_LLCC);
+    assert(dada_gpu_pte_for_attrs_v81(true, false, true, true, true) == (PTE_CORE_LLCC | PTE_READ_ONLY));
+    assert(dada_gpu_pte_for_attrs_v81(false, false, true, true, false) == PTE_CORE);
+    assert(dada_gpu_pte_for_attrs_v81(false, false, true, false, true) == PTE_CORE);
 
     /* 2. Boot-time bidirectional IO-coherency self-test verifier */
     assert(dada_gpu_iocoher_verify_words_w54(0xa55a1234u, 0xa55a1234u, 0xc0de7e57u, 0xc0de7e57u, false));

@@ -236,6 +236,14 @@ int main(void) {{
     assert(prime_khz[dada_cpu_thermal_soft_cap_lvl_w46(1, 1, 1, false, 0, 120, 870, 870, 0, 13, 5, 13, prime_khz)] <= 2476800u);
     /* Active fan >=40% bypasses steady soft-cap */
     assert(dada_cpu_thermal_soft_cap_lvl_w46(1, 1, 1, false, 0, 120, 850, 850, 40, 13, 5, 13, prime_khz) == 13u);
+    /* Balanced startup guard enters at 86 C, releases below 82 C or at 45 s. */
+    assert(!dada_boot_hot(false, 10, 859));
+    assert(dada_boot_hot(false, 10, 860));
+    assert(dada_boot_hot(true, 44, 820));
+    assert(!dada_boot_hot(true, 44, 819));
+    assert(!dada_boot_hot(true, 45, 1000));
+    assert(!dada_boot_hot(false, 10, -2730));
+    assert(!dada_boot_hot(false, 10, 1500));
     /* Cold boot (<45 s): preserves W29 cold-boot cap */
     assert(dada_cpu_thermal_soft_cap_lvl_w46(1, 1, 1, false, 0, 10, 620, 620, 0, 13, 5, 13, prime_khz) ==
            dada_cpu_thermal_soft_cap_lvl_w29(1, 1, 1, false, 0, 10, 620, 620, 0, 13, 5, 13, prime_khz));

@@ -33,15 +33,26 @@
  */
 #ifndef HOST_TOUCH_TEST
 #include <kern/clock.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <mach/vm_param.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
 #include <sys/hakios_rpmh.h>
+#include <sys/nx789j_thp.h>
+#include <sys/proc.h>
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <vm/memory_types.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
 
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 extern void redwood_fingerprint_on_touch(uint16_t x_px, uint16_t y_px, uint16_t major_px, bool touch_down)
@@ -52,6 +63,8 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+extern uint64_t kvtophys(vm_offset_t va);
+extern lck_mtx_t redwood_smmu_lock;
 extern kern_return_t thread_terminate(thread_t thread);
 extern const char *hakios_soc_device(void);
 
@@ -77,9 +90,233 @@ nx789j_touch_should_enable(bool has_arg, uint32_t arg_val, bool is_nx789j)
 #define TOUCH_STATIC
 #endif
 
+/* ---- Pure Stage-C SE4 GSI DMA & THP ring/batch helpers (host-testable, FP_ARITH=0) ---- */
+#define NXTHP_PURE_RING_SLOTS           20u
+#define NXTHP_PURE_SLOT_BYTES           0x2800u
+#define NXTHP_PURE_SLOT_HDR_BYTES       12u
+#define NXTHP_PURE_SLOT_MAX_PAYLOAD     (NXTHP_PURE_SLOT_BYTES - NXTHP_PURE_SLOT_HDR_BYTES)
+#define NXTHP_PURE_SPI_MIN_HZ           100000u
+#define NXTHP_PURE_SPI_MAX_HZ           20000000u
+#define NXTHP_PURE_KEEPALIVE_US         8000u   /* 125 Hz stationary-hold HID keepalive */
+
+#define NXGSI_TRE_BYTES                 16u
+#define NXGSI_CH_ELEMS                  64u
+#define NXGSI_EV_ELEMS                  128u
+#define NXGSI_EV_BYTES                  (NXGSI_EV_ELEMS * NXGSI_TRE_BYTES) /* 2048 B */
+#define NXGSI_TX_BYTES                  (NXGSI_CH_ELEMS * NXGSI_TRE_BYTES) /* 1024 B */
+#define NXGSI_RX_BYTES                  (NXGSI_CH_ELEMS * NXGSI_TRE_BYTES) /* 1024 B */
+#define NXGSI_TRE_TYPE_DMA              0x10u
+#define NXGSI_TRE_TYPE_GO               0x20u
+#define NXGSI_TRE_TYPE_CONFIG0          0x22u
+#define NXGSI_TRE_CHAIN                 (1u << 0)
+#define NXGSI_TRE_IEOB                  (1u << 8)
+#define NXGSI_TRE_IEOT                  (1u << 9)
+#define NXGSI_TRE_LINK                  (1u << 11)
+#define NXGSI_TRE_TYPE_SHIFT            16u
+#define NXGSI_SPI_CMD_DUPLEX            3u
+
+static inline bool
+nx789j_spi_pick_clock(const uint32_t dfs_hz[8], const uint8_t dfs_parent[8], bool dfs_en,
+    bool gpll0_locked, uint32_t req_hz, uint32_t *out_sel, uint32_t *out_div,
+    uint32_t *out_actual_hz)
+{
+	uint32_t best_sel = 0u, best_div = 1u, best_actual = 0u, best_src = 0xffffffffu;
+	uint32_t limit = dfs_en ? 8u : 1u;
+
+	if (req_hz < NXTHP_PURE_SPI_MIN_HZ) {
+		req_hz = NXTHP_PURE_SPI_MIN_HZ;
+	} else if (req_hz > NXTHP_PURE_SPI_MAX_HZ) {
+		req_hz = NXTHP_PURE_SPI_MAX_HZ;
+	}
+	for (uint32_t l = 0u; l < limit; l++) {
+		uint32_t src = dfs_hz[l];
+		uint32_t div, actual;
+
+		if (src < NXTHP_PURE_SPI_MIN_HZ) {
+			continue;
+		}
+		if (dfs_parent[l] != 0u && !gpll0_locked) {
+			continue;
+		}
+		div = (src + req_hz - 1u) / req_hz;
+		if (div == 0u) {
+			div = 1u;
+		}
+		if (div > 4095u) {
+			continue;
+		}
+		actual = src / div;
+		if (actual > best_actual || (actual == best_actual && src < best_src)) {
+			best_actual = actual;
+			best_sel = l;
+			best_div = div;
+			best_src = src;
+		}
+	}
+	if (best_actual == 0u) {
+		return false;
+	}
+	if (out_sel != NULL) {
+		*out_sel = best_sel;
+	}
+	if (out_div != NULL) {
+		*out_div = best_div;
+	}
+	if (out_actual_hz != NULL) {
+		*out_actual_hz = best_actual;
+	}
+	return true;
+}
+
+static inline void
+nx789j_gsi_build_spi_tres(uint32_t tx_tre[3][4], uint32_t rx_tre[4],
+    uint32_t word_len, uint32_t clk_div, uint32_t clk_src, uint32_t cs,
+    uint64_t tx_phys, uint64_t rx_phys, uint32_t len)
+{
+	/* CONFIG0: 8-bit word_len=(8-4), mode 0 (CPHA=0, CPOL=0), TX_PACK|RX_PACK, clk_div/src */
+	tx_tre[0][0] = (word_len & 0x1fu) | (1u << 24) | (1u << 25);
+	tx_tre[0][1] = 0u;
+	tx_tre[0][2] = (clk_div & 0xfffu) | ((clk_src & 0xfu) << 16);
+	tx_tre[0][3] = (NXGSI_TRE_TYPE_CONFIG0 << NXGSI_TRE_TYPE_SHIFT) | NXGSI_TRE_CHAIN;
+
+	/* GO: full-duplex SPI, CHAIN -> TX DMA, LINK -> paired RX channel */
+	tx_tre[1][0] = ((cs & 0x7u) << 8) | NXGSI_SPI_CMD_DUPLEX;
+	tx_tre[1][1] = 0u;
+	tx_tre[1][2] = 0u;
+	tx_tre[1][3] = (NXGSI_TRE_TYPE_GO << NXGSI_TRE_TYPE_SHIFT) | NXGSI_TRE_CHAIN | NXGSI_TRE_LINK;
+
+	/* TX DMA: MEM_TO_DEV with IEOT completion event on ch0 */
+	tx_tre[2][0] = (uint32_t)tx_phys;
+	tx_tre[2][1] = (uint32_t)(tx_phys >> 32);
+	tx_tre[2][2] = len & 0xffffffu;
+	tx_tre[2][3] = (NXGSI_TRE_TYPE_DMA << NXGSI_TRE_TYPE_SHIFT) | NXGSI_TRE_IEOT;
+
+	/* RX DMA: DEV_TO_MEM (no IEOT; hardware retires ch1 RING_RP on completion) */
+	rx_tre[0] = (uint32_t)rx_phys;
+	rx_tre[1] = (uint32_t)(rx_phys >> 32);
+	rx_tre[2] = len & 0xffffffu;
+	rx_tre[3] = (NXGSI_TRE_TYPE_DMA << NXGSI_TRE_TYPE_SHIFT);
+}
+
+static inline uint32_t
+nx789j_gsi_ev_hw_idx(uint32_t hw_rp_lsb, uint64_t ev_phys, uint32_t cur_ev_rp)
+{
+	uint32_t off = hw_rp_lsb - (uint32_t)ev_phys;
+
+	if (off < NXGSI_EV_BYTES && (off & (NXGSI_TRE_BYTES - 1u)) == 0u) {
+		return off / NXGSI_TRE_BYTES;
+	}
+	return cur_ev_rp;
+}
+
+static inline bool
+nxthp_validate_frame_hdr(const uint8_t hdr[14], uint32_t *out_total_len)
+{
+	uint32_t sum = 0u;
+	uint16_t expect, total;
+
+	for (uint32_t i = 0u; i < 12u; i++) {
+		sum += hdr[i];
+	}
+	expect = (uint16_t)((uint16_t)hdr[12] | ((uint16_t)hdr[13] << 8));
+	if ((uint16_t)sum != expect) {
+		return false;
+	}
+	total = (uint16_t)((uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8));
+	if (total <= 14u || total > NXTHP_PURE_SLOT_MAX_PAYLOAD) {
+		return false;
+	}
+	if (out_total_len != NULL) {
+		*out_total_len = (uint32_t)total;
+	}
+	return true;
+}
+
+struct nxthp_ring_state {
+	uint32_t ridx;
+	uint32_t widx;
+	uint32_t seq;
+	uint32_t frames;
+	uint32_t drops;
+	uint32_t slot_copy_len[NXTHP_PURE_RING_SLOTS];
+	uint64_t slot_ts_us[NXTHP_PURE_RING_SLOTS];
+};
+
+static inline uint32_t
+nxthp_ring_count(const struct nxthp_ring_state *st)
+{
+	return (st->widx + NXTHP_PURE_RING_SLOTS - st->ridx) % NXTHP_PURE_RING_SLOTS;
+}
+
+static inline bool
+nxthp_ring_put(struct nxthp_ring_state *st, uint8_t *ring_buf, uint32_t type,
+    const uint8_t *payload, uint32_t payload_len, uint64_t ts_us)
+{
+	uint32_t next_w, off, hdr_len, seq_val;
+	uint8_t *slot;
+
+	if (st == NULL || ring_buf == NULL || payload_len > NXTHP_PURE_SLOT_MAX_PAYLOAD) {
+		return false;
+	}
+	next_w = (st->widx + 1u) % NXTHP_PURE_RING_SLOTS;
+	if (next_w == st->ridx) {
+		st->ridx = (st->ridx + 1u) % NXTHP_PURE_RING_SLOTS;
+		st->drops++;
+	}
+	off = st->widx * NXTHP_PURE_SLOT_BYTES;
+	slot = ring_buf + off;
+	hdr_len = payload_len + 8u;
+	seq_val = st->seq++;
+	slot[0] = (uint8_t)(hdr_len & 0xffu);
+	slot[1] = (uint8_t)((hdr_len >> 8) & 0xffu);
+	slot[2] = (uint8_t)((hdr_len >> 16) & 0xffu);
+	slot[3] = (uint8_t)((hdr_len >> 24) & 0xffu);
+	slot[4] = (uint8_t)(seq_val & 0xffu);
+	slot[5] = (uint8_t)((seq_val >> 8) & 0xffu);
+	slot[6] = (uint8_t)((seq_val >> 16) & 0xffu);
+	slot[7] = (uint8_t)((seq_val >> 24) & 0xffu);
+	slot[8] = (uint8_t)(type & 0xffu);
+	slot[9] = (uint8_t)((type >> 8) & 0xffu);
+	slot[10] = (uint8_t)((type >> 16) & 0xffu);
+	slot[11] = (uint8_t)((type >> 24) & 0xffu);
+	if (payload_len > 0u && payload != NULL) {
+		memcpy(slot + NXTHP_PURE_SLOT_HDR_BYTES, payload, payload_len);
+	}
+	st->slot_copy_len[st->widx] = NXTHP_PURE_SLOT_HDR_BYTES + payload_len;
+	st->slot_ts_us[st->widx] = ts_us;
+	st->widx = next_w;
+	st->frames++;
+	return true;
+}
+
+static inline void
+nxthp_ring_advance(struct nxthp_ring_state *st)
+{
+	if (st != NULL && st->ridx != st->widx) {
+		st->ridx = (st->ridx + 1u) % NXTHP_PURE_RING_SLOTS;
+	}
+}
+
+static inline bool
+nxthp_keepalive_due(bool down, uint64_t now_us, uint64_t last_post_us, uint32_t interval_us)
+{
+	if (!down || interval_us == 0u) {
+		return false;
+	}
+	return now_us >= last_post_us && (now_us - last_post_us) >= (uint64_t)interval_us;
+}
+/* ---- End pure Stage-C SE4 GSI DMA & THP ring/batch helpers ---- */
+
 #ifndef HOST_TOUCH_TEST
 
-static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
+static LCK_GRP_DECLARE(g_touch_lck_grp, "nx789j-touch");
+static LCK_MTX_DECLARE(g_touch_getf_mtx, &g_touch_lck_grp);
+static LCK_MTX_DECLARE(g_touch_capture_mtx, &g_touch_lck_grp);
+static LCK_MTX_DECLARE(g_touch_spi_mtx, &g_touch_lck_grp);
+static LCK_MTX_DECLARE(g_touch_ring_mtx, &g_touch_lck_grp);
+static LCK_MTX_DECLARE(g_touch_contact_mtx, &g_touch_lck_grp);
+
+static vm_offset_t tlmm, gcc, se, rsc, cmd_db, gpi_regs, apps_smmu;
 
 static inline uint32_t
 rd(vm_offset_t address)
@@ -104,6 +341,8 @@ sleep_ms(uint32_t ms)
 {
 	delay_for_interval(ms, NSEC_PER_MSEC);
 }
+
+static uint64_t micros_now(void);
 
 /* ---- pins (TLMM) ------------------------------------------------------------------------------- */
 
@@ -207,7 +446,7 @@ rpmh_address(const char *name)
 		const struct cmd_db_slave *slave = &db->slave[s];
 		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 
-		if (slave->id == 0 || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
+		if (slave->id == 0 || (uint32_t)slave->header_offset >= CMD_DB_SIZE - 0x1000u || slave->count > 512) {
 			continue;
 		}
 		for (unsigned i = 0; i < slave->count; i++) {
@@ -319,6 +558,8 @@ supplies_on(void)
 
 #define GCC_PHYS                0x00100000UL
 #define GCC_SIZE                0x60000UL
+#define GCC_GPLL0_MODE          (gcc + 0x00000)
+#define GCC_GPLL0_LOCK_DET      (1u << 31)
 #define GCC_VOTE                (gcc + 0x52008)
 #define VOTE_QUP1_CORE_2X       (1u << 18)      /* cbcr 0x2315c */
 #define VOTE_QUP1_CORE          (1u << 19)      /* cbcr 0x23148 */
@@ -337,7 +578,10 @@ supplies_on(void)
 #define CLOCK_OFF               (1u << 31)
 #define XO_HZ                   19200000
 
-static uint32_t se_source_hz, se_clock_select;
+static uint32_t se_source_hz, se_clock_select, se_cur_div = 1u, se_cur_spi_hz = 1000000u;
+static uint32_t se_dfs_hz[8];
+static uint8_t se_dfs_parent[8];
+static bool se_dfs_enabled, se_gpll0_locked;
 
 static uint32_t
 rcg_rate(uint32_t cfg, uint32_t m, uint32_t not_n_minus_m)
@@ -363,23 +607,36 @@ rcg_rate(uint32_t cfg, uint32_t m, uint32_t not_n_minus_m)
 static bool
 clocks_on(void)
 {
-	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_QUP1_CORE_2X | VOTE_QUP1_CORE | VOTE_QUP1_M_AHB | VOTE_QUP1_S_AHB);
-	if (rd(GCC_QUP1_S4_DFSR) & 1) {
-		se_source_hz = 0;
-		for (uint32_t level = 0; level < 8; level++) {
-			uint32_t hz = rcg_rate(rd(GCC_QUP1_S4_PERF_CFG(level)), rd(GCC_QUP1_S4_PERF_M(level)),
-			    rd(GCC_QUP1_S4_PERF_N(level)));
+	uint32_t sel = 0u, div = 1u, actual = 0u;
 
-			if (hz >= 4000000 && (se_source_hz == 0 || hz < se_source_hz)) {
-				se_source_hz = hz;
-				se_clock_select = level;
-			}
+	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_QUP1_CORE_2X | VOTE_QUP1_CORE | VOTE_QUP1_M_AHB | VOTE_QUP1_S_AHB);
+	se_gpll0_locked = (rd(GCC_GPLL0_MODE) & GCC_GPLL0_LOCK_DET) != 0u;
+	memset(se_dfs_hz, 0, sizeof(se_dfs_hz));
+	memset(se_dfs_parent, 0, sizeof(se_dfs_parent));
+
+	if (rd(GCC_QUP1_S4_DFSR) & 1) {
+		se_dfs_enabled = true;
+		for (uint32_t level = 0; level < 8; level++) {
+			uint32_t cfg = rd(GCC_QUP1_S4_PERF_CFG(level));
+			se_dfs_parent[level] = (uint8_t)((cfg >> 8) & 7u);
+			se_dfs_hz[level] = rcg_rate(cfg, rd(GCC_QUP1_S4_PERF_M(level)),
+			    rd(GCC_QUP1_S4_PERF_N(level)));
 		}
-		if (se_source_hz == 0) {
-			say("no usable S4 DFS preset rate\n");
+		if (!nx789j_spi_pick_clock(se_dfs_hz, se_dfs_parent, true, se_gpll0_locked,
+		    3500000u, &sel, &div, &actual)) {
+			say("no usable S4 DFS preset rate (gpll0=%u)\n", se_gpll0_locked ? 1u : 0u);
 			return false;
 		}
+		se_clock_select = sel;
+		se_cur_div = div;
+		se_source_hz = se_dfs_hz[sel];
+		se_cur_spi_hz = actual;
+		say("S4 DFS gpll0=%u table[0..7]=%u,%u,%u,%u,%u,%u,%u,%u kHz\n",
+		    se_gpll0_locked ? 1u : 0u,
+		    se_dfs_hz[0] / 1000u, se_dfs_hz[1] / 1000u, se_dfs_hz[2] / 1000u, se_dfs_hz[3] / 1000u,
+		    se_dfs_hz[4] / 1000u, se_dfs_hz[5] / 1000u, se_dfs_hz[6] / 1000u, se_dfs_hz[7] / 1000u);
 	} else {
+		se_dfs_enabled = false;
 		wr(GCC_QUP1_S4_CFG, (rd(GCC_QUP1_S4_CFG) & ~0x371fu) | 1);
 		wr(GCC_QUP1_S4_CMD, rd(GCC_QUP1_S4_CMD) | 1);
 		for (int i = 0; i < 500 && (rd(GCC_QUP1_S4_CMD) & 1); i++) {
@@ -389,8 +646,12 @@ clocks_on(void)
 			say("S4 RCG cmd did not clear (%#x)\n", rd(GCC_QUP1_S4_CMD));
 			return false;
 		}
+		se_dfs_hz[0] = XO_HZ;
+		se_dfs_parent[0] = 0u;
 		se_source_hz = XO_HZ;
-		se_clock_select = 0;
+		se_clock_select = 0u;
+		se_cur_div = 6u;
+		se_cur_spi_hz = XO_HZ / 6u;
 	}
 	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_QUP1_S4);
 	for (int i = 0; i < 1000; i++) {
@@ -460,11 +721,29 @@ clocks_on(void)
 
 static uint32_t fifo_depth;
 
+static bool
+se_apply_clock_locked(uint32_t req_hz)
+{
+	uint32_t sel = 0u, div = 1u, actual = 0u;
+
+	if (!nx789j_spi_pick_clock(se_dfs_hz, se_dfs_parent, se_dfs_enabled, se_gpll0_locked,
+	    req_hz, &sel, &div, &actual)) {
+		return false;
+	}
+	se_clock_select = sel;
+	se_cur_div = div;
+	se_source_hz = se_dfs_hz[sel];
+	se_cur_spi_hz = actual;
+	if (se != 0) {
+		wr(GENI_CLK_SEL, se_clock_select & 7u);
+		wr(GENI_SER_M_CLK_CFG, ((div ? div : 1u) << 4) | 1u);
+	}
+	return true;
+}
+
 static const char *
 geni_spi_init(uint32_t hz)
 {
-	uint32_t divider;
-
 	if (((rd(GENI_FW_REVISION_RO) >> 8) & 0xff) != 1) {
 		return "SE4 has no SPI firmware";
 	}
@@ -506,9 +785,9 @@ geni_spi_init(uint32_t hz)
 	wr(GENI_BYTE_GRAN, 0);
 	wr(SPI_WORD_LEN, 8 - 4);
 
-	divider = (se_source_hz + hz - 1) / hz;
-	wr(GENI_CLK_SEL, se_clock_select & 7);
-	wr(GENI_SER_M_CLK_CFG, ((divider ? divider : 1) << 4) | 1);
+	if (!se_apply_clock_locked(hz)) {
+		return "SE4 clock select failed";
+	}
 	return NULL;
 }
 
@@ -603,6 +882,627 @@ geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 		say("SPI xfer %u B failed: st %#x tx %u rx %u\n", length, status, sent, received);
 	}
 	geni_recover();
+	return false;
+}
+
+/* ---- SM8750 QUPv3 wrap 1 SE4 GSI/GPI DMA (gpi_dma1@a00000) ------------------------------------- */
+
+#define GPI_DMA1_PHYS                   0x00a00000UL    /* gpi_dma1@a00000 */
+#define GPI_DMA1_SIZE                   0x00040000UL
+#define GSI_EE_OFF                      0x10000u        /* SM8750 GPII 1..4 decode window */
+#define GSI_SEID_SE4                    4u              /* spi@a90000 = SE4 */
+#define GSI_SID_GPI                     0xb6u           /* gpi_dma1: iommus = <&apps_smmu 0xb6 0> */
+#define GSI_SID_QUP                     0xa3u           /* qupv3_1:  iommus = <&apps_smmu 0xa3 0> */
+
+#define GSI_SMMU_PHYS                   0x15000000UL
+#define GSI_SMMU_SIZE                   0x00100000UL
+#define GSI_SMMU_IDR0                   0x020u
+#define GSI_SMMU_IDR1                   0x024u
+#define GSI_SMMU_SGFSR                  0x048u
+#define GSI_SMMU_SMR(i)                 (0x800u + 4u * (i))
+#define GSI_SMMU_S2CR(i)                (0xc00u + 4u * (i))
+#define GSI_SMMU_CBAR(b)                (0x1000u + 4u * (b))
+#define GSI_SMMU_CBA2R(b)               (0x1800u + 4u * (b))
+#define GSI_SMMU_SMR_VALID              (1u << 31)
+
+/* GPII register offsets relative to ee_base = gpi_regs - GSI_EE_OFF */
+#define GSI_CH_CNTXT(n, k)              (0x20000u + 0x4000u * (n) + 0x80u * (k))
+#define GSI_CH_QOS(n, k)                (0x2005Cu + 0x4000u * (n) + 0x80u * (k))
+#define GSI_CH_SCRATCH(n, k)            (0x20060u + 0x4000u * (n) + 0x80u * (k))
+#define GSI_CH_DB(n, k)                 (0x22000u + 0x4000u * (n) + 0x8u * (k))
+#define GSI_EV_CNTXT(n)                 (0x21000u + 0x4000u * (n))
+#define GSI_EV_DB(n)                    (0x22100u + 0x4000u * (n))
+#define GSI_EE_STATUS(n)                (0x23000u + 0x4000u * (n))
+#define GSI_CH_CMD(n)                   (0x23008u + 0x4000u * (n))
+#define GSI_EV_CMD(n)                   (0x23010u + 0x4000u * (n))
+#define GSI_EE_SW_VERSION(n)            (0x23044u + 0x4000u * (n))
+#define GSI_TYPE_IRQ(n)                 (0x23080u + 0x4000u * (n))
+#define GSI_TYPE_IRQ_MSK(n)             (0x23088u + 0x4000u * (n))
+#define GSI_SRC_CH_IRQ(n)               (0x23090u + 0x4000u * (n))
+#define GSI_SRC_EV_CH_IRQ(n)            (0x23094u + 0x4000u * (n))
+#define GSI_SRC_CH_IRQ_MSK(n)           (0x23098u + 0x4000u * (n))
+#define GSI_SRC_EV_CH_IRQ_MSK(n)        (0x2309Cu + 0x4000u * (n))
+#define GSI_SRC_CH_IRQ_CLR(n)           (0x230A0u + 0x4000u * (n))
+#define GSI_SRC_EV_CH_IRQ_CLR(n)        (0x230A4u + 0x4000u * (n))
+#define GSI_SRC_IEOB_IRQ_MSK(n)         (0x230B8u + 0x4000u * (n))
+#define GSI_SRC_IEOB_IRQ_CLR(n)         (0x230C0u + 0x4000u * (n))
+#define GSI_GLOB_IRQ_STTS(n)            (0x23100u + 0x4000u * (n))
+#define GSI_GLOB_IRQ_EN(n)              (0x23108u + 0x4000u * (n))
+#define GSI_GPII_IRQ_EN(n)              (0x23120u + 0x4000u * (n))
+#define GSI_INTSET(n)                   (0x23180u + 0x4000u * (n))
+#define GSI_MSI_BASE_LSB(n)             (0x23188u + 0x4000u * (n))
+#define GSI_MSI_BASE_MSB(n)             (0x2318Cu + 0x4000u * (n))
+#define GSI_ERRL(n)                     (0x23200u + 0x4000u * (n))
+#define GSI_GPII_SCRATCH_0(n)           (0x23400u + 0x4000u * (n))
+#define GSI_GPII_SCRATCH_1(n)           (0x23404u + 0x4000u * (n))
+
+#define GSI_C_CONFIG                    0x00u
+#define GSI_C_R_LENGTH                  0x04u
+#define GSI_C_RING_BASE_LSB             0x08u
+#define GSI_C_RING_BASE_MSB             0x0Cu
+#define GSI_C_RING_RP_LSB               0x10u
+#define GSI_C_RING_RP_MSB               0x14u
+#define GSI_C_RING_INT_MOD              0x20u
+#define GSI_C_RING_MSI_LSB              0x28u
+#define GSI_C_RING_MSI_MSB              0x2Cu
+#define GSI_C_RING_RP_UPDATE_LSB        0x30u
+#define GSI_C_RING_RP_UPDATE_MSB        0x34u
+
+#define GSI_C0_EL_SIZE(sz)              ((uint32_t)(sz) << 24)
+#define GSI_C0_CHSTATE(v)               (((v) >> 20) & 0xfu)
+#define GSI_C0_CHSTATE_MASK             0x00f00000u
+#define GSI_C0_DIR_OUT                  0x8u
+#define GSI_C0_PROTO_GPI                0x2u
+#define GSI_SE_PROTO_SPI                0x1u
+#define GSI_EV_C0_INTTYPE_IRQ           (1u << 16)
+#define GSI_EV_C0_CHTYPE_GPI_EV         0x2u
+
+#define GSI_ST_ALLOCATED                0x1u
+#define GSI_ST_STARTED                  0x2u
+#define GSI_ST_ERROR                    0xFu
+#define GSI_CMD_ALLOCATE                0u
+#define GSI_CMD_START                   1u
+#define GSI_EV_XFER_COMPLETE            0x22u
+#define GSI_TCE_UNEXP_ERR               16u
+
+/* Contiguous DMA block layout (272 KiB = 0x44000 B, 4 KiB page-aligned) */
+#define GSI_DMA_EV_OFF                  0x00000u
+#define GSI_DMA_TX_RING_OFF             0x01000u
+#define GSI_DMA_RX_RING_OFF             0x02000u
+#define GSI_DMA_TX_BUF_OFF              0x04000u
+#define GSI_DMA_RX_BUF_OFF              0x24000u
+#define GSI_DMA_POOL_BYTES              0x44000u        /* 16 KiB rings + 128 KiB TX + 128 KiB RX */
+
+static struct {
+	bool enabled;
+	bool ready;
+	uint32_t gpii;
+	int32_t smmu_rc;
+	uint32_t smmu_slot_gpi;
+	uint32_t smmu_slot_qup;
+	uint32_t smmu_bank;
+	uint32_t ee_stat;
+	uint32_t ee_swver;
+	uint32_t errl;
+	uint32_t tr_all;
+	vm_offset_t pool_va;
+	uint64_t pool_pa;
+	uint8_t *ev_va;
+	uint8_t *tx_ring_va;
+	uint8_t *rx_ring_va;
+	uint8_t *tx_buf_va;
+	uint8_t *rx_buf_va;
+	uint64_t ev_pa;
+	uint64_t tx_ring_pa;
+	uint64_t rx_ring_pa;
+	uint64_t tx_buf_pa;
+	uint64_t rx_buf_pa;
+	uint32_t tx_wp;
+	uint32_t rx_wp;
+	uint32_t ev_rp;
+	uint32_t ev_wp;
+	uint32_t xfers;
+	uint32_t errs;
+	uint32_t last_us;
+	uint64_t total_us;
+} g_gsi;
+
+static const char *g_spi_backend_name = "none";
+
+static inline void
+gsi_dcache_clean(const void *ptr, size_t len)
+{
+	vm_offset_t start = (vm_offset_t)ptr & ~(vm_offset_t)63u;
+	vm_offset_t end = (vm_offset_t)ptr + len;
+
+	for (vm_offset_t p = start; p < end; p += 64u) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
+	}
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static inline void
+gsi_dcache_civac(const void *ptr, size_t len)
+{
+	vm_offset_t start = (vm_offset_t)ptr & ~(vm_offset_t)63u;
+	vm_offset_t end = (vm_offset_t)ptr + len;
+
+	for (vm_offset_t p = start; p < end; p += 64u) {
+		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
+	}
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static inline uint32_t
+gsi_rd(uint32_t gpii_off)
+{
+	return *(volatile uint32_t *)(gpi_regs + (gpii_off - GSI_EE_OFF));
+}
+
+static inline void
+gsi_wr(uint32_t gpii_off, uint32_t v)
+{
+	*(volatile uint32_t *)(gpi_regs + (gpii_off - GSI_EE_OFF)) = v;
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static void
+gsi_spin_us(uint32_t us)
+{
+	uint64_t deadline;
+
+	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &deadline);
+	deadline += mach_absolute_time();
+	while (mach_absolute_time() < deadline) {
+	}
+}
+
+static int32_t
+gsi_smmu_bypass_up(void)
+{
+	static const uint16_t sids[2] = { GSI_SID_GPI, GSI_SID_QUP };
+	uint32_t assigned[2] = { ~0u, ~0u };
+
+	if (apps_smmu == 0) {
+		apps_smmu = ml_io_map(GSI_SMMU_PHYS, GSI_SMMU_SIZE);
+	}
+	if (apps_smmu == 0) {
+		return -1;
+	}
+	lck_mtx_lock(&redwood_smmu_lock);
+	uint32_t idr0 = rd(apps_smmu + GSI_SMMU_IDR0);
+	uint32_t idr1 = rd(apps_smmu + GSI_SMMU_IDR1);
+	uint32_t count = idr0 & 0xffu;
+	uint32_t banks = idr1 & 0xffu;
+	uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+
+	if (count > 128u) {
+		count = 128u;
+	}
+	if ((idr1 >> 31) != 0 || banks < 2u || pages > 128u ||
+	    (uint64_t)(pages + banks) * 0x1000ULL > GSI_SMMU_SIZE) {
+		lck_mtx_unlock(&redwood_smmu_lock);
+		return -2;
+	}
+	/* Use last untranslating bypass CB (same QHEE-safe CB shared with camera/audio/iris/spectra) */
+	uint32_t bank = banks - 1u;
+	uint32_t cb_off = (pages + bank) * 0x1000u;
+
+	if ((rd(apps_smmu + cb_off) & 1u) != 0) {
+		lck_mtx_unlock(&redwood_smmu_lock);
+		return -3;
+	}
+	if (rd(apps_smmu + cb_off) != 0 ||
+	    rd(apps_smmu + GSI_SMMU_CBAR(bank)) != 0x10000u ||
+	    rd(apps_smmu + GSI_SMMU_CBA2R(bank)) != 1u) {
+		wr(apps_smmu + cb_off, 0u);
+		wr(apps_smmu + GSI_SMMU_CBA2R(bank), 1u);
+		wr(apps_smmu + GSI_SMMU_CBAR(bank), 0x10000u);
+		__asm__ volatile ("dsb sy" : : : "memory");
+	}
+	if (rd(apps_smmu + cb_off) != 0 ||
+	    rd(apps_smmu + GSI_SMMU_CBA2R(bank)) != 1u ||
+	    rd(apps_smmu + GSI_SMMU_CBAR(bank)) != 0x10000u) {
+		lck_mtx_unlock(&redwood_smmu_lock);
+		return -4;
+	}
+
+	for (unsigned j = 0; j < 2u; j++) {
+		uint32_t sid = sids[j];
+		uint32_t free_slot = ~0u;
+		bool matched = false;
+
+		for (uint32_t i = 0; i < count; i++) {
+			uint32_t smr = rd(apps_smmu + GSI_SMMU_SMR(i));
+			if ((smr & GSI_SMMU_SMR_VALID) == 0u) {
+				if (free_slot == ~0u) {
+					free_slot = i;
+				}
+				continue;
+			}
+			uint32_t mask = (smr >> 16) & 0x7fffu;
+			if ((((smr ^ sid) & 0x7fffu) & ~mask) == 0u) {
+				uint32_t s2cr = rd(apps_smmu + GSI_SMMU_S2CR(i));
+				uint32_t cur_cb = s2cr & 0xffu;
+				uint32_t cur_cb_off = (pages + cur_cb) * 0x1000u;
+				if (((s2cr >> 16) & 3u) == 0u && cur_cb < banks &&
+				    (rd(apps_smmu + cur_cb_off) & 1u) == 0u) {
+					assigned[j] = i;
+					matched = true;
+					break;
+				}
+				lck_mtx_unlock(&redwood_smmu_lock);
+				return -5 - (int32_t)j;
+			}
+		}
+		if (matched) {
+			continue;
+		}
+		if (free_slot == ~0u) {
+			lck_mtx_unlock(&redwood_smmu_lock);
+			return -7;
+		}
+		/* Never write S2CR=0 (CB0 is QHEE/GPU-protected on SM8750) */
+		wr(apps_smmu + GSI_SMMU_S2CR(free_slot), bank);
+		__asm__ volatile ("dsb sy" : : : "memory");
+		if (rd(apps_smmu + GSI_SMMU_S2CR(free_slot)) != bank) {
+			lck_mtx_unlock(&redwood_smmu_lock);
+			return -8;
+		}
+		wr(apps_smmu + GSI_SMMU_SMR(free_slot), GSI_SMMU_SMR_VALID | sid);
+		__asm__ volatile ("dsb sy" : : : "memory");
+		if (rd(apps_smmu + GSI_SMMU_SMR(free_slot)) != (GSI_SMMU_SMR_VALID | sid)) {
+			wr(apps_smmu + GSI_SMMU_SMR(free_slot), 0u);
+			(void)rd(apps_smmu + GSI_SMMU_SMR(free_slot));
+			lck_mtx_unlock(&redwood_smmu_lock);
+			return -9;
+		}
+		assigned[j] = free_slot;
+	}
+	g_gsi.smmu_bank = bank;
+	g_gsi.smmu_slot_gpi = assigned[0];
+	g_gsi.smmu_slot_qup = assigned[1];
+	lck_mtx_unlock(&redwood_smmu_lock);
+	return 0;
+}
+
+static void
+gsi_se_gpi_mode(void)
+{
+	/* Never touch SE+0x2004 or SE+0x2008 (external abort on SM8750 PROG_RAM). */
+	wr(SE_GSI_EVENT_EN, 0);
+	wr(GENI_M_IRQ_CLEAR, 0xffffffffu);
+	wr(GENI_S_IRQ_CLEAR, 0xffffffffu);
+	wr(SE_DMA_TX_IRQ_CLR, 0xffffffffu);
+	wr(SE_DMA_RX_IRQ_CLR, 0xffffffffu);
+	wr(GENI_CGC_CTRL, rd(GENI_CGC_CTRL) | 0x7fu);
+	wr(SE_DMA_GENERAL_CFG, rd(SE_DMA_GENERAL_CFG) | 0xfu);
+	wr(GENI_OUTPUT_CTRL, 0x7fu);
+	wr(GENI_FORCE_DEFAULT, 1u);
+	wr(SE_IRQ_EN, 0);
+	wr(GENI_M_IRQ_EN, rd(GENI_M_IRQ_EN) & ~((1u << 0) | (1u << 26) | (1u << 27) | (1u << 30)));
+	wr(se + 0x644u, rd(se + 0x644u) & ~1u);
+	wr(GENI_DMA_MODE_EN, rd(GENI_DMA_MODE_EN) | 1u);
+	wr(SE_GSI_EVENT_EN, rd(SE_GSI_EVENT_EN) | 0xfu);
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static int
+gsi_wait_state(uint32_t cntxt, uint32_t want)
+{
+	for (uint32_t i = 0; i < 1000u; i++) {
+		uint32_t st = GSI_C0_CHSTATE(gsi_rd(cntxt + GSI_C_CONFIG));
+		if (st == want) {
+			return 0;
+		}
+		if (st == GSI_ST_ERROR) {
+			return -5;
+		}
+		gsi_spin_us(100);
+	}
+	return -110;
+}
+
+static void
+gsi_program_chan(uint32_t n, uint32_t ch, uint64_t phys, uint32_t len)
+{
+	uint32_t base = GSI_CH_CNTXT(n, ch);
+	uint32_t keep = gsi_rd(base + GSI_C_CONFIG) & GSI_C0_CHSTATE_MASK;
+
+	gsi_wr(base + GSI_C_CONFIG,
+	    keep | GSI_C0_EL_SIZE(NXGSI_TRE_BYTES) | (ch == 0u ? GSI_C0_DIR_OUT : 0u) | GSI_C0_PROTO_GPI);
+	gsi_wr(base + GSI_C_R_LENGTH, len);
+	gsi_wr(base + GSI_C_RING_BASE_LSB, (uint32_t)phys);
+	gsi_wr(base + GSI_C_RING_BASE_MSB, (uint32_t)(phys >> 32));
+	gsi_wr(GSI_CH_DB(n, ch) + (GSI_C_RING_RP_MSB - GSI_C_RING_RP_LSB), (uint32_t)(phys >> 32));
+	gsi_wr(GSI_CH_SCRATCH(n, ch),
+	    ((uint32_t)(ch ? 0u : 1u) << 16) | (GSI_SE_PROTO_SPI << 4) | (GSI_SEID_SE4 & 0x7u));
+	gsi_wr(GSI_CH_SCRATCH(n, ch) + 0x4u, 0u);
+	gsi_wr(GSI_CH_SCRATCH(n, ch) + 0x8u, 0u);
+	gsi_wr(GSI_CH_SCRATCH(n, ch) + 0xCu, 0u);
+	gsi_wr(GSI_CH_QOS(n, ch), 1u);
+}
+
+static void
+gsi_program_ev(uint32_t n)
+{
+	uint32_t base = GSI_EV_CNTXT(n);
+	uint64_t phys = g_gsi.ev_pa;
+
+	gsi_wr(base + GSI_C_CONFIG,
+	    GSI_C0_EL_SIZE(NXGSI_TRE_BYTES) | GSI_EV_C0_INTTYPE_IRQ | GSI_EV_C0_CHTYPE_GPI_EV);
+	gsi_wr(base + GSI_C_R_LENGTH, NXGSI_EV_BYTES);
+	gsi_wr(base + GSI_C_RING_BASE_LSB, (uint32_t)phys);
+	gsi_wr(base + GSI_C_RING_BASE_MSB, (uint32_t)(phys >> 32));
+	gsi_wr(GSI_EV_DB(n) + (GSI_C_RING_RP_MSB - GSI_C_RING_RP_LSB), (uint32_t)(phys >> 32));
+	gsi_wr(base + GSI_C_RING_INT_MOD, 0u);
+	gsi_wr(base + GSI_C_RING_MSI_LSB, 0u);
+	gsi_wr(base + GSI_C_RING_MSI_MSB, 0u);
+	gsi_wr(base + GSI_C_RING_RP_UPDATE_LSB, 0u);
+	gsi_wr(base + GSI_C_RING_RP_UPDATE_MSB, 0u);
+}
+
+static bool
+gsi_try_gpii(uint32_t n, uint32_t *trace_out)
+{
+	uint32_t trace = 0u;
+	uint32_t errl_alloc;
+
+	gsi_wr(GSI_TYPE_IRQ_MSK(n), 0x4fu);
+	gsi_wr(GSI_SRC_IEOB_IRQ_MSK(n), 0x1u);
+	gsi_wr(GSI_SRC_CH_IRQ_MSK(n), 0x3u);
+	gsi_wr(GSI_SRC_EV_CH_IRQ_MSK(n), 0x1u);
+	gsi_wr(GSI_GLOB_IRQ_EN(n), 1u);
+	gsi_wr(GSI_GPII_IRQ_EN(n), 0xfu);
+	gsi_wr(GSI_MSI_BASE_LSB(n), 0u);
+	gsi_wr(GSI_MSI_BASE_MSB(n), 0u);
+	gsi_wr(GSI_GPII_SCRATCH_0(n), 0u);
+	gsi_wr(GSI_GPII_SCRATCH_1(n), 0u);
+	gsi_wr(GSI_INTSET(n), 1u);
+	gsi_wr(GSI_ERRL(n), 0u);
+	gsi_wr(GSI_SRC_CH_IRQ_CLR(n), 0x3u);
+	gsi_wr(GSI_SRC_IEOB_IRQ_CLR(n), 0x1u);
+	gsi_wr(GSI_SRC_EV_CH_IRQ_CLR(n), 0x1u);
+
+	/* Allocate and program event ring */
+	gsi_wr(GSI_EV_CMD(n), (GSI_CMD_ALLOCATE << 24) | 0u);
+	(void)gsi_wait_state(GSI_EV_CNTXT(n), GSI_ST_ALLOCATED);
+	gsi_program_ev(n);
+	g_gsi.ev_rp = 0u;
+	g_gsi.ev_wp = NXGSI_EV_ELEMS - 1u;
+	gsi_wr(GSI_EV_DB(n), (uint32_t)(g_gsi.ev_pa + (uint64_t)g_gsi.ev_wp * NXGSI_TRE_BYTES));
+
+	/* Allocate and program TX (ch 0) & RX (ch 1) rings */
+	for (uint32_t ch = 0u; ch < 2u; ch++) {
+		gsi_wr(GSI_SRC_CH_IRQ_CLR(n), 1u << ch);
+		gsi_wr(GSI_CH_CMD(n), (GSI_CMD_ALLOCATE << 24) | ch);
+		int rc = gsi_wait_state(GSI_CH_CNTXT(n, ch), GSI_ST_ALLOCATED);
+		uint32_t code = (rc == 0) ? 0u : ((rc == -110) ? 1u : 2u);
+		trace |= code << (2u * ch);
+		if (rc != 0) {
+			*trace_out = trace;
+			return false;
+		}
+		gsi_program_chan(n, ch, ch == 0u ? g_gsi.tx_ring_pa : g_gsi.rx_ring_pa,
+		    ch == 0u ? NXGSI_TX_BYTES : NXGSI_RX_BYTES);
+	}
+	errl_alloc = gsi_rd(GSI_ERRL(n));
+
+	/* Start TX & RX channels */
+	for (uint32_t ch = 0u; ch < 2u; ch++) {
+		gsi_wr(GSI_SRC_CH_IRQ_CLR(n), 1u << ch);
+		gsi_wr(GSI_CH_CMD(n), (GSI_CMD_START << 24) | ch);
+		int rc = gsi_wait_state(GSI_CH_CNTXT(n, ch), GSI_ST_STARTED);
+		uint32_t code = (rc == 0) ? 0u : ((rc == -110) ? 1u : 2u);
+		trace |= code << (4u + 2u * ch);
+	}
+	*trace_out = trace;
+	g_gsi.errl = gsi_rd(GSI_ERRL(n));
+	if ((trace & 0xf0u) != 0u) {
+		return false;
+	}
+	if (g_gsi.errl != 0u && errl_alloc != 0u) {
+		return false;
+	}
+	gsi_wr(GSI_SRC_CH_IRQ_CLR(n), 0x3u);
+	gsi_wr(GSI_SRC_EV_CH_IRQ_CLR(n), 0x1u);
+	gsi_wr(GSI_SRC_IEOB_IRQ_CLR(n), 0x1u);
+	g_gsi.tx_wp = 0u;
+	g_gsi.rx_wp = 0u;
+	return true;
+}
+
+static bool
+gsi_spi_init(uint32_t hz)
+{
+	if (((rd(GENI_FW_REVISION_RO) >> 8) & 0xffu) != 1u) {
+		say("gsi: SE4 has no SPI firmware (%#x)\n", rd(GENI_FW_REVISION_RO));
+		return false;
+	}
+	if (!se_apply_clock_locked(hz)) {
+		say("gsi: SE4 clock pick failed for %u Hz\n", hz);
+		return false;
+	}
+	if (gpi_regs == 0) {
+		gpi_regs = ml_io_map(GPI_DMA1_PHYS, GPI_DMA1_SIZE);
+		if (gpi_regs == 0) {
+			say("gsi: failed to map gpi_dma1\n");
+			return false;
+		}
+	}
+	if (g_gsi.pool_va == 0) {
+		vm_offset_t va = 0;
+		if (kmem_alloc_contig(kernel_map, &va, GSI_DMA_POOL_BYTES, PAGE_MASK, 0, 0,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || va == 0) {
+			say("gsi: kmem_alloc_contig(%u B) failed\n", GSI_DMA_POOL_BYTES);
+			return false;
+		}
+		uint64_t pa = kvtophys(va);
+		if (pa == 0 || (pa >> 40) != 0 || (pa & 0xfffULL) != 0) {
+			say("gsi: bad DMA PA %#llx\n", (unsigned long long)pa);
+			return false;
+		}
+		g_gsi.pool_va = va;
+		g_gsi.pool_pa = pa;
+		g_gsi.ev_va = (uint8_t *)(va + GSI_DMA_EV_OFF);
+		g_gsi.tx_ring_va = (uint8_t *)(va + GSI_DMA_TX_RING_OFF);
+		g_gsi.rx_ring_va = (uint8_t *)(va + GSI_DMA_RX_RING_OFF);
+		g_gsi.tx_buf_va = (uint8_t *)(va + GSI_DMA_TX_BUF_OFF);
+		g_gsi.rx_buf_va = (uint8_t *)(va + GSI_DMA_RX_BUF_OFF);
+		g_gsi.ev_pa = pa + GSI_DMA_EV_OFF;
+		g_gsi.tx_ring_pa = pa + GSI_DMA_TX_RING_OFF;
+		g_gsi.rx_ring_pa = pa + GSI_DMA_RX_RING_OFF;
+		g_gsi.tx_buf_pa = pa + GSI_DMA_TX_BUF_OFF;
+		g_gsi.rx_buf_pa = pa + GSI_DMA_RX_BUF_OFF;
+		gsi_dcache_civac((void *)va, GSI_DMA_POOL_BYTES);
+	}
+	g_gsi.smmu_rc = gsi_smmu_bypass_up();
+	if (g_gsi.smmu_rc != 0) {
+		say("gsi: SMMU bypass failed (rc=%d)\n", g_gsi.smmu_rc);
+		return false;
+	}
+	gsi_se_gpi_mode();
+	g_gsi.ee_stat = gsi_rd(GSI_EE_STATUS(1));
+	g_gsi.ee_swver = gsi_rd(GSI_EE_SW_VERSION(1));
+	g_gsi.tr_all = 0u;
+
+	for (uint32_t n = 1u; n <= 4u; n++) {
+		uint32_t trace = 0u;
+		bool ok = gsi_try_gpii(n, &trace);
+		g_gsi.tr_all |= (trace & 0xffu) << (8u * (n - 1u));
+		if (ok) {
+			g_gsi.gpii = n;
+			g_gsi.ready = true;
+			say("gsi: ready gpii=%u ee_st=%#x swver=%#x smmu=CB[%u](%u,%u) hz=%u (dfs=%u div=%u)\n",
+			    n, g_gsi.ee_stat, g_gsi.ee_swver, g_gsi.smmu_bank,
+			    g_gsi.smmu_slot_gpi, g_gsi.smmu_slot_qup,
+			    se_cur_spi_hz, se_clock_select, se_cur_div);
+			return true;
+		}
+	}
+	say("gsi: no GPII started (ee_st=%#x swver=%#x tr_all=%#x errl=%#x)\n",
+	    g_gsi.ee_stat, g_gsi.ee_swver, g_gsi.tr_all, g_gsi.errl);
+	return false;
+}
+
+static bool
+gsi_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
+{
+	static unsigned gsi_complaints;
+	uint32_t tx_tre[3][4], rx_tre[4];
+	uint32_t n = g_gsi.gpii;
+	uint32_t tx0, tx1, tx2, rx0;
+	uint32_t rx_db_lsb;
+	uint64_t t0_us, deadline;
+	bool done = false, failed = false;
+
+	if (!g_gsi.ready || length == 0u || length > NX789J_THP_MAX_SPI_LEN) {
+		return false;
+	}
+	t0_us = micros_now();
+	if (tx != NULL) {
+		memcpy(g_gsi.tx_buf_va, tx, length);
+	} else {
+		memset(g_gsi.tx_buf_va, 0, length);
+	}
+	nx789j_gsi_build_spi_tres(tx_tre, rx_tre, 8u - 4u, se_cur_div, se_clock_select, 0u,
+	    g_gsi.tx_buf_pa, g_gsi.rx_buf_pa, length);
+
+	tx0 = g_gsi.tx_wp;
+	tx1 = (tx0 + 1u) % NXGSI_CH_ELEMS;
+	tx2 = (tx0 + 2u) % NXGSI_CH_ELEMS;
+	rx0 = g_gsi.rx_wp;
+
+	for (uint32_t w = 0u; w < 4u; w++) {
+		((volatile uint32_t *)g_gsi.tx_ring_va)[tx0 * 4u + w] = tx_tre[0][w];
+		((volatile uint32_t *)g_gsi.tx_ring_va)[tx1 * 4u + w] = tx_tre[1][w];
+		((volatile uint32_t *)g_gsi.tx_ring_va)[tx2 * 4u + w] = tx_tre[2][w];
+		((volatile uint32_t *)g_gsi.rx_ring_va)[rx0 * 4u + w] = rx_tre[w];
+	}
+	g_gsi.tx_wp = (tx0 + 3u) % NXGSI_CH_ELEMS;
+	g_gsi.rx_wp = (rx0 + 1u) % NXGSI_CH_ELEMS;
+
+	gsi_dcache_clean(g_gsi.tx_buf_va, length);
+	gsi_dcache_civac(g_gsi.rx_buf_va, length);
+	gsi_dcache_clean(g_gsi.tx_ring_va, NXGSI_TX_BYTES);
+	gsi_dcache_clean(g_gsi.rx_ring_va, NXGSI_RX_BYTES);
+
+	rx_db_lsb = (uint32_t)(g_gsi.rx_ring_pa + (uint64_t)g_gsi.rx_wp * NXGSI_TRE_BYTES);
+	gsi_wr(GSI_CH_DB(n, 1), rx_db_lsb);
+	gsi_wr(GSI_CH_DB(n, 0), (uint32_t)(g_gsi.tx_ring_pa + (uint64_t)g_gsi.tx_wp * NXGSI_TRE_BYTES));
+
+	clock_interval_to_deadline(400u, NSEC_PER_MSEC, &deadline);
+	for (uint32_t iter = 0u; mach_absolute_time() < deadline && !done; iter++) {
+		uint32_t hw_rp = gsi_rd(GSI_EV_CNTXT(n) + GSI_C_RING_RP_LSB);
+		uint32_t hw_idx = nx789j_gsi_ev_hw_idx(hw_rp, g_gsi.ev_pa, g_gsi.ev_rp);
+		bool progressed = false;
+
+		while (g_gsi.ev_rp != hw_idx) {
+			uint8_t *ev_slot = g_gsi.ev_va + (size_t)g_gsi.ev_rp * NXGSI_TRE_BYTES;
+			gsi_dcache_civac(ev_slot, NXGSI_TRE_BYTES);
+			uint32_t d2 = ((volatile uint32_t *)ev_slot)[2];
+			uint32_t d3 = ((volatile uint32_t *)ev_slot)[3];
+			uint32_t ev_type = (d3 >> 16) & 0xffu;
+			uint32_t chid = (d3 >> 24) & 0xffu;
+			uint32_t code = (d2 >> 24) & 0xffu;
+
+			g_gsi.ev_rp = (g_gsi.ev_rp + 1u) % NXGSI_EV_ELEMS;
+			g_gsi.ev_wp = (g_gsi.ev_wp + 1u) % NXGSI_EV_ELEMS;
+			progressed = true;
+			if (ev_type == GSI_EV_XFER_COMPLETE) {
+				if (code == GSI_TCE_UNEXP_ERR) {
+					failed = true;
+					done = true;
+					break;
+				}
+				if (chid == 0u) {
+					done = true;
+					break;
+				}
+			}
+		}
+		if (progressed) {
+			gsi_wr(GSI_EV_DB(n),
+			    (uint32_t)(g_gsi.ev_pa + (uint64_t)g_gsi.ev_wp * NXGSI_TRE_BYTES));
+		}
+		if (!done) {
+			if (iter < 3000u) {
+				gsi_spin_us(1);
+			} else {
+				sleep_us(100);
+			}
+		}
+	}
+
+	if (done && !failed) {
+		/* Ensure paired RX DMA descriptor has retired before invalidating RX bounce buffer */
+		for (uint32_t w = 0u; w < 500u; w++) {
+			if (gsi_rd(GSI_CH_CNTXT(n, 1) + GSI_C_RING_RP_LSB) == rx_db_lsb) {
+				break;
+			}
+			gsi_spin_us(1);
+		}
+		gsi_wr(GSI_SRC_IEOB_IRQ_CLR(n), 0x1u);
+		gsi_wr(GSI_SRC_CH_IRQ_CLR(n), 0x3u);
+		if (rx != NULL) {
+			gsi_dcache_civac(g_gsi.rx_buf_va, length);
+			memcpy(rx, g_gsi.rx_buf_va, length);
+		}
+		uint32_t dt = (uint32_t)(micros_now() - t0_us);
+		g_gsi.last_us = dt;
+		g_gsi.total_us += dt;
+		g_gsi.xfers++;
+		return true;
+	}
+
+	g_gsi.errs++;
+	g_gsi.errl = gsi_rd(GSI_ERRL(n));
+	if (gsi_complaints++ < 8u) {
+		say("gsi xfer %u B failed (done=%u err=%u errl=%#x glob=%#x ch0=%#x ch1=%#x sgfsr=%#x)\n",
+		    length, done ? 1u : 0u, failed ? 1u : 0u, g_gsi.errl,
+		    gsi_rd(GSI_GLOB_IRQ_STTS(n)), gsi_rd(GSI_CH_CNTXT(n, 0)),
+		    gsi_rd(GSI_CH_CNTXT(n, 1)), apps_smmu ? rd(apps_smmu + GSI_SMMU_SGFSR) : 0u);
+	}
 	return false;
 }
 
@@ -723,6 +1623,7 @@ TOUCH_STATIC struct {
 	uint32_t x, y;
 	uint16_t px_x, px_y;
 	uint64_t last_seen_us;
+	uint64_t last_post_us;
 	uint8_t miss_frames;
 } contact[GOODIX_MAX_TOUCHES];
 
@@ -806,9 +1707,14 @@ wr_le32(uint8_t *p, uint32_t v)
 static bool
 goodix_read(uint32_t address, uint8_t *data, uint32_t length)
 {
+	bool ok;
+
 	if (length > GOODIX_MAX_READ) {
 		return false;
 	}
+#ifndef HOST_TOUCH_TEST
+	lck_mtx_lock(&g_touch_spi_mtx);
+#endif
 	spi_tx[0] = 0xf1;
 	spi_tx[1] = (uint8_t)(address >> 24);
 	spi_tx[2] = (uint8_t)(address >> 16);
@@ -816,26 +1722,38 @@ goodix_read(uint32_t address, uint8_t *data, uint32_t length)
 	spi_tx[4] = (uint8_t)address;
 	spi_tx[5] = spi_tx[6] = spi_tx[7] = 0xff;
 	memset(spi_tx + 8, 0, length);
-	if (!spi_transfer(spi_tx, spi_rx, 8 + length)) {
-		return false;
+	ok = spi_transfer(spi_tx, spi_rx, 8 + length);
+	if (ok) {
+		memcpy(data, spi_rx + 8, length);
 	}
-	memcpy(data, spi_rx + 8, length);
-	return true;
+#ifndef HOST_TOUCH_TEST
+	lck_mtx_unlock(&g_touch_spi_mtx);
+#endif
+	return ok;
 }
 
 static bool
 goodix_write(uint32_t address, const uint8_t *data, uint32_t length)
 {
+	bool ok;
+
 	if (length > GOODIX_MAX_READ) {
 		return false;
 	}
+#ifndef HOST_TOUCH_TEST
+	lck_mtx_lock(&g_touch_spi_mtx);
+#endif
 	spi_tx[0] = 0xf0;
 	spi_tx[1] = (uint8_t)(address >> 24);
 	spi_tx[2] = (uint8_t)(address >> 16);
 	spi_tx[3] = (uint8_t)(address >> 8);
 	spi_tx[4] = (uint8_t)address;
 	memcpy(spi_tx + 5, data, length);
-	return spi_transfer(spi_tx, NULL, 5 + length);
+	ok = spi_transfer(spi_tx, NULL, 5 + length);
+#ifndef HOST_TOUCH_TEST
+	lck_mtx_unlock(&g_touch_spi_mtx);
+#endif
+	return ok;
 }
 
 static bool
@@ -1168,6 +2086,9 @@ goodix_report(const uint8_t *touches, uint32_t count)
 	uint64_t now_us = micros_now();
 	uint32_t active_seen = 0;
 
+#ifndef HOST_TOUCH_TEST
+	lck_mtx_lock(&g_touch_contact_mtx);
+#endif
 	for (int i = 0; i < GOODIX_MAX_TOUCHES; i++) {
 		contact[i].seen = false;
 	}
@@ -1227,8 +2148,10 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		active_seen++;
 		if (!contact[id].down) {
 			redwood_touch_post(REDWOOD_TOUCH_DOWN, id, x, y);
+			contact[id].last_post_us = now_us;
 		} else if (contact[id].x != x || contact[id].y != y) {
 			redwood_touch_post(REDWOOD_TOUCH_MOVE, id, x, y);
+			contact[id].last_post_us = now_us;
 		}
 		contact[id].down = true;
 		contact[id].x = x;
@@ -1242,6 +2165,7 @@ goodix_report(const uint8_t *touches, uint32_t count)
 				contact[id].down = false;
 				contact[id].miss_frames = 0;
 				redwood_touch_post(REDWOOD_TOUCH_UP, id, contact[id].x, contact[id].y);
+				contact[id].last_post_us = now_us;
 			} else {
 				/* Partial multi-touch dropout retention (UniXNU 897ea4f): tolerate up to 2 short misses */
 				uint64_t gap = now_us >= contact[id].last_seen_us ? now_us - contact[id].last_seen_us : 0;
@@ -1251,16 +2175,23 @@ goodix_report(const uint8_t *touches, uint32_t count)
 					contact[id].down = false;
 					contact[id].miss_frames = 0;
 					redwood_touch_post(REDWOOD_TOUCH_UP, id, contact[id].x, contact[id].y);
+					contact[id].last_post_us = now_us;
 				}
 			}
 		}
 	}
 	nx789j_touch_notify_ufp();
+#ifndef HOST_TOUCH_TEST
+	lck_mtx_unlock(&g_touch_contact_mtx);
+#endif
 }
 
 static void
 release_all_contacts(void)
 {
+#ifndef HOST_TOUCH_TEST
+	lck_mtx_lock(&g_touch_contact_mtx);
+#endif
 	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
 		if (contact[id].down) {
 			contact[id].down = false;
@@ -1269,6 +2200,9 @@ release_all_contacts(void)
 		}
 	}
 	nx789j_touch_notify_ufp();
+#ifndef HOST_TOUCH_TEST
+	lck_mtx_unlock(&g_touch_contact_mtx);
+#endif
 }
 
 static void
@@ -1596,15 +2530,20 @@ step_gate(uint32_t step, uint32_t stop, uint32_t pause_ms, const char *desc)
 static bool
 bring_up(void)
 {
-	uint32_t stop = 99, pause_ms = 0, spi_hz = 1000000;
+	uint32_t stop = 99, pause_ms = 0, spi_hz = 0, gsi_arg = 1;
+	uint32_t probe_hz;
 	const char *problem = "S4 clocks failed";
+	bool clks_ok = false;
 
 	PE_parse_boot_argn("nx789jtouch_step", &stop, sizeof(stop));
 	PE_parse_boot_argn("nx789jtouch_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("touch_spi_hz", &spi_hz, sizeof(spi_hz));
-	if (spi_hz < 100000 || spi_hz > 20000000) {
-		spi_hz = 1000000;
+	PE_parse_boot_argn("touch_gsi", &gsi_arg, sizeof(gsi_arg));
+	g_gsi.enabled = (gsi_arg != 0u);
+	if (spi_hz != 0u && (spi_hz < 100000u || spi_hz > 20000000u)) {
+		spi_hz = 3500000u;
 	}
+	probe_hz = (spi_hz != 0u) ? spi_hz : 3500000u;
 	PE_parse_boot_argn("touch_half_ns", &bitbang_half_ns, sizeof(bitbang_half_ns));
 
 	if (!step_gate(0, stop, pause_ms, "TLMM inspect")) {
@@ -1635,14 +2574,45 @@ bring_up(void)
 	if (!step_gate(4, stop, pause_ms, "GCC QUP1+SE4 clocks")) {
 		return false;
 	}
-	if (clocks_on()) {
+	clks_ok = clocks_on();
+	if (clks_ok) {
 		say("SE4 fw %#x if_dis %#x hw %#x src %u Hz sel %u\n", rd(GENI_FW_REVISION_RO),
 		    rd(GENI_IF_DISABLE_RO), rd(SE_HW_PARAM_0), se_source_hz, se_clock_select);
-		problem = geni_spi_init(spi_hz);
 	}
 
 	if (!step_gate(5, stop, pause_ms, "SPI & GT9916 probe")) {
 		return false;
+	}
+
+	/* Priority 1: SM8750 SE4 GSI/GPI DMA (up to 20 MHz, required when FIFO_IF_DISABLE=1) */
+	if (clks_ok && g_gsi.enabled) {
+		gpio_configure(PIN_MISO, PIN_FUNCTION_SPI, PULL_DOWN, 6, false);
+		gpio_configure(PIN_MOSI, PIN_FUNCTION_SPI, PULL_DOWN, 6, false);
+		gpio_configure(PIN_CLK, PIN_FUNCTION_SPI, PULL_DOWN, 6, false);
+		gpio_configure(PIN_CS, PIN_FUNCTION_SPI, PULL_DOWN, 6, false);
+		if (gsi_spi_init(probe_hz)) {
+			spi_transfer = gsi_transfer;
+			g_spi_backend_name = "gsi";
+			show_state("powered GSI");
+			say("trying SE4 GSI DMA SPI at %u Hz\n", se_cur_spi_hz);
+			if (goodix_probe(true)) {
+				/* Ramp up to 10 MHz (or explicit touch_spi_hz) for runtime efficiency */
+				uint32_t run_hz = (spi_hz != 0u) ? spi_hz : 10000000u;
+				lck_mtx_lock(&g_touch_spi_mtx);
+				(void)se_apply_clock_locked(run_hz);
+				lck_mtx_unlock(&g_touch_spi_mtx);
+				say("GT9916 active on SE4 GSI DMA at %u Hz (gpii=%u)\n",
+				    se_cur_spi_hz, g_gsi.gpii);
+				return true;
+			}
+			say("GT9916 did not answer over SE4 GSI DMA; falling back\n");
+			g_gsi.ready = false;
+		}
+	}
+
+	/* Priority 2: GENI FIFO (if hardware has FIFO enabled) */
+	if (clks_ok) {
+		problem = geni_spi_init(spi_hz ? spi_hz : 1000000u);
 	}
 	if (problem == NULL) {
 		gpio_configure(PIN_MISO, PIN_FUNCTION_SPI, PULL_DOWN, 6, false);
@@ -1650,8 +2620,9 @@ bring_up(void)
 		gpio_configure(PIN_CLK, PIN_FUNCTION_SPI, PULL_DOWN, 6, false);
 		gpio_configure(PIN_CS, PIN_FUNCTION_SPI, PULL_DOWN, 6, false);
 		spi_transfer = geni_transfer;
+		g_spi_backend_name = "fifo";
 		show_state("powered GENI");
-		say("trying GENI SPI at %u Hz\n", spi_hz);
+		say("trying GENI SPI at %u Hz\n", se_cur_spi_hz);
 		if (goodix_probe(true)) {
 			return true;
 		}
@@ -1660,7 +2631,9 @@ bring_up(void)
 		say("%s; falling back to bitbang (half %u ns)\n", problem, bitbang_half_ns);
 	}
 
+	/* Priority 3: GPIO bitbang fallback */
 	spi_transfer = bitbang_transfer;
+	g_spi_backend_name = "bitbang";
 	for (int attempt = 0; attempt < 2; attempt++) {
 		bitbang_in = (attempt == 0) ? PIN_MISO : PIN_MOSI;
 		bitbang_out = (attempt == 0) ? PIN_MOSI : PIN_MISO;
@@ -1685,6 +2658,690 @@ micros_now(void)
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000;
 }
+
+/* ---- /dev/nx789j-thp stock Goodix THP kernel bridge & 125 Hz stationary keepalive -------------- */
+
+static int g_thp_ring_event;
+static volatile uint32_t g_thp_open;
+static volatile uint32_t g_thp_reenter_legacy;
+static volatile uint32_t g_thp_user_suspended;
+static volatile uint32_t g_thp_ready;
+static volatile uint32_t g_thp_irq_en;
+static volatile uint32_t g_thp_in_reset;
+static volatile uint32_t g_thp_frame_addr;
+static volatile uint32_t g_thp_cmd_addr;
+static volatile uint32_t g_thp_touch_addr;
+static volatile uint32_t g_thp_bad_hdr;
+static volatile uint32_t g_thp_batches;
+static volatile uint32_t g_thp_keepalives;
+static bool g_thp_block = true;
+static uint32_t g_thp_timeout_ms = 1000u;
+static struct nxthp_ring_state g_thp_ring;
+static uint8_t *g_thp_ring_buf;         /* NX789J_THP_RING_TOTAL_BYTES (0x32000) */
+static uint8_t *g_thp_copy_buf;         /* NX789J_THP_SLOT_BYTES (0x2800), protected by g_touch_getf_mtx */
+static uint8_t *g_thp_frame_buf;        /* NX789J_THP_SLOT_BYTES (0x2800), touch thread private */
+static uint8_t *g_thp_wire_tx;          /* 8 + NX789J_THP_SLOT_BYTES, touch thread private */
+static uint8_t *g_thp_wire_rx;          /* 8 + NX789J_THP_SLOT_BYTES, touch thread private */
+static bool g_thp_dev_registered;
+static volatile uint32_t g_thp_last_frame_len;
+
+static uint32_t g_touch_sleeping_shadow(void);
+void hakios_nx789j_touch_panel_wake(void);
+
+static bool
+nxthp_spi_read_reg(uint32_t addr, uint8_t *dst, uint32_t len)
+{
+	bool ok;
+
+	if (len == 0u || len > NX789J_THP_SLOT_BYTES || g_thp_wire_tx == NULL || g_thp_wire_rx == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&g_touch_spi_mtx);
+	g_thp_wire_tx[0] = 0xf1u;
+	g_thp_wire_tx[1] = (uint8_t)(addr >> 24);
+	g_thp_wire_tx[2] = (uint8_t)(addr >> 16);
+	g_thp_wire_tx[3] = (uint8_t)(addr >> 8);
+	g_thp_wire_tx[4] = (uint8_t)addr;
+	g_thp_wire_tx[5] = 0xffu;
+	g_thp_wire_tx[6] = 0xffu;
+	g_thp_wire_tx[7] = 0xffu;
+	memset(g_thp_wire_tx + 8, 0, len);
+	ok = spi_transfer(g_thp_wire_tx, g_thp_wire_rx, 8u + len);
+	if (ok) {
+		memcpy(dst, g_thp_wire_rx + 8, len);
+	}
+	lck_mtx_unlock(&g_touch_spi_mtx);
+	return ok;
+}
+
+static bool
+nxthp_capture_and_push_frame(void)
+{
+	uint32_t faddr = __atomic_load_n(&g_thp_frame_addr, __ATOMIC_ACQUIRE);
+	uint32_t cached_len = __atomic_load_n(&g_thp_last_frame_len, __ATOMIC_RELAXED);
+	uint32_t total_len = 0u;
+	uint64_t ts_us;
+	bool ok = false;
+
+	if (faddr == 0u) {
+		return false;
+	}
+	lck_mtx_lock(&g_touch_capture_mtx);
+	if (__atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) == 0u ||
+	    g_thp_frame_buf == NULL || g_thp_ring_buf == NULL) {
+		lck_mtx_unlock(&g_touch_capture_mtx);
+		return false;
+	}
+	if (cached_len > 14u && cached_len <= NX789J_THP_SLOT_MAX_PAYLOAD) {
+		/* Single-burst 20 MHz GSI DMA read (~0.83 ms for 1,990 B, eliminating 2-burst tearing) */
+		if (!nxthp_spi_read_reg(faddr, g_thp_frame_buf, cached_len)) {
+			goto out;
+		}
+		if (!nxthp_validate_frame_hdr(g_thp_frame_buf, &total_len)) {
+			(void)__atomic_add_fetch(&g_thp_bad_hdr, 1u, __ATOMIC_RELAXED);
+			goto out;
+		}
+		if (total_len > cached_len) {
+			if (!nxthp_spi_read_reg(faddr + cached_len, g_thp_frame_buf + cached_len,
+			    total_len - cached_len)) {
+				goto out;
+			}
+			__atomic_store_n(&g_thp_last_frame_len, total_len, __ATOMIC_RELAXED);
+		} else if (total_len != cached_len) {
+			__atomic_store_n(&g_thp_last_frame_len, total_len, __ATOMIC_RELAXED);
+		}
+	} else {
+		if (!nxthp_spi_read_reg(faddr, g_thp_frame_buf, 14u)) {
+			goto out;
+		}
+		if (!nxthp_validate_frame_hdr(g_thp_frame_buf, &total_len)) {
+			(void)__atomic_add_fetch(&g_thp_bad_hdr, 1u, __ATOMIC_RELAXED);
+			goto out;
+		}
+		if (total_len > 14u) {
+			if (!nxthp_spi_read_reg(faddr + 14u, g_thp_frame_buf + 14u, total_len - 14u)) {
+				goto out;
+			}
+			__atomic_store_n(&g_thp_last_frame_len, total_len, __ATOMIC_RELAXED);
+		}
+	}
+	ts_us = micros_now();
+	lck_mtx_lock(&g_touch_ring_mtx);
+	if (__atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) != 0u && g_thp_ring_buf != NULL) {
+		ok = nxthp_ring_put(&g_thp_ring, g_thp_ring_buf, NX789J_THP_TYPE_RAW_FRAME,
+		    g_thp_frame_buf, total_len, ts_us);
+		wakeup(&g_thp_ring_event);
+	}
+	lck_mtx_unlock(&g_touch_ring_mtx);
+out:
+	lck_mtx_unlock(&g_touch_capture_mtx);
+	return ok;
+}
+
+static void
+nx789j_touch_stationary_keepalive(uint64_t now_us)
+{
+	lck_mtx_lock(&g_touch_contact_mtx);
+	for (uint32_t id = 0u; id < GOODIX_MAX_TOUCHES; id++) {
+		if (nxthp_keepalive_due(contact[id].down, now_us, contact[id].last_post_us,
+		    NXTHP_PURE_KEEPALIVE_US)) {
+			redwood_touch_post_stationary(id, contact[id].x, contact[id].y);
+			contact[id].last_post_us = now_us;
+			(void)__atomic_add_fetch(&g_thp_keepalives, 1u, __ATOMIC_RELAXED);
+		}
+	}
+	lck_mtx_unlock(&g_touch_contact_mtx);
+}
+
+static void
+nxthp_apply_touch_batch(const struct nxthp_touch_batch *batch)
+{
+	static unsigned thp_shown;
+	uint64_t now_us = micros_now();
+	bool slot_seen[GOODIX_MAX_TOUCHES] = { false };
+	bool keepalive = (batch->flags & NXTHP_BATCH_KEEPALIVE) != 0u;
+	uint32_t count = batch->count;
+
+	if (count > NX789J_THP_MAX_CONTACTS) {
+		count = NX789J_THP_MAX_CONTACTS;
+	}
+	lck_mtx_lock(&g_touch_contact_mtx);
+	if (!batch->all_up) {
+		for (uint32_t i = 0u; i < count; i++) {
+			const struct nxthp_contact *pt = &batch->pts[i];
+			uint32_t id = pt->slot;
+			uint32_t raw_x, raw_y, px_x, px_y, x, y;
+
+			if (!pt->active || id >= GOODIX_MAX_TOUCHES) {
+				continue;
+			}
+			slot_seen[id] = true;
+			raw_x = pt->x;
+			raw_y = pt->y;
+			seen.touches++;
+			seen.last_x = raw_x;
+			seen.last_y = raw_y;
+			px_x = raw_x >= max_x ? fb_w - 1u : (uint32_t)((uint64_t)raw_x * fb_w / max_x);
+			px_y = raw_y >= max_y ? fb_h - 1u : (uint32_t)((uint64_t)raw_y * fb_h / max_y);
+			x = raw_x >= max_x ? 65535u : (uint32_t)((uint64_t)raw_x * 65535u / max_x);
+			y = raw_y >= max_y ? 65535u : (uint32_t)((uint64_t)raw_y * 65535u / max_y);
+			if (flip & 1u) {
+				x = 65535u - x;
+				px_x = (fb_w - 1u) - px_x;
+			}
+			if (flip & 2u) {
+				y = 65535u - y;
+				px_y = (fb_h - 1u) - px_y;
+			}
+			if (thp_shown < 12u) {
+				thp_shown++;
+				say("thp finger %u at %u,%u (raw %u,%u norm %u,%u)\n",
+				    id, px_x, px_y, raw_x, raw_y, x, y);
+			}
+			contact[id].last_seen_us = now_us;
+			contact[id].miss_frames = 0u;
+			if (!contact[id].down) {
+				redwood_touch_post(REDWOOD_TOUCH_DOWN, id, x, y);
+				contact[id].last_post_us = now_us;
+			} else if (contact[id].x != x || contact[id].y != y) {
+				redwood_touch_post(REDWOOD_TOUCH_MOVE, id, x, y);
+				contact[id].last_post_us = now_us;
+			} else if (keepalive && nxthp_keepalive_due(true, now_us,
+			    contact[id].last_post_us, NXTHP_PURE_KEEPALIVE_US)) {
+				redwood_touch_post_stationary(id, x, y);
+				contact[id].last_post_us = now_us;
+				(void)__atomic_add_fetch(&g_thp_keepalives, 1u, __ATOMIC_RELAXED);
+			}
+			contact[id].down = true;
+			contact[id].x = x;
+			contact[id].y = y;
+			contact[id].px_x = (uint16_t)px_x;
+			contact[id].px_y = (uint16_t)px_y;
+		}
+	}
+	for (uint32_t id = 0u; id < GOODIX_MAX_TOUCHES; id++) {
+		if (contact[id].down && !slot_seen[id]) {
+			contact[id].down = false;
+			contact[id].miss_frames = 0u;
+			redwood_touch_post(REDWOOD_TOUCH_UP, id, contact[id].x, contact[id].y);
+			contact[id].last_post_us = now_us;
+		}
+	}
+	nx789j_touch_notify_ufp();
+	lck_mtx_unlock(&g_touch_contact_mtx);
+	(void)__atomic_add_fetch(&g_thp_batches, 1u, __ATOMIC_RELAXED);
+}
+
+static int
+nxthp_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	uint8_t *ring_mem, *copy_mem, *frame_mem, *wire_tx, *wire_rx;
+
+	lck_mtx_lock(&g_touch_ring_mtx);
+	if (__atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) != 0u) {
+		lck_mtx_unlock(&g_touch_ring_mtx);
+		return EBUSY;
+	}
+	lck_mtx_unlock(&g_touch_ring_mtx);
+
+	ring_mem = (uint8_t *)kalloc_data(NX789J_THP_RING_TOTAL_BYTES, Z_WAITOK | Z_ZERO);
+	copy_mem = (uint8_t *)kalloc_data(NX789J_THP_SLOT_BYTES, Z_WAITOK | Z_ZERO);
+	frame_mem = (uint8_t *)kalloc_data(NX789J_THP_SLOT_BYTES, Z_WAITOK | Z_ZERO);
+	wire_tx = (uint8_t *)kalloc_data(8u + NX789J_THP_SLOT_BYTES, Z_WAITOK | Z_ZERO);
+	wire_rx = (uint8_t *)kalloc_data(8u + NX789J_THP_SLOT_BYTES, Z_WAITOK | Z_ZERO);
+	if (ring_mem == NULL || copy_mem == NULL || frame_mem == NULL ||
+	    wire_tx == NULL || wire_rx == NULL) {
+		if (ring_mem) kfree_data(ring_mem, NX789J_THP_RING_TOTAL_BYTES);
+		if (copy_mem) kfree_data(copy_mem, NX789J_THP_SLOT_BYTES);
+		if (frame_mem) kfree_data(frame_mem, NX789J_THP_SLOT_BYTES);
+		if (wire_tx) kfree_data(wire_tx, 8u + NX789J_THP_SLOT_BYTES);
+		if (wire_rx) kfree_data(wire_rx, 8u + NX789J_THP_SLOT_BYTES);
+		return ENOMEM;
+	}
+
+	lck_mtx_lock(&g_touch_ring_mtx);
+	if (__atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) != 0u) {
+		lck_mtx_unlock(&g_touch_ring_mtx);
+		kfree_data(ring_mem, NX789J_THP_RING_TOTAL_BYTES);
+		kfree_data(copy_mem, NX789J_THP_SLOT_BYTES);
+		kfree_data(frame_mem, NX789J_THP_SLOT_BYTES);
+		kfree_data(wire_tx, 8u + NX789J_THP_SLOT_BYTES);
+		kfree_data(wire_rx, 8u + NX789J_THP_SLOT_BYTES);
+		return EBUSY;
+	}
+	g_thp_ring_buf = ring_mem;
+	g_thp_copy_buf = copy_mem;
+	g_thp_frame_buf = frame_mem;
+	g_thp_wire_tx = wire_tx;
+	g_thp_wire_rx = wire_rx;
+	memset(&g_thp_ring, 0, sizeof(g_thp_ring));
+	g_thp_block = true;
+	g_thp_timeout_ms = 1000u;
+	__atomic_store_n(&g_thp_ready, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_irq_en, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_in_reset, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_user_suspended, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_frame_addr, frame_address, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_cmd_addr, command_address, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_touch_addr, touch_address, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_last_frame_len, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_thp_reenter_legacy, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_open, 1u, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&g_touch_ring_mtx);
+
+	release_all_contacts();
+	hakios_nx789j_touch_panel_wake();
+	say("thp: daemon opened /dev/nx789j-thp (backend=%s hz=%u frame=%#x)\n",
+	    g_spi_backend_name, se_cur_spi_hz, frame_address);
+	return 0;
+}
+
+static int
+nxthp_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	uint8_t *ring_mem, *copy_mem, *frame_mem, *wire_tx, *wire_rx;
+
+	/* Step 1: mark closed and wake any GET_FRAME waiter BEFORE taking getf_mtx (zero deadlock) */
+	lck_mtx_lock(&g_touch_ring_mtx);
+	__atomic_store_n(&g_thp_open, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_ready, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_irq_en, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_user_suspended, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_in_reset, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_thp_last_frame_len, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_thp_reenter_legacy, 1u, __ATOMIC_RELEASE);
+	wakeup(&g_thp_ring_event);
+	lck_mtx_unlock(&g_touch_ring_mtx);
+
+	/* Step 2: drain any active GET_FRAME copyout and touch-thread capture, then detach buffers */
+	lck_mtx_lock(&g_touch_getf_mtx);
+	lck_mtx_lock(&g_touch_capture_mtx);
+	lck_mtx_lock(&g_touch_ring_mtx);
+	ring_mem = g_thp_ring_buf;
+	copy_mem = g_thp_copy_buf;
+	frame_mem = g_thp_frame_buf;
+	wire_tx = g_thp_wire_tx;
+	wire_rx = g_thp_wire_rx;
+	g_thp_ring_buf = NULL;
+	g_thp_copy_buf = NULL;
+	g_thp_frame_buf = NULL;
+	g_thp_wire_tx = NULL;
+	g_thp_wire_rx = NULL;
+	lck_mtx_unlock(&g_touch_ring_mtx);
+	lck_mtx_unlock(&g_touch_capture_mtx);
+	lck_mtx_unlock(&g_touch_getf_mtx);
+
+	if (ring_mem) kfree_data(ring_mem, NX789J_THP_RING_TOTAL_BYTES);
+	if (copy_mem) kfree_data(copy_mem, NX789J_THP_SLOT_BYTES);
+	if (frame_mem) kfree_data(frame_mem, NX789J_THP_SLOT_BYTES);
+	if (wire_tx) kfree_data(wire_tx, 8u + NX789J_THP_SLOT_BYTES);
+	if (wire_rx) kfree_data(wire_rx, 8u + NX789J_THP_SLOT_BYTES);
+
+	release_all_contacts();
+	hakios_nx789j_touch_panel_wake();
+	say("thp: daemon closed /dev/nx789j-thp; restoring legacy coordinate mode\n");
+	return 0;
+}
+
+static int
+nxthp_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flags, __unused struct proc *p)
+{
+	switch (cmd) {
+	case NXTHP_IOC_GET_FRAME: {
+		struct nxthp_get_frame *req = (struct nxthp_get_frame *)data;
+		uint32_t offset = 0u, copy_len = 0u;
+		uint64_t ts_us = 0ULL;
+		int err = 0;
+
+		if (req->ring_base == 0ULL || req->ring_size < NX789J_THP_RING_TOTAL_BYTES) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&g_touch_getf_mtx);
+		lck_mtx_lock(&g_touch_ring_mtx);
+		while (nxthp_ring_count(&g_thp_ring) == 0u) {
+			if (__atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) == 0u) {
+				err = EBADF;
+				break;
+			}
+			if (!g_thp_block) {
+				err = ENODATA;
+				break;
+			}
+			if (g_thp_timeout_ms > 0u) {
+				struct timespec ts;
+				ts.tv_sec = (long)(g_thp_timeout_ms / 1000u);
+				ts.tv_nsec = (long)((g_thp_timeout_ms % 1000u) * 1000000u);
+				err = msleep(&g_thp_ring_event, &g_touch_ring_mtx, PZERO | PCATCH,
+				    "nxthp-frame", &ts);
+				if (err == EWOULDBLOCK) {
+					err = ETIMEDOUT;
+					break;
+				}
+			} else {
+				err = msleep(&g_thp_ring_event, &g_touch_ring_mtx, PZERO | PCATCH,
+				    "nxthp-frame", NULL);
+			}
+			if (err != 0) {
+				break;
+			}
+		}
+		if (err == 0) {
+			uint32_t ridx = g_thp_ring.ridx;
+			offset = ridx * NX789J_THP_SLOT_BYTES;
+			copy_len = g_thp_ring.slot_copy_len[ridx];
+			ts_us = g_thp_ring.slot_ts_us[ridx];
+			if (copy_len > NX789J_THP_SLOT_BYTES) {
+				copy_len = NX789J_THP_SLOT_BYTES;
+			}
+			if (g_thp_ring_buf != NULL && g_thp_copy_buf != NULL && copy_len > 0u) {
+				memcpy(g_thp_copy_buf, g_thp_ring_buf + offset, copy_len);
+			} else {
+				err = EIO;
+			}
+		}
+		lck_mtx_unlock(&g_touch_ring_mtx);
+		if (err == 0 && copy_len > 0u) {
+			err = copyout(g_thp_copy_buf, (user_addr_t)(req->ring_base + offset), copy_len);
+		}
+		lck_mtx_unlock(&g_touch_getf_mtx);
+		if (err == 0) {
+			req->offset = offset;
+			req->copy_len = copy_len;
+			req->flags = 0u;
+			req->ts_us = ts_us;
+		}
+		return err;
+	}
+	case NXTHP_IOC_SET_RESET: {
+		uint32_t val = *(const uint32_t *)data;
+		lck_mtx_lock(&g_touch_spi_mtx);
+		if (val == 0u && g_gsi.ready && se_cur_spi_hz > 10000000u) {
+			(void)se_apply_clock_locked(10000000u);
+		}
+		gpio_set(PIN_RESET, val != 0u);
+		__atomic_store_n(&g_thp_in_reset, val == 0u ? 1u : 0u, __ATOMIC_RELEASE);
+		if (val != 0u && int_latched) {
+			wr(GPIO_INTR_STATUS(PIN_INT), 0u);
+		}
+		lck_mtx_unlock(&g_touch_spi_mtx);
+		return 0;
+	}
+	case NXTHP_IOC_SET_TIMEOUT: {
+		uint32_t val = *(const uint32_t *)data;
+		if (val > 5000u) {
+			val = 5000u;
+		}
+		lck_mtx_lock(&g_touch_ring_mtx);
+		g_thp_timeout_ms = val;
+		wakeup(&g_thp_ring_event);
+		lck_mtx_unlock(&g_touch_ring_mtx);
+		return 0;
+	}
+	case NXTHP_IOC_SPI_SYNC: {
+		const struct nxthp_spi_sync *req = (const struct nxthp_spi_sync *)data;
+		uint32_t len = req->len;
+		uint8_t small_tx[256], small_rx[256];
+		uint8_t *tx_buf = NULL, *rx_buf = NULL;
+		bool heap = false, ok;
+		int err = 0;
+
+		if (g_touch_sleeping_shadow() != 0u) {
+			return EAGAIN;
+		}
+		if (len == 0u || len > NX789J_THP_MAX_SPI_LEN) {
+			return EINVAL;
+		}
+		if (len <= sizeof(small_tx)) {
+			tx_buf = small_tx;
+			rx_buf = small_rx;
+		} else {
+			tx_buf = (uint8_t *)kalloc_data(len, Z_WAITOK);
+			rx_buf = (uint8_t *)kalloc_data(len, Z_WAITOK);
+			if (tx_buf == NULL || rx_buf == NULL) {
+				if (tx_buf) kfree_data(tx_buf, len);
+				if (rx_buf) kfree_data(rx_buf, len);
+				return ENOMEM;
+			}
+			heap = true;
+		}
+		if (req->tx_addr != 0ULL) {
+			err = copyin((user_addr_t)req->tx_addr, tx_buf, len);
+			if (err != 0) {
+				goto spi_sync_out;
+			}
+		} else {
+			memset(tx_buf, 0, len);
+		}
+		lck_mtx_lock(&g_touch_spi_mtx);
+		if (g_touch_sleeping_shadow() != 0u) {
+			lck_mtx_unlock(&g_touch_spi_mtx);
+			err = EAGAIN;
+			goto spi_sync_out;
+		}
+		ok = spi_transfer(tx_buf, req->rx_addr != 0ULL ? rx_buf : NULL, len);
+		lck_mtx_unlock(&g_touch_spi_mtx);
+		if (!ok) {
+			err = EIO;
+			goto spi_sync_out;
+		}
+		if (req->rx_addr != 0ULL) {
+			err = copyout(rx_buf, (user_addr_t)req->rx_addr, len);
+		}
+spi_sync_out:
+		if (heap) {
+			kfree_data(tx_buf, len);
+			kfree_data(rx_buf, len);
+		}
+		return err;
+	}
+	case NXTHP_IOC_FINISH_NOTIFY: {
+		const struct nxthp_finish_notify *fn = (const struct nxthp_finish_notify *)data;
+		if (fn->frame_addr != 0u) {
+			__atomic_store_n(&g_thp_frame_addr, fn->frame_addr, __ATOMIC_RELEASE);
+		}
+		if (fn->cmd_addr != 0u) {
+			__atomic_store_n(&g_thp_cmd_addr, fn->cmd_addr, __ATOMIC_RELEASE);
+		}
+		if (fn->touch_addr != 0u) {
+			__atomic_store_n(&g_thp_touch_addr, fn->touch_addr, __ATOMIC_RELEASE);
+		}
+		say("thp: finish_notify frame=%#x cmd=%#x touch=%#x\n",
+		    fn->frame_addr, fn->cmd_addr, fn->touch_addr);
+		return 0;
+	}
+	case NXTHP_IOC_SET_BLOCK: {
+		uint32_t val = *(const uint32_t *)data;
+		lck_mtx_lock(&g_touch_ring_mtx);
+		g_thp_block = (val != 0u);
+		wakeup(&g_thp_ring_event);
+		lck_mtx_unlock(&g_touch_ring_mtx);
+		return 0;
+	}
+	case NXTHP_IOC_SET_IRQ: {
+		uint32_t val = *(const uint32_t *)data;
+		if (val != 0u && g_gsi.ready && se_cur_spi_hz < 20000000u) {
+			/* Stock zte_tpd.ko streams 1,990 B THP raw frames at 20 MHz (~0.83 ms single burst) */
+			lck_mtx_lock(&g_touch_spi_mtx);
+			(void)se_apply_clock_locked(20000000u);
+			lck_mtx_unlock(&g_touch_spi_mtx);
+		}
+		__atomic_store_n(&g_thp_irq_en, val != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+		if (val != 0u && !int_latched) {
+			int_latch_on();
+		} else if (val != 0u) {
+			wr(GPIO_INTR_STATUS(PIN_INT), 0u);
+		}
+		hakios_nx789j_touch_panel_wake();
+		return 0;
+	}
+	case NXTHP_IOC_GET_FRAME_COUNT: {
+		uint32_t cnt;
+		lck_mtx_lock(&g_touch_ring_mtx);
+		cnt = nxthp_ring_count(&g_thp_ring);
+		lck_mtx_unlock(&g_touch_ring_mtx);
+		*(uint32_t *)data = cnt;
+		return 0;
+	}
+	case NXTHP_IOC_CLEAR_RING: {
+		lck_mtx_lock(&g_touch_ring_mtx);
+		g_thp_ring.ridx = 0u;
+		g_thp_ring.widx = 0u;
+		lck_mtx_unlock(&g_touch_ring_mtx);
+		return 0;
+	}
+	case NXTHP_IOC_GET_WORK_STATUS: {
+		uint32_t suspended = (g_touch_sleeping_shadow() != 0u ||
+		    __atomic_load_n(&g_thp_user_suspended, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+		*(uint32_t *)data = suspended;
+		return 0;
+	}
+	case NXTHP_IOC_SET_SPI_SPEED: {
+		uint32_t hz = *(const uint32_t *)data;
+		lck_mtx_lock(&g_touch_spi_mtx);
+		if (g_gsi.ready || spi_transfer == geni_transfer) {
+			(void)se_apply_clock_locked(hz);
+		}
+		lck_mtx_unlock(&g_touch_spi_mtx);
+		return 0;
+	}
+	case NXTHP_IOC_ENTER_SUSPEND: {
+		uint32_t val = *(const uint32_t *)data;
+		__atomic_store_n(&g_thp_user_suspended, val != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+		lck_mtx_lock(&g_touch_ring_mtx);
+		wakeup(&g_thp_ring_event);
+		lck_mtx_unlock(&g_touch_ring_mtx);
+		return 0;
+	}
+	case NXTHP_IOC_ENTER_RESUME: {
+		__atomic_store_n(&g_thp_user_suspended, 0u, __ATOMIC_RELEASE);
+		if (g_gsi.ready && se_cur_spi_hz < 20000000u) {
+			lck_mtx_lock(&g_touch_spi_mtx);
+			(void)se_apply_clock_locked(20000000u);
+			lck_mtx_unlock(&g_touch_spi_mtx);
+		}
+		__atomic_store_n(&g_thp_irq_en, 1u, __ATOMIC_RELEASE);
+		if (!int_latched) {
+			int_latch_on();
+		} else {
+			wr(GPIO_INTR_STATUS(PIN_INT), 0u);
+		}
+		hakios_nx789j_touch_panel_wake();
+		return 0;
+	}
+	case NXTHP_IOC_SEND_TSC_MSG: {
+		const struct nxthp_tsc_msg *msg = (const struct nxthp_tsc_msg *)data;
+		if (msg->msg_type == NX789J_THP_MSG_ADVANCE_RING) {
+			lck_mtx_lock(&g_touch_ring_mtx);
+			nxthp_ring_advance(&g_thp_ring);
+			lck_mtx_unlock(&g_touch_ring_mtx);
+		} else if (msg->msg_type != NX789J_THP_MSG_LOG_20 &&
+		    msg->msg_type != NX789J_THP_MSG_LOG_21 &&
+		    msg->msg_type != NX789J_THP_MSG_LOG_22) {
+			if (__atomic_exchange_n(&g_thp_ready, 1u, __ATOMIC_ACQ_REL) == 0u) {
+				say("thp: TSC ready (msg=%#x frame=%#x)\n",
+				    msg->msg_type, __atomic_load_n(&g_thp_frame_addr, __ATOMIC_ACQUIRE));
+				hakios_nx789j_touch_panel_wake();
+			}
+		}
+		return 0;
+	}
+	case NXTHP_IOC_GET_CHIP_TYPE: {
+		*(uint32_t *)data = NX789J_THP_CHIP_BERLIN_D;
+		return 0;
+	}
+	case NXTHP_IOC_POST_TOUCH: {
+		const struct nxthp_touch_batch *batch = (const struct nxthp_touch_batch *)data;
+		nxthp_apply_touch_batch(batch);
+		return 0;
+	}
+	case NXTHP_IOC_GET_PANEL_INFO: {
+		struct nxthp_panel_info *info = (struct nxthp_panel_info *)data;
+		info->chip_type = NX789J_THP_CHIP_BERLIN_D;
+		info->max_x = max_x;
+		info->max_y = max_y;
+		info->fb_w = fb_w;
+		info->fb_h = fb_h;
+		info->spi_hz = se_cur_spi_hz;
+		info->gsi_ready = g_gsi.ready ? 1u : 0u;
+		info->reserved = 0u;
+		return 0;
+	}
+	default:
+		return ENOTTY;
+	}
+}
+
+static const struct cdevsw nxthp_cdevsw = {
+	.d_open = nxthp_open,
+	.d_close = nxthp_close,
+	.d_read = eno_rdwrt,
+	.d_write = eno_rdwrt,
+	.d_ioctl = nxthp_ioctl,
+	.d_stop = eno_stop,
+	.d_reset = eno_reset,
+	.d_select = eno_select,
+	.d_mmap = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type = 0
+};
+
+static void
+nxthp_register_dev(void)
+{
+	if (g_thp_dev_registered) {
+		return;
+	}
+	int major = cdevsw_add(-1, &nxthp_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR,
+	    UID_ROOT, GID_WHEEL, 0660, "nx789j-thp") == NULL) {
+		say("thp: failed to create /dev/nx789j-thp\n");
+		return;
+	}
+	g_thp_dev_registered = true;
+	say("thp: created /dev/nx789j-thp (major=%d)\n", major);
+}
+
+static int
+sysctl_nx789j_touch_gsi(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[320];
+	uint32_t xfers = g_gsi.xfers;
+	uint32_t avg_us = xfers != 0u ? (uint32_t)(g_gsi.total_us / xfers) : 0u;
+	uint32_t r_frames = 0u, r_drops = 0u, r_cnt = 0u;
+
+	lck_mtx_lock(&g_touch_ring_mtx);
+	r_frames = g_thp_ring.frames;
+	r_drops = g_thp_ring.drops;
+	r_cnt = nxthp_ring_count(&g_thp_ring);
+	lck_mtx_unlock(&g_touch_ring_mtx);
+
+	int len = snprintf(buf, sizeof(buf),
+	    "backend=%s gsi_en=%u ready=%u gpii=%u hz=%u dfs=%u/%u div=%u smmu_rc=%d smmu_cb=%u(%u,%u) "
+	    "xfers=%u errs=%u avg_us=%u last_us=%u thp_open=%u thp_rdy=%u thp_irq=%u "
+	    "frames=%u q=%u drops=%u bad_hdr=%u batches=%u keepalives=%u",
+	    g_spi_backend_name, g_gsi.enabled ? 1u : 0u, g_gsi.ready ? 1u : 0u, g_gsi.gpii,
+	    se_cur_spi_hz, se_clock_select, se_source_hz / 1000u, se_cur_div,
+	    g_gsi.smmu_rc, g_gsi.smmu_bank, g_gsi.smmu_slot_gpi, g_gsi.smmu_slot_qup,
+	    xfers, g_gsi.errs, avg_us, g_gsi.last_us,
+	    __atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&g_thp_ready, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&g_thp_irq_en, __ATOMIC_ACQUIRE),
+	    r_frames, r_cnt, r_drops,
+	    __atomic_load_n(&g_thp_bad_hdr, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_thp_batches, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_thp_keepalives, __ATOMIC_RELAXED));
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_touch_gsi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_touch_gsi, "A", "NX789J SE4 GSI DMA & Goodix THP telemetry");
 
 /* ---- Pure v24 GT9916 dark-screen sleep/wake helpers (host-testable, FP_ARITH=0) ---- */
 #define TOUCH_SLEEP_DEBOUNCE_US         500000ULL       /* 500 ms dark debounce before hardware sleep */
@@ -1786,6 +3443,12 @@ static volatile uint32_t g_touch_wake_fallback_cnt;
 static volatile uint32_t g_touch_last_wake_ms;
 static volatile uint32_t g_touch_last_sleep_us = 2000u; /* v58-w11: active touch loop cadence (us) */
 
+static uint32_t
+g_touch_sleeping_shadow(void)
+{
+	return __atomic_load_n(&g_touch_sleeping, __ATOMIC_ACQUIRE);
+}
+
 static void
 int_latch_off(void)
 {
@@ -1823,12 +3486,52 @@ goodix_send_sleep_quick(void)
 }
 
 static void
+nxthp_push_event(uint8_t ev0, uint8_t ev1)
+{
+	uint8_t ev[2] = { ev0, ev1 };
+	uint64_t ts_us = micros_now();
+
+	lck_mtx_lock(&g_touch_ring_mtx);
+	if (__atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) != 0u && g_thp_ring_buf != NULL) {
+		(void)nxthp_ring_put(&g_thp_ring, g_thp_ring_buf, NX789J_THP_TYPE_EVENT,
+		    ev, sizeof(ev), ts_us);
+		wakeup(&g_thp_ring_event);
+	}
+	lck_mtx_unlock(&g_touch_ring_mtx);
+}
+
+static void
 goodix_hw_sleep(uint32_t mode)
 {
 	bool avdd_off = false;
+	bool thp_mode = __atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) != 0u;
+
+	/* Notify stock libgdix_tsc.so with exact zte_tpd.ko suspend event (type=3, {0x01, 0x00})
+	 * while GT9916 is still powered so it pauses its monitor watchdog & calls ENTER_SUSPEND. */
+	if (thp_mode) {
+		__atomic_store_n(&g_thp_irq_en, 0u, __ATOMIC_RELEASE);
+		nxthp_push_event(0x01u, 0x00u);
+		for (int i = 0; i < 30; i++) {
+			if (__atomic_load_n(&g_thp_user_suspended, __ATOMIC_ACQUIRE) != 0u ||
+			    __atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) == 0u) {
+				break;
+			}
+			sleep_ms(5);
+		}
+	}
+
+	__atomic_store_n(&g_touch_sleeping, 1u, __ATOMIC_RELEASE);
+	/* Barrier against any in-flight userland SPI_SYNC before powering down */
+	lck_mtx_lock(&g_touch_spi_mtx);
+	lck_mtx_unlock(&g_touch_spi_mtx);
+	lck_mtx_lock(&g_touch_ring_mtx);
+	wakeup(&g_thp_ring_event);
+	lck_mtx_unlock(&g_touch_ring_mtx);
 
 	release_all_contacts();
-	goodix_send_sleep_quick();
+	if (!thp_mode) {
+		goodix_send_sleep_quick();
+	}
 	int_latch_off();
 	gpio_set(PIN_RESET, false);
 	sleep_ms(1);
@@ -1837,11 +3540,11 @@ goodix_hw_sleep(uint32_t mode)
 		avdd_off = hakios_rpmh_regulator("ldob14", 0u, false, 0u);
 	}
 	__atomic_store_n(&g_touch_avdd_off, avdd_off ? 1u : 0u, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_touch_sleeping, 1u, __ATOMIC_RELEASE);
 	{
 		uint32_t cnt = __atomic_add_fetch(&g_touch_sleep_cnt, 1u, __ATOMIC_RELAXED);
 		if (cnt <= 4u || (cnt % 20u) == 0u) {
-			say("sleep #%u (mode=%u, avdd_off=%u)\n", cnt, mode, avdd_off ? 1u : 0u);
+			say("sleep #%u (mode=%u, avdd_off=%u, thp=%u)\n", cnt, mode,
+			    avdd_off ? 1u : 0u, thp_mode ? 1u : 0u);
 		}
 	}
 }
@@ -1853,7 +3556,13 @@ goodix_hw_wake(uint32_t target_rate)
 	uint8_t version[28];
 	bool ready = false;
 	bool used_fb = false;
+	bool thp_mode = __atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) != 0u;
 
+	if (thp_mode && g_gsi.ready && se_cur_spi_hz > 10000000u) {
+		lck_mtx_lock(&g_touch_spi_mtx);
+		(void)se_apply_clock_locked(10000000u);
+		lck_mtx_unlock(&g_touch_spi_mtx);
+	}
 	if (__atomic_load_n(&g_touch_avdd_off, __ATOMIC_ACQUIRE) != 0u) {
 		bool on_ok = hakios_rpmh_regulator("ldob14", 3200u, true, VRM_MODE_LDO_HPM);
 		if (!on_ok) {
@@ -1873,34 +3582,60 @@ goodix_hw_wake(uint32_t target_rate)
 		}
 		sleep_ms(10);
 	}
-	if (ready) {
-		goodix_enter_touch_mode_ex(false, 5u);
-	}
-	if (!ready || !sram_table_switched) {
-		used_fb = true;
-		(void)__atomic_add_fetch(&g_touch_wake_fallback_cnt, 1u, __ATOMIC_RELAXED);
-		touch_reset();
-		if (!goodix_read(GOODIX_FW_VERSION, version, sizeof(version)) ||
-		    !goodix_checksum_ok(version, sizeof(version))) {
-			(void)goodix_dev_confirm();
+	if (!thp_mode) {
+		if (ready) {
+			goodix_enter_touch_mode_ex(false, 5u);
 		}
-		goodix_enter_touch_mode();
-	}
-	if (target_rate == 480u) {
-		bool ack = goodix_command(GOODIX_CMD_HIGH_RATE, 1);
-		report_rate = ack ? "480 (ack)" : "240 (480 nack)";
+		if (!ready || !sram_table_switched) {
+			used_fb = true;
+			(void)__atomic_add_fetch(&g_touch_wake_fallback_cnt, 1u, __ATOMIC_RELAXED);
+			touch_reset();
+			if (!goodix_read(GOODIX_FW_VERSION, version, sizeof(version)) ||
+			    !goodix_checksum_ok(version, sizeof(version))) {
+				(void)goodix_dev_confirm();
+			}
+			goodix_enter_touch_mode();
+		}
+		if (target_rate == 480u) {
+			bool ack = goodix_command(GOODIX_CMD_HIGH_RATE, 1);
+			report_rate = ack ? "480 (ack)" : "240 (480 nack)";
+		}
+	} else {
+		if (!ready) {
+			used_fb = true;
+			(void)__atomic_add_fetch(&g_touch_wake_fallback_cnt, 1u, __ATOMIC_RELAXED);
+			touch_reset();
+			if (!goodix_read(GOODIX_FW_VERSION, version, sizeof(version)) ||
+			    !goodix_checksum_ok(version, sizeof(version))) {
+				(void)goodix_dev_confirm();
+			}
+		}
+		/* Keep IRQ gated until stock libgdix_tsc.so handles RESUME event -> vendor_afe_start() -> SET_IRQ(1) */
+		__atomic_store_n(&g_thp_irq_en, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_thp_last_frame_len, 0u, __ATOMIC_RELAXED);
 	}
 	int_latch_on();
-	goodix_clear_latched();
+	if (!thp_mode) {
+		goodix_clear_latched();
+	}
 	__atomic_store_n(&g_touch_sleeping, 0u, __ATOMIC_RELEASE);
+	if (thp_mode) {
+		/* Exact zte_tpd.ko tpd_goodix_ts_resume event (type=3, {0x01, 0x01}) */
+		nxthp_push_event(0x01u, 0x01u);
+	} else {
+		lck_mtx_lock(&g_touch_ring_mtx);
+		wakeup(&g_thp_ring_event);
+		lck_mtx_unlock(&g_touch_ring_mtx);
+	}
 	{
 		uint32_t ms = (uint32_t)((micros_now() - t0) / 1000ULL);
 		uint32_t cnt = __atomic_add_fetch(&g_touch_wake_cnt, 1u, __ATOMIC_RELAXED);
 		__atomic_store_n(&g_touch_last_wake_ms, ms, __ATOMIC_RELAXED);
 		if (cnt <= 8u || used_fb || (cnt % 20u) == 0u) {
-			say("wake #%u in %u ms (sw=%u fb=%u pre=%u)\n", cnt, ms,
+			say("wake #%u in %u ms (sw=%u fb=%u pre=%u thp=%u)\n", cnt, ms,
 			    sram_table_switched ? 1u : 0u, used_fb ? 1u : 0u,
-			    __atomic_load_n(&g_touch_pre_wake_cnt, __ATOMIC_RELAXED));
+			    __atomic_load_n(&g_touch_pre_wake_cnt, __ATOMIC_RELAXED),
+			    thp_mode ? 1u : 0u);
 		}
 	}
 }
@@ -2077,12 +3812,13 @@ nx789j_touch_sleep_leeway_w11_us(uint32_t sleep_us, bool panel_dark, bool contac
 static void
 nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint32_t poll_us = 2000, latency = 0, start_s = 0, rate = 0, sleep_mode = 2;
+	uint32_t poll_us = 2000, thp_poll_us = 250, latency = 0, start_s = 0, rate = 0, sleep_mode = 2;
 	uint32_t stop = 99, reads = 0;
 	uint64_t last_poll_us = 0, last_stat_us = 0, before = 0, reading = 0;
 	struct nx789j_touch_sleep_state sleep_st = { 0 };
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
+	PE_parse_boot_argn("touch_thp_poll_us", &thp_poll_us, sizeof(thp_poll_us));
 	PE_parse_boot_argn("touch_sleep", &sleep_mode, sizeof(sleep_mode));
 	if (sleep_mode > 2u) {
 		sleep_mode = 2u;
@@ -2090,6 +3826,9 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 	__atomic_store_n(&g_touch_sleep_mode, sleep_mode, __ATOMIC_RELAXED);
 	if (poll_us < 250 || poll_us > 100000) {
 		poll_us = 2000;
+	}
+	if (thp_poll_us < 100 || thp_poll_us > 4000) {
+		thp_poll_us = 250;
 	}
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
 	PE_parse_boot_argn("nx789jtouch_delay", &start_s, sizeof(start_s));
@@ -2130,8 +3869,10 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 
 		report_rate = ack ? "480 (ack)" : "240 (480 nack)";
 	}
-	say("ready (%ux%u -> fb %ux%u); poll %u us, fb %u/8 ms, latch=%u, rate %s Hz, sw %u\n",
-	    max_x, max_y, fb_w, fb_h, poll_us, nx789j_touch_idle_fallback_us(int_latched) / 1000u,
+	nxthp_register_dev();
+	say("ready (%ux%u -> fb %ux%u, backend=%s %u Hz); poll %u us, fb %u/8 ms, latch=%u, rate %s Hz, sw %u\n",
+	    max_x, max_y, fb_w, fb_h, g_spi_backend_name, se_cur_spi_hz, poll_us,
+	    nx789j_touch_idle_fallback_us(int_latched) / 1000u,
 	    int_latched ? 1U : 0U, report_rate, sram_table_switched ? 1U : 0U);
 	last_stat_us = micros_now();
 
@@ -2162,13 +3903,62 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 			touch_wait_dark_us(dark_wait_us);
 			continue;
 		}
+
+		/* Stock Goodix THP daemon active on /dev/nx789j-thp */
+		if (__atomic_load_n(&g_thp_open, __ATOMIC_ACQUIRE) != 0u) {
+			bool thp_rdy = __atomic_load_n(&g_thp_ready, __ATOMIC_ACQUIRE) != 0u;
+			bool thp_irq = __atomic_load_n(&g_thp_irq_en, __ATOMIC_ACQUIRE) != 0u;
+			bool thp_rst = __atomic_load_n(&g_thp_in_reset, __ATOMIC_ACQUIRE) != 0u;
+			bool thp_susp = __atomic_load_n(&g_thp_user_suspended, __ATOMIC_ACQUIRE) != 0u;
+
+			if (thp_rdy && thp_irq && !thp_rst && !thp_susp) {
+				bool lvl = !gpio_get(PIN_INT);
+				bool edge = false;
+				if (int_latched && (rd(GPIO_INTR_STATUS(PIN_INT)) & 1u)) {
+					wr(GPIO_INTR_STATUS(PIN_INT), 0u);
+					edge = true;
+				}
+				if (lvl || edge) {
+					(void)nxthp_capture_and_push_frame();
+				}
+			}
+			now_us = micros_now();
+			nx789j_touch_stationary_keepalive(now_us);
+
+			if (!thp_rdy || !thp_irq || thp_rst || thp_susp) {
+				sleep_now = 1000u;
+			} else {
+				/* GT9916 THP streams 240 Hz (4.16 ms) raw frames continuously while awake;
+				 * 250 us PIN_INT MMIO poll + 0.83 ms 20 MHz single-burst DMA keeps >3 ms margin
+				 * and eliminates phase-beat frame tearing (uwFrameIndex error). */
+				sleep_now = thp_poll_us;
+			}
+			__atomic_store_n(&g_touch_last_sleep_us, sleep_now, __ATOMIC_RELAXED);
+			sleep_us(sleep_now);
+			continue;
+		}
+
+		/* Daemon closed/crashed: cleanly restore legacy on-chip coordinate mode */
+		if (__atomic_exchange_n(&g_thp_reenter_legacy, 0u, __ATOMIC_ACQ_REL) != 0u) {
+			if (g_gsi.ready) {
+				lck_mtx_lock(&g_touch_spi_mtx);
+				(void)se_apply_clock_locked(10000000u);
+				lck_mtx_unlock(&g_touch_spi_mtx);
+			}
+			goodix_enter_touch_mode_ex(true, 15u);
+			int_latch_on();
+			last_poll_us = 0ULL;
+		}
+
 		/* Wall-clock fallback: 100 ms idle when edge-latched (16 ms unlatched), 8 ms while touching. */
 		nx789j_touch_poll_tick(nx789j_touch_idle_fallback_us(int_latched), 8000u,
 		    &last_poll_us, &before, &reading, &reads, latency);
 		now_us = micros_now();
+		nx789j_touch_stationary_keepalive(now_us);
 		if (now_us >= last_stat_us + 30000000ULL) {
 			last_stat_us = now_us;
-			say("30s: %u rep in %u polls (edge %u/%uemp lvl %u fb %u; %u bad, %u heal), %u pts (last %u,%u), int %s, avg %llu us\n",
+			say("30s(%s %uHz): %u rep in %u polls (edge %u/%uemp lvl %u fb %u; %u bad, %u heal), %u pts (last %u,%u), int %s, avg %llu us\n",
+			    g_spi_backend_name, se_cur_spi_hz,
 			    seen.reports, seen.polls, seen.trig_edge, seen.edge_empty, seen.trig_lvl, seen.trig_fb,
 			    seen.bad, seen.healed_ups, seen.touches, seen.last_x, seen.last_y,
 			    gpio_get(PIN_INT) ? "hi" : "lo", reads ? reading / reads : 0);

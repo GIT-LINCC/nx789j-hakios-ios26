@@ -96,6 +96,15 @@ fbYuvToBgra(uint8_t y8, uint8_t cb8, uint8_t cr8, bool fullRange, uint32_t matri
 	return (uint32_t) b | ((uint32_t) g << 8) | ((uint32_t) r << 16) | 0xff000000u;
 }
 
+/* Exact round(product / 255) for two 8-bit factors. The shift form keeps
+ * the vectorized kernel path integer-only, including its constants. */
+static inline uint32_t
+fbRoundAlphaProduct(uint32_t product)
+{
+	uint32_t biased = product + 128u;
+	return (biased + (biased >> 8)) >> 8;
+}
+
 /* Premultiplied srcOver: out = clamp255(src + dst * (255 - srcA) / 255), BGRA8888 little-endian. */
 static inline uint32_t
 fbBlendPremulSrcOver(uint32_t dst, uint32_t src)
@@ -110,10 +119,10 @@ fbBlendPremulSrcOver(uint32_t dst, uint32_t src)
 	uint32_t inv = 255u - sa;
 	uint32_t sb = src & 0xffu, sg = (src >> 8) & 0xffu, sr = (src >> 16) & 0xffu;
 	uint32_t db = dst & 0xffu, dg = (dst >> 8) & 0xffu, dr = (dst >> 16) & 0xffu, da = dst >> 24;
-	uint32_t ob = sb + ((db * inv + 127u) / 255u);
-	uint32_t og = sg + ((dg * inv + 127u) / 255u);
-	uint32_t or_ = sr + ((dr * inv + 127u) / 255u);
-	uint32_t oa = sa + ((da * inv + 127u) / 255u);
+	uint32_t ob = sb + fbRoundAlphaProduct(db * inv);
+	uint32_t og = sg + fbRoundAlphaProduct(dg * inv);
+	uint32_t or_ = sr + fbRoundAlphaProduct(dr * inv);
+	uint32_t oa = sa + fbRoundAlphaProduct(da * inv);
 	if (ob > 255u) ob = 255u;
 	if (og > 255u) og = 255u;
 	if (or_ > 255u) or_ = 255u;

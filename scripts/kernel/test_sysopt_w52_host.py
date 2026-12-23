@@ -44,7 +44,7 @@ def check_static_invariants() -> None:
     ):
         assert sym in src, f"Missing {sym} in hakios_dada_cpu.c"
     assert "bool any_too_hot_explicit = PE_parse_boot_argn(\"dadaanyhot\"" in src
-    assert "else if (therm_split && domains > 1u && level[1] > dom[1].hw_sustained)" in src
+    assert "else if (therm_split && domains > 1u && level[1] > dom[1].top_sustained)" in src
 
 
 def run_host_harness() -> None:
@@ -137,6 +137,12 @@ int main(void) {{
     assert(dada_cpu_prime_sc_turbo_cap_w52(true, 1, false, true, 11u, 11u, 13u, 16u, prime_khz, 0u, 200u, 950u, 850, 380, 0u, 0) == 14u);
     assert(dada_cpu_prime_sc_turbo_cap_w52(true, 1, false, true, 11u, 11u, 13u, 16u, prime_khz, 0u, 200u, 950u, 900, 380, 0u, 0) == 13u);
     assert(dada_cpu_prime_sc_turbo_cap_w52(true, 1, false, true, 11u, 11u, 13u, 16u, prime_khz, 0u, 200u, 950u, 950, 380, 0u, 0) == 11u);
+    /* Profile 1 with a fan and a 40 C battery: step down before thermal pressure. */
+    assert(dada_cpu_prime_sc_turbo_cap_w52(true, 1, false, true, 11u, 11u, 13u, 16u, prime_khz, 0u, 200u, 950u, 819, 400, 0u, 100) == 15u);
+    assert(dada_cpu_prime_sc_turbo_cap_w52(true, 1, false, true, 11u, 11u, 13u, 16u, prime_khz, 0u, 200u, 950u, 820, 400, 0u, 100) == 14u);
+    assert(dada_cpu_prime_sc_turbo_cap_w52(true, 1, false, true, 11u, 11u, 13u, 16u, prime_khz, 0u, 200u, 950u, 880, 400, 0u, 100) == 13u);
+    assert(dada_cpu_prime_sc_turbo_cap_w52(true, 1, false, true, 11u, 11u, 13u, 16u, prime_khz, 0u, 200u, 950u, 920, 400, 0u, 100) == 11u);
+    assert(dada_cpu_prime_sc_turbo_cap_w52(true, 1, false, true, 11u, 11u, 13u, 16u, prime_khz, 0u, 200u, 950u, 996, 400, 0u, 100) == 11u);
     /* Dark screen, batt_therm>=1, or batt>=41.5 C strictly returns cur_cap */
     assert(dada_cpu_prime_sc_turbo_cap_w52(true, 2, true, true, 13u, 13u, 13u, 16u, prime_khz, 0u, 200u, 950u, 600, 350, 0u, 100) == 13u);
     assert(dada_cpu_prime_sc_turbo_cap_w52(true, 2, false, true, 13u, 13u, 13u, 16u, prime_khz, 0u, 200u, 950u, 600, 415, 0u, 100) == 13u);

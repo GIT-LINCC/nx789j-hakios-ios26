@@ -64,6 +64,7 @@ REQUIRED_SYNC_SUBDIRS=(
   "usbcdc"
   "userland"
   "userland/cam3ad"
+  "userland/redwood_thpd"
   "scripts/kernel"
   "scripts/gpu2"
   "scripts/pack"
@@ -87,6 +88,12 @@ REQUIRED_SYNC_FILES=(
   "userland/cam3ad/cam3ad_main.c"
   "userland/cam3ad/bionic_elf.c"
   "userland/cam3ad/bionic_shims.c"
+  "patches/xnu-12377/added/bsd/sys/nx789j_thp.h"
+  "userland/redwood_thpd/redwood_thpd.c"
+  "userland/redwood_thpd/thp_bionic_shims.h"
+  "userland/redwood_thpd/thp_bionic_shims.c"
+  "userland/redwood_thpd/redwood_thpd.entitlements"
+  "userland/com.redwood.thpd.plist"
   "userland/cam3ad_client.h"
   "userland/cam3ad_client.c"
   "userland/camera_isp_spectra.h"
@@ -171,6 +178,8 @@ HOST_SUITES=(
   scripts/kernel/test_sysopt_w54_gpu_host.py
   scripts/kernel/test_sysopt_v77_gpu_host.py
   scripts/kernel/test_sysopt_v78_gpu_wave2.py
+  scripts/kernel/test_nx789j_thp_gsi_host.py
+  scripts/kernel/test_redwood_thpd_host.py
 )
 
 copy_missing_tree() {

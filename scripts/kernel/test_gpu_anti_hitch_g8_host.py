@@ -139,7 +139,7 @@ def test_static_invariants() -> None:
     # G8-4: RedwoodGPU range mapping, lock-free snapshot alloc, incremental reclaim, adaptive sync
     assert "redwood_ring_sync_budget_ms(" in rg_s
     assert 'TUNABLE(uint32_t, gGPURingSyncAdapt, "gpu_ring_sync_adapt", 1)' in rg_s
-    assert "dada_gpu_map_range(b->address + offset, phys, span, ro)" in rg_s
+    assert "dada_gpu_map_range_ex(b->address + offset, phys, span, ro, coherent)" in rg_s
     assert "dropKeptDeferred(" in rg_s
     assert "dada_gpu_tlb_flush();" in rg_s
     assert "dada_gpu_to_memory_range(b->kernel, flush_len);" in rg_s

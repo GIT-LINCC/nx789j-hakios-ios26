@@ -370,6 +370,20 @@ fb_log_verbose_5s_detail_w29(uint32_t fbtrace)
 /* ---- End pure v58-w29 FB serial noise budget helpers ----------------------------------------- */
 
 static uint32_t gResolvedRefreshHz = 0;
+static uint64_t gPresentedFrames;
+static uint64_t gPresentedWait;
+static uint64_t gSlowIntervals;
+
+/* Same successful swaps as fStatFrames, without its five-second reset. */
+extern "C" uint64_t hakios_fb_presented(uint64_t *wait, uint64_t *slow);
+extern "C" uint64_t
+hakios_fb_presented(uint64_t *wait, uint64_t *slow)
+{
+	uint64_t frames = __atomic_load_n(&gPresentedFrames, __ATOMIC_ACQUIRE);
+	*wait = __atomic_load_n(&gPresentedWait, __ATOMIC_RELAXED);
+	*slow = __atomic_load_n(&gSlowIntervals, __ATOMIC_RELAXED);
+	return frames;
+}
 
 static inline uint32_t
 refreshHz(void)
@@ -2420,7 +2434,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 			}
 		}
 	}
-	fStatWaiting += mach_absolute_time() - began;
+	uint64_t gpuWait = mach_absolute_time() - began;
+	fStatWaiting += gpuWait;
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat && !fScan) {        /* (scanning out, the display's own refresh paces the frames) */
 		uint64_t period, aim, next;
@@ -2463,6 +2478,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 		}
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
 		nanos /= NSEC_PER_MSEC;
+		/* A pause also invalidates the governor's continuous high-FPS sample. */
+		if (nanos >= 18u) {
+			__atomic_add_fetch(&gSlowIntervals, 1ull, __ATOMIC_RELAXED);
+		}
 		if (nanos >= FRAME_PAUSE) {
 			fFramePauses++;
 			if (activeTouch) {
@@ -2583,6 +2602,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 		record(recorded);
 	}
 	fSwapsShown++;
+	__atomic_add_fetch(&gPresentedWait, gpuWait, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&gPresentedFrames, 1ull, __ATOMIC_RELEASE);
 	if (gTouchLat) {
 		redwood_tl("tl: v %u ready %llu shown %llu done %llu\n", swapWord(swap, SWAP_ID), micros(ready), micros(shown),
 		    micros(drawn));
@@ -3800,6 +3821,20 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 		    (size_t) columns * 4);
 	}
 }
+
+static int
+sysctl_nx789j_fb_presented SYSCTL_HANDLER_ARGS
+{
+	(void) oidp;
+	(void) arg1;
+	(void) arg2;
+	uint64_t frames = __atomic_load_n(&gPresentedFrames, __ATOMIC_RELAXED);
+	return SYSCTL_OUT(req, &frames, sizeof(frames));
+}
+
+static SYSCTL_PROC(_hw, OID_AUTO, nx789j_fb_presented,
+    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_fb_presented, "Q", "Successful framebuffer swaps");
 
 static int
 sysctl_nx789j_fb_swapwait SYSCTL_HANDLER_ARGS

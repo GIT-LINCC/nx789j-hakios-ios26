@@ -1361,6 +1361,12 @@ static size_t  bionic_fread_chk(void *ptr, size_t size, size_t count, FILE *fp, 
 	FILE *nfp = bionic_norm_fp(fp);
 	return nfp != NULL ? fread(ptr, size, count, nfp) : 0u;
 }
+static size_t  bionic_fwrite_chk(const void *ptr, size_t size, size_t count, FILE *fp, size_t buflen)
+{
+	(void)buflen;
+	FILE *nfp = bionic_norm_fp(fp);
+	return nfp != NULL ? fwrite(ptr, size, count, nfp) : 0u;
+}
 static int     bionic_ferror(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? ferror(nfp) : 1; }
 static int     bionic_fileno(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fileno(nfp) : -1; }
 static int     bionic_fclose(FILE *fp)
@@ -1826,6 +1832,14 @@ bionic_vsnprintf_chk(char *dst, size_t sz, int flag, size_t slen, const char *fm
 {
 	(void)flag;
 	(void)slen;
+	return bionic_vsnprintf(dst, sz, fmt, ap);
+}
+
+static int
+bionic_vsprintf_chk(char *dst, int flag, size_t dstlen, const char *fmt, const struct aapcs64_va_list *ap)
+{
+	(void)flag;
+	size_t sz = (dstlen != 0u && dstlen != (size_t)-1) ? dstlen : 4096u;
 	return bionic_vsnprintf(dst, sz, fmt, ap);
 }
 
@@ -3504,6 +3518,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("__write_chk",               bionic_write_chk);
 	ADD_CORE("__read_chk",                bionic_read_chk);
 	ADD_CORE("__fread_chk",               bionic_fread_chk);
+	ADD_CORE("__fwrite_chk",              bionic_fwrite_chk);
 	ADD_CORE("ferror",                    bionic_ferror);
 	ADD_CORE("fileno",                    bionic_fileno);
 	ADD_CORE("fclose",                    bionic_fclose);
@@ -3533,6 +3548,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("fseeko64",                  bionic_fseeko64);
 	ADD_CORE("ftello64",                  bionic_ftello64);
 	ADD_CORE("__vsnprintf_chk",           bionic_vsnprintf_chk);
+	ADD_CORE("__vsprintf_chk",            bionic_vsprintf_chk);
 	ADD_CORE("vsnprintf",                 bionic_vsnprintf);
 	ADD_CORE("vfprintf",                  bionic_vfprintf);
 	ADD_CORE("vdprintf",                  bionic_vdprintf);

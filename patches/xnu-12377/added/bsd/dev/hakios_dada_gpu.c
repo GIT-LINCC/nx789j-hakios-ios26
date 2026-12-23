@@ -1208,6 +1208,7 @@ static uint32_t gpu_slumber_entry_bus;          /* GMU DDR bus level captured at
 static uint64_t gpu_slumber_bw_blocked;         /* slumber entries aborted because DDR BW was non-zero */
 static uint64_t gpu_preempt_log_windows;        /* active 10 s preemption windows (COM6 log rate-limit) */
 static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx, gpu_therm_cap_idx;
+
 static uint32_t gpu_last_requested_speed = 9;
 static uint64_t gpu_last_mid_ns, gpu_last_heavy_ns, gpu_last_burst_ns, gpu_r1_active_since_ns;
 static uint64_t gpu_last_r1_submit_ns, gpu_last_r1_launch_ns;
@@ -4428,6 +4429,23 @@ preempt_say(void)
 }
 
 static uint32_t gpu_current_active_floor(void);
+
+/* Apply the same ceiling to burst wakeups and automatic floors. A zero
+ * bound means unrestricted. Explicit min/lock policy is applied later. */
+static inline uint32_t
+gpu_auto_cap_idx(void)
+{
+	uint32_t top = GPU_SPEEDS > 1u ? GPU_SPEEDS - 1u : 1u;
+	uint32_t cap = __atomic_load_n(&gpu_therm_cap_idx, __ATOMIC_ACQUIRE);
+	uint32_t limit = __atomic_load_n(&gpu_max_idx, __ATOMIC_ACQUIRE);
+	if (gpu_boot_cap_idx && gpu_boot_cap_idx < top) {
+		top = gpu_boot_cap_idx;
+	}
+	if (cap && cap < top) {
+		top = cap;
+	}
+	return limit && limit < top ? limit : top;
+}
 static bool gpu_apply_effective_speed(uint32_t requested);
 static bool gpu_apply_effective_speed_ex(uint32_t requested, bool wake_idle_bw);
 
@@ -4468,10 +4486,7 @@ preempt_thread(__unused void *parameter, __unused wait_result_t result)
 			uint32_t cur = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
 			uint32_t min_i = __atomic_load_n(&gpu_min_idx, __ATOMIC_ACQUIRE);
 			uint32_t lock_i = __atomic_load_n(&gpu_lock_idx, __ATOMIC_ACQUIRE);
-			uint32_t top_sp = GPU_SPEEDS > 1u ? GPU_SPEEDS - 1u : 1u;
-			if (gpu_boot_cap_idx >= 1u && gpu_boot_cap_idx < top_sp) {
-				top_sp = gpu_boot_cap_idx;
-			}
+			uint32_t top_sp = gpu_auto_cap_idx();
 			absolutetime_to_nanoseconds(chk_now, &chk_now_ns);
 			bool r1_hw_now = gpu_r1_hw_busy();
 			bool r1_burst_due = (!gpu_panel_is_dark() && gpu_active_floor_cfg != 0u &&
@@ -4545,7 +4560,7 @@ preempt_thread(__unused void *parameter, __unused wait_result_t result)
 			    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE), p_dark, has_stats);
 			idle_wait_ms = dada_gpu_preempt_r1_watch_ms_w23e(idle_wait_ms, p_dark, !ring_idle(1u),
 			    __atomic_load_n(&gpu_r1_active_since_ns, __ATOMIC_RELAXED), gpu_active_floor_cfg,
-			    __atomic_load_n(&gpu_cur_speed, __ATOMIC_RELAXED), gpu_boot_cap_idx,
+			    __atomic_load_n(&gpu_cur_speed, __ATOMIC_RELAXED), gpu_auto_cap_idx(),
 			    __atomic_load_n(&gpu_lock_idx, __ATOMIC_RELAXED), GPU_SPEEDS);
 
 			poll_streak = 0;
@@ -4946,7 +4961,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 		uint64_t prev_r1_ns = __atomic_exchange_n(&gpu_last_r1_submit_ns, pre_ns, __ATOMIC_ACQ_REL);
 		if (dada_gpu_r1_cold_launch_needed_v70(r, gpu_panel_is_dark(), pre_ns, prev_r1_ns,
 		    gpu_active_floor_cfg, __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE),
-		    gpu_boot_cap_idx, __atomic_load_n(&gpu_lock_idx, __ATOMIC_ACQUIRE), GPU_SPEEDS)) {
+		    gpu_auto_cap_idx(), __atomic_load_n(&gpu_lock_idx, __ATOMIC_ACQUIRE), GPU_SPEEDS)) {
 			__atomic_store_n(&gpu_last_r1_launch_ns, pre_ns, __ATOMIC_RELEASE);
 			r1_launch_now = true;
 		}
@@ -4959,10 +4974,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	    !__atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE) &&
 	    !__atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE)) {
 		uint32_t cur_now = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
-		uint32_t top_sp = GPU_SPEEDS > 1u ? GPU_SPEEDS - 1u : 1u;
-		if (gpu_boot_cap_idx >= 1u && gpu_boot_cap_idx < top_sp) {
-			top_sp = gpu_boot_cap_idx;
-		}
+		uint32_t top_sp = gpu_auto_cap_idx();
 		if (cur_now < top_sp) {
 			(void)gpu_apply_effective_speed_ex(
 			    __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_ACQUIRE), false);
@@ -5154,25 +5166,22 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	uint32_t req_sp = __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_RELAXED);
 	uint32_t min_sp = __atomic_load_n(&gpu_min_idx, __ATOMIC_RELAXED);
 	uint32_t lock_sp = __atomic_load_n(&gpu_lock_idx, __ATOMIC_RELAXED);
+	uint32_t auto_cap = gpu_auto_cap_idx();
 	bool need_wake = dada_gpu_need_preempt_wake(preempt_state, other_busy, slow_seen && !panel_dark,
 	    cur_sp, req_sp, gpu_active_floor_cfg, min_sp, lock_sp);
 	bool emit_wake = dada_gpu_should_emit_preempt_wake(need_wake, preempt_state, other_busy,
-	    mid_hit, heavy_hit, panel_dark, cur_sp, req_sp, gpu_active_floor_cfg, gpu_boot_cap_idx,
+	    mid_hit, heavy_hit, panel_dark, cur_sp, req_sp, gpu_active_floor_cfg, auto_cap,
 	    min_sp, lock_sp, sub_ns, cur_mid_ns, cur_heavy_ns, gpu_active_hold_ms,
 	    gpu_last_preempt_wake_ns, gpu_last_floor_wake_ns);
 	if (!emit_wake && !panel_dark && burst_hit && gpu_active_floor_cfg != 0u && lock_sp == 0u) {
-		uint32_t btop = GPU_SPEEDS > 1u ? GPU_SPEEDS - 1u : 1u;
-		if (gpu_boot_cap_idx >= 1u && gpu_boot_cap_idx < btop) {
-			btop = gpu_boot_cap_idx;
-		}
-		if (cur_sp < btop && (gpu_last_floor_wake_ns == 0ull || sub_ns < gpu_last_floor_wake_ns ||
+		if (cur_sp < auto_cap && (gpu_last_floor_wake_ns == 0ull || sub_ns < gpu_last_floor_wake_ns ||
 		    (sub_ns - gpu_last_floor_wake_ns) >= DADA_WAKE_FLOOR_UP_COALESCE_NS)) {
 			emit_wake = true;
 		}
 	}
 	bool r1_cold_only = false;
 	if (!emit_wake && dada_gpu_r1_cold_wake_needed_w23e(r, panel_dark, r1_armed_now,
-	    gpu_active_floor_cfg, cur_sp, gpu_boot_cap_idx, lock_sp, GPU_SPEEDS, sub_ns,
+	    gpu_active_floor_cfg, cur_sp, auto_cap, lock_sp, GPU_SPEEDS, sub_ns,
 	    gpu_last_floor_wake_ns, DADA_WAKE_FLOOR_UP_COALESCE_NS)) {
 		emit_wake = true;
 		r1_cold_only = true;
@@ -6019,7 +6028,7 @@ gpu_current_active_floor(void)
 	int32_t temp_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? (int32_t)hakios_dada_cpu_soc_temp_dc() : -2730;
 	int32_t gpu_dc = (hakios_dada_cpu_gpu_temp_dc != NULL) ? (int32_t)hakios_dada_cpu_gpu_temp_dc() : -2730;
 	bool v78_en = (hakios_dada_cpu_gpu_therm_v78_enabled != NULL) ? hakios_dada_cpu_gpu_therm_v78_enabled() : true;
-	uint32_t therm_cap = __atomic_load_n(&gpu_therm_cap_idx, __ATOMIC_ACQUIRE);
+	uint32_t therm_cap = gpu_auto_cap_idx();
 	uint64_t now_ns = 0;
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
@@ -6115,8 +6124,7 @@ gpu_apply_effective_speed_ex(uint32_t requested, bool wake_idle_bw)
 	uint32_t min_i = __atomic_load_n(&gpu_min_idx, __ATOMIC_ACQUIRE);
 	uint32_t max_i = __atomic_load_n(&gpu_max_idx, __ATOMIC_ACQUIRE);
 	uint32_t lock_i = __atomic_load_n(&gpu_lock_idx, __ATOMIC_ACQUIRE);
-	uint32_t therm_cap = __atomic_load_n(&gpu_therm_cap_idx, __ATOMIC_ACQUIRE);
-	uint32_t eff_min = dada_gpu_effective_min_v78(min_i, active_floor, therm_cap);
+	uint32_t eff_min = dada_gpu_effective_min_v78(min_i, active_floor, gpu_auto_cap_idx());
 	uint32_t eff = dada_gpu_clamp_speed_index(requested, eff_min, max_i, lock_i, GPU_SPEEDS);
 
 	if (eff == 0 || !core_powered || !gmu_runs) {

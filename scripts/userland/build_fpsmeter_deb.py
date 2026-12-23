@@ -16,9 +16,9 @@ from pathlib import Path
 
 BASE = Path("/root/hakios-nx789j")
 IOS_SDK = BASE / "sdk/iPhoneOS.sdk"
-SRC_M = Path("/mnt/h/nx789j-hakios-ios26/userland/tweak_fpsmeter.m")
-OUT_DIR = BASE / "tmp_test/fpsmeter"
-OUT_DEB = OUT_DIR / "com.redwood.fpsmeter_1.0.0_iphoneos-arm64.deb"
+SRC_M = Path(__file__).resolve().parents[2] / "userland/tweak_fpsmeter.m"
+OUT_DIR = Path(os.environ.get("FPSMETER_OUT_DIR", BASE / "tmp_test/fpsmeter"))
+OUT_DEB = OUT_DIR / "com.redwood.fpsmeter_1.0.1_iphoneos-arm64.deb"
 
 BUILD_ENV = os.environ.copy()
 BUILD_ENV["PATH"] = f"{BASE}/clang-bin:{BASE}/host-bin:/opt/unixnu-linux/bin:" + BUILD_ENV.get("PATH", "")
@@ -127,7 +127,7 @@ def main() -> int:
                 {
                     "cell": "PSGroupCell",
                     "label": "屏幕角标显示",
-                    "footerText": "通过 CADisplayLink 实时监测屏幕刷新率，息屏自动暂停零耗电。修改后立即生效，无需注销桌面。",
+                    "footerText": "FPS 和纯数字统计系统合成后的出帧率，包含屏幕叠层。Hz 显示桌面刷新回调频率。旧内核缺少出帧计数时自动显示 Hz。息屏自动暂停。",
                 },
                 {
                     "cell": "PSSwitchCell",
@@ -157,11 +157,11 @@ def main() -> int:
                 {
                     "cell": "PSLinkListCell",
                     "detail": "PSListItemsController",
-                    "default": 0,
+                    "default": 1,
                     "defaults": "com.redwood.fpsmeter",
                     "key": "format",
                     "label": "显示格式",
-                    "validTitles": ["120 Hz", "120 FPS", "纯数字 (120)"],
+                    "validTitles": ["刷新回调 (Hz)", "合成帧率 (FPS)", "合成帧率 (纯数字)"],
                     "validValues": [0, 1, 2],
                     "PostNotification": "com.redwood.fpsmeter/reload",
                 },
@@ -174,7 +174,7 @@ def main() -> int:
     control_text = (
         "Package: com.redwood.fpsmeter\n"
         "Name: 实时刷新率 (FPSMeter)\n"
-        "Version: 1.0.0\n"
+        "Version: 1.0.1\n"
         "Architecture: iphoneos-arm64\n"
         "Description: 在屏幕角落实时显示刷新率/帧率（原生适配 iOS 26 120Hz，支持在「设置」中切换开关、四角位置与格式，息屏自动零耗电）。\n"
         "Maintainer: NX789J-iOS26\n"

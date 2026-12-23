@@ -12,7 +12,12 @@
 
 ## 一、版本与主分支进展（`main` & 最新 Release: `v76`）
 
-当前主分支（`main`）与最新正式预编译 Release 均为 **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)**（`2026-12-13`）。近期主要更新如下：
+当前主分支（`main`）最新进展已领先最新正式预编译 Release **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)**（`2026-12-13`）。近期主要更新如下：
+
+- **SM8750 SE4 20 MHz GSI DMA + 原厂 Goodix GT9916 THP 触控闭环与 `gpu55-tu41` 性能温控升级（`main`）**：
+  - 触控内核驱动（`hakios_nx789j_touch.c`）接通 SM8750 QUPv3 SE4 + `gpi_dma1` 20 MHz 单次突发全双工 GSI/GPI DMA（单帧 1,990 B 均值 `~0.84 ms`、`errs=0`），实现 `/dev/nx789j-thp` 20 槽环形桥接、原厂 `zte_tpd.ko` 挂起/唤醒两字节事件闭环（`last_wake_ms=66 ms`，息屏 `0.0% CPU`）与 125 Hz 静按零 boost 保活（`redwood_touch_post_stationary`），解决游戏静按掉帧问题；
+  - 新增 `redwood_thpd`（`arm64` + `custom-x18-abi`）通过 Bionic ELF 加载器原生托管本机自备原厂 MR1 `libgdix_tsc.so`/`libgdix_tsa.so`/`libgdix_afeH018AM2900.so`（不入 Git，未部署时零报错自动回落内核协调模式），实测亮屏 `446–449 Hz` 稳态零错帧；
+  - 搭配 `RedwoodMetal_gpu55` + `Turnip gpu41` 与干净 GPU 温控/LLCC 调度基线，真机无风扇实测 **Geekbench 5 Compute `20,326`**（全程 `1100 MHz`，电池峰值 `33°C`）、**Geekbench 7 GPU `18,977`**（达原厂安卓 Vulkan `19,221` 的 **`98.7%`**），`vkQuake` 稳帧且机身明显降温。
 
 - **免 SEP iCloud / AuthKit / `cloudd` 全链路身份对齐（`fd5d0bb`–`9771b89`）**：补齐 GSA `GsService2` / 4-tuple 与 `23G90` Anisette daemon 方法、阻止同步 MID 轮转、修复 2FA `-8004` 推送与 `redwood_anisetted` Jetsam 内存上限、打通 `accountsd` `AAAbsintheSigner` NAC 桥并严格对齐 `*.icloud.com` 与 `cloudd` 下游 ADI/GSA 令牌，实现脱离虚拟机的 iCloud 存储空间、备忘录同步与独立 APNs 推送（详见 [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)）。
 - **HFS+ 原生 FPFS / iCloud 云盘与全量 MTP 文件浏览（`v74–v76`）**：
@@ -34,8 +39,8 @@
 
 | 模块 | 状态 | 说明 |
 | :--- | :---: | :--- |
-| 显示与触控 | 正常 | 1216×2688 @ 120 Hz 单层零拷贝直扫，支持真 0-nit 息屏，GT9916 240 Hz 触控 |
-| GPU（Adreno 830） | 正常 | 最高 1100 MHz，`RedwoodMetal_gpu53`（Metal + OpenGL ES 3.0，GB5 Metal 最高 `~19905`、GB7 GPU `9931`）+ `Turnip gpu32` |
+| 显示与触控 | 正常 | 1216×2688 @ 120 Hz 单层零拷贝直扫，支持真 0-nit 息屏；GT9916 20 MHz SE4 GSI DMA + 原厂 THP 托管（`~449 Hz`）与 125 Hz 静按保活 |
+| GPU（Adreno 830） | 正常 | 最高 1100 MHz，`RedwoodMetal_gpu55` + `Turnip gpu41`（Metal + OpenGL ES 3.0，GB5 Compute **`20,326`**、GB7 GPU **`18,977`** 达原厂安卓 98.7%） |
 | 硬件视频编解码 | 正常 | Iris VPU v3.5 系统级 `libredwood-vt.dylib`，支持 H.264/HEVC 4K 及 10-bit P010/HLG |
 | CPU 与温控风扇 | 正常 | Oryon 3 档策略（`hw.nx789j_cpu_profile`），Geekbench 5 实测 2071 / 7375，支持主动风扇温控 |
 | 5G/LTE 基带与通话 | 正常 | 5G/LTE 数据、VoLTE 通话、短信、独立听筒与 `AMIC3` 主麦，`LUN 5` 永久只读 |

@@ -176,6 +176,17 @@ redwood_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 	touch_post(type, finger, x, y, true);
 }
 
+void
+redwood_touch_post_stationary(uint32_t finger, uint32_t x, uint32_t y)
+{
+	/*
+	 * Stationary-hold HID keepalive: enqueues a MOVE sample so backboardd/UIKit
+	 * keeps 120 Hz frame pacing alive while a finger is held still, without
+	 * renewing redwood_touch_last or triggering CPU/GPU touch boost windows.
+	 */
+	touch_post(REDWOOD_TOUCH_MOVE, finger, x, y, false);
+}
+
 static int
 touch_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {

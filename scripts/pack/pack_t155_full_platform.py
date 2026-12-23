@@ -950,6 +950,12 @@ for req in \
   "$SYNC/userland/init.c" \
   "$SYNC/userland/hotd.c" \
   "$SYNC/userland/com.redwood.cam3ad.plist" \
+  "$SYNC/patches/xnu-12377/added/bsd/sys/nx789j_thp.h" \
+  "$SYNC/userland/com.redwood.thpd.plist" \
+  "$SYNC/userland/redwood_thpd/redwood_thpd.c" \
+  "$SYNC/userland/redwood_thpd/thp_bionic_shims.c" \
+  "$SYNC/userland/redwood_thpd/thp_bionic_shims.h" \
+  "$SYNC/userland/redwood_thpd/redwood_thpd.entitlements" \
   "$SYNC/userland/cam3ad/cam3ad_main.c" \
   "$SYNC/userland/cam3ad/cam3ad_m2_cdm.c" \
   "$SYNC/userland/cam3ad/cam3ad_udc_dehaze.c" \
@@ -1070,6 +1076,21 @@ grep -qa "libmfnr_network.so" "$BIN_OUT/cam3ad"
 grep -qa "custom-x18-abi" "$BIN_OUT/cam3ad"
 test "$(grep -ca "ltm203_ipe_v2" "$BIN_OUT/cam3ad" || true)" -eq 0
 echo "  [2/9] cam3ad (15-TU arm64 M0+M3+M4+UDC+x18-abi ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
+
+# 2.2c 4-TU arm64 redwood_thpd (stock Goodix GT9916 THP daemon over 20 MHz SE4 GSI /dev/nx789j-thp)
+xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
+  -std=c11 -O2 -Wall -Wextra -Werror \
+  -I"$SYS_INC" -I"$USR/cam3ad" -I"$USR/redwood_thpd" \
+  "$USR/redwood_thpd/redwood_thpd.c" \
+  "$USR/redwood_thpd/thp_bionic_shims.c" \
+  "$USR/cam3ad/bionic_elf.c" \
+  "$USR/cam3ad/bionic_shims.c" \
+  -lm -lz -lpthread -o "$BIN_OUT/redwood_thpd"
+"$CODESIGN" -f -s - --entitlements "$USR/redwood_thpd/redwood_thpd.entitlements" "$BIN_OUT/redwood_thpd"
+"$CODESIGN" -v "$BIN_OUT/redwood_thpd"
+file "$BIN_OUT/redwood_thpd" | grep -q "64-bit arm64 executable"
+grep -qa "custom-x18-abi" "$BIN_OUT/redwood_thpd"
+echo "  [2c/9] redwood_thpd (4-TU arm64 stock Goodix THP + x18-abi) OK ($(stat -c%s "$BIN_OUT/redwood_thpd") B)"
 
 # 2.3 10-TU arm64e libredwood-torch26.dylib (N4+V3+M3+#352+#358+#372+#374+#803 Iris VDEC)
 printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture_stub.c"
@@ -1682,6 +1703,9 @@ print(f"  com.redwood.hotd.plist patched OK (ProcessType={{rep['process_type']}}
 PYHOTD
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
+install -m 0755 "$BIN_OUT/redwood_thpd" "$STAGE/bin/redwood_thpd"
+"$CODESIGN" -v "$STAGE/bin/redwood_thpd"
+install -m 0644 "$USR/com.redwood.thpd.plist" "$STAGE/LaunchDaemons/com.redwood.thpd.plist"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
 install -m 0755 "$BIN_OUT/libredwood-vt.dylib" "$STAGE/lib/libredwood-vt.dylib"
 mkdir -p "$STAGE/videodecoders" "$STAGE/videoencoders" "$STAGE/vision"
@@ -2441,6 +2465,8 @@ test -L "$STAGE/videoencoders/HEVCH9.videoencoder"
 "$CODESIGN" -v "$STAGE/bin/redwood_anisetted"
 "$CODESIGN" -v "$STAGE/bin/redwood_mtpd"
 test -s "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
+"$CODESIGN" -v "$STAGE/bin/redwood_thpd"
+test -s "$STAGE/LaunchDaemons/com.redwood.thpd.plist"
 "$CODESIGN" -v "$STAGE/bin/redwood-metal-primer"
 test -s "$STAGE/LaunchDaemons/com.redwood.metal-primer.plist"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
@@ -2483,6 +2509,9 @@ assert cm_pl["KeepAlive"]["PathState"]["/private/var/hakios_clash/redwood_clashm
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140
+assert v53["Daemon"]["Override"]["com.redwood.thpd"]["ActiveSoftMemoryLimit"] == 256
+assert v53["Daemon"]["Override"]["com.redwood.thpd"]["InactiveHardMemoryLimit"] == 256
+assert v53["Daemon"]["Override"]["com.redwood.thpd"]["JetsamPriority"] == 150
 assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["InactiveHardMemoryLimit"] == 160
 assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["ActiveSoftMemoryLimit"] == 200
 assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["JetsamPriority"] == 140
@@ -2712,6 +2741,8 @@ meta = {{
     "cam3ad_sha": sha(stage / "bin/cam3ad"),
     "cam3ad_bytes": (stage / "bin/cam3ad").stat().st_size,
     "cam3ad_plist_sha": sha(stage / "LaunchDaemons/com.redwood.cam3ad.plist"),
+    "redwood_thpd_sha": sha(stage / "bin/redwood_thpd"),
+    "redwood_thpd_bytes": (stage / "bin/redwood_thpd").stat().st_size,
     "torch26_sha": sha(stage / "lib/libredwood-torch26.dylib"),
     "torch26_bytes": (stage / "lib/libredwood-torch26.dylib").stat().st_size,
     "vt_dylib_sha": sha(stage / "lib/libredwood-vt.dylib"),
@@ -2997,6 +3028,8 @@ def main(argv: list[str] | None = None) -> int:
         "cam3ad_sha": rmeta["cam3ad_sha"],
         "cam3ad_bytes": rmeta["cam3ad_bytes"],
         "cam3ad_plist_sha": rmeta["cam3ad_plist_sha"],
+        "redwood_thpd_sha": rmeta.get("redwood_thpd_sha", ""),
+        "redwood_thpd_bytes": rmeta.get("redwood_thpd_bytes", 0),
         "torch26_sha": rmeta["torch26_sha"],
         "torch26_bytes": rmeta["torch26_bytes"],
         "vt_dylib_sha": rmeta.get("vt_dylib_sha", ""),

@@ -135,6 +135,7 @@ void redwood_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t 
 void redwood_gpu_report(const char *why);
 bool redwood_gpu_recover(void);
 void redwood_gpu_stop(void);
+void redwood_touch_post_stationary(uint32_t finger, uint32_t x, uint32_t y);
 #endif
 
 #endif /* _SYS_REDWOOD_INPUT_H_ */

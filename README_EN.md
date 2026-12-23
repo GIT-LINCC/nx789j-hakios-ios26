@@ -12,7 +12,12 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 ## 1. Status & Main Branch Progress (`main` & Latest Release: `v76`)
 
-Both `main` and the latest published pre-built Release are now at **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** (`2026-12-13`). Recent highlights:
+`main` now includes verified GPU/thermal and stock Goodix THP touch upgrades ahead of the latest pre-built Release **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** (`2026-12-13`). Recent highlights:
+
+- **SM8750 SE4 20 MHz GSI DMA + Stock Goodix GT9916 THP Stack & `gpu55-tu41` Thermal/Perf Upgrade (`main`)**:
+  - Upgraded `hakios_nx789j_touch.c` with SM8750 QUPv3 SE4 + `gpi_dma1` 20 MHz single-burst full-duplex GSI/GPI DMA (`~0.84 ms` per 1,990 B frame, `errs=0`), `/dev/nx789j-thp` 20-slot ring bridge, stock `zte_tpd.ko` 2-byte suspend/resume events (`66 ms` wake, `0.0% CPU` asleep), and 125 Hz zero-boost stationary-hold HID keepalive (`redwood_touch_post_stationary`) fixing game hold-still frame drops.
+  - Added `redwood_thpd` (`arm64` + `custom-x18-abi`) hosting user-staged stock MR1 `libgdix_tsc.so`/`libgdix_tsa.so`/`libgdix_afeH018AM2900.so` natively via Bionic ELF loader (no proprietary binaries committed; exits cleanly to kernel coordinate mode when absent), sustaining `446–449 Hz` raw THP streaming on device.
+  - Paired with `RedwoodMetal_gpu55` + `Turnip gpu41` and clean GPU thermal/LLCC scheduling: passive-cooled on-device **Geekbench 5 Compute `20,326`** (locked `1100 MHz`, `33°C` battery peak) and **Geekbench 7 GPU `18,977`** (**`98.7%`** of stock Android Vulkan `19,221`), with steady `vkQuake` frame pacing and notably cooler thermals.
 
 - **Full Non-SEP iCloud / AuthKit / `cloudd` Identity Alignment (`fd5d0bb`–`9771b89`)**: Aligned GSA `GsService2` / 4-tuple headers and missing `23G90` Anisette daemon methods, stopped sync MID rotation, fixed 2FA `-8004` push and `redwood_anisetted` Jetsam limits, enabled the `accountsd` `AAAbsintheSigner` NAC bridge, and aligned downstream `*.icloud.com` + `cloudd` ADI/GSA tokens for standalone iCloud Storage, Notes sync, and APNs push without a macOS VM (see [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)).
 - **Native HFS+ FPFS / iCloud Drive & Full MTP Root (`v74–v76`)**:
@@ -34,8 +39,8 @@ Both `main` and the latest published pre-built Release are now at **[`v76`](http
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
-| Display & Touch | Working | 1216×2688 @ 120 Hz single-layer zero-copy DPU scanout, true 0-nit OLED sleep, GT9916 240 Hz touch |
-| GPU (Adreno 830) | Working | Up to 1100 MHz, `RedwoodMetal_gpu53` (Metal + OpenGL ES 3.0, GB5 Metal up to `~19905`, GB7 GPU `9931`) + `Turnip gpu32` |
+| Display & Touch | Working | 1216×2688 @ 120 Hz single-layer zero-copy DPU scanout, true 0-nit OLED sleep, GT9916 20 MHz SE4 GSI DMA + stock THP (`~449 Hz`) & 125 Hz stationary keepalive |
+| GPU (Adreno 830) | Working | Up to 1100 MHz, `RedwoodMetal_gpu55` + `Turnip gpu41` (Metal + OpenGL ES 3.0, GB5 Compute **`20,326`**, GB7 GPU **`18,977`** = 98.7% of stock Android) |
 | Hardware Video Codec | Working | System-wide Iris VPU v3.5 `libredwood-vt.dylib` (H.264/HEVC 4K and 10-bit P010/HLG) |
 | CPU & Cooling Fan | Working | 3 Oryon profiles (`hw.nx789j_cpu_profile`), Geekbench 5 2071 / 7375, PWM fan thermal control |
 | 5G/LTE Baseband & Calls | Working | 5G/LTE data, VoLTE calls, SMS, earpiece + `AMIC3` voice mic; `LUN 5` permanently read-only |
