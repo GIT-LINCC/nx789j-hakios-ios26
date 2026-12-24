@@ -57,6 +57,39 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 | Jailbreak & USB Debug | Working | `/var/jb` rootless jailbreak (Procursus / Sileo / OpenSSH), Dual-CDC console + `hotd` high-speed USB/SSH tunnel |
 | Known Limits | Limited | No Face ID / Touch ID or iCloud ADP (no Apple SEP), no Apple Intelligence (no ANE), shoulder triggers/RGB deferred |
 
+### Verified Firmware Baseline, Variant Compatibility & Issue Reporting
+
+> **Verified Baseline**: Pre-built Releases (`boot.img` / `vendor_boot.img`) and the status table above have been fully verified only on the development unit baseline below:
+> - **Device & Hardware**: `NX789J` (RedMagic 10 Pro, board rev `NX789J_V1AMB`, `16 GB` RAM, global 7050 mAh architecture)
+> - **Stock Android Base**: `RedMagicOS 10.0.10MR1_NX789J_EEA` (**Android 15**, security patch `2026-04-05`, A/B firmware slots aligned)
+
+**Why can other `NX789J` units (10 Pro+, CN ROM, 12/24 GB RAM, or Android 16) hit touch / fan / Bluetooth issues?**
+- While RedMagic 10 Pro and 10 Pro+ share the same core touch (Goodix GT9916), cooling fan, and Bluetooth/Wi-Fi hardware family, this dual-boot setup only replaces Slot A's `boot_a` and `vendor_boot_a`. The device's existing `xbl_a`/`tz_a`/`aop_a`/`devcfg_a`/`qupfw_a`/`bluetooth_a/b`/`modem` stay on the stock firmware, and the pre-built `boot.img` bundles vendor UEFI DXE drivers extracted from the Android 15 EEA unit above with a `16 GB` `MemoryMap`.
+- Consequently, **RedMagic 10 Pro+ (especially 24 GB / 120W)**, **12 GB variants**, **different CN ROM builds**, **Android 16 (RedMagicOS 11)**, or units with out-of-sync A/B slots may hit touch, fan, or Bluetooth failures (or fail-closed SPMI safety locks) due to differences in SPMI channel ownership, `cmd-db`/`qupfw`, Bluetooth firmware naming, or DDR layout.
+- **Safety Guidance (Do NOT wipe Android or cross-flash old firmware)**:
+  - You do **not** need to wipe Android data or downgrade your stock OS to use dual-boot;
+  - **NEVER** flash older `xbl_a`/`tz_a`/`aop_a` firmware partitions onto Slot A alone — Qualcomm Anti-Rollback (ARB) fuses can hard-brick the device into EDL 9008 or break Slot B Android TEE/Keymaster keys;
+  - On another **Android 15 (RedMagicOS 10)** build (different region/minor OTA), you can first rebuild `boot.img` using vendor `.efi` drivers extracted from your own stock `uefi` partition via `scripts/uefi/extract-uefi-drivers.py` (Section 6).
+
+**Help Us Add Dynamic Multi-Variant Support (Submit an Issue)**:
+- Our goal is **dynamic code-level compatibility** (`12/16/24 GB` dynamic `MemoryMap`, adaptive SPMI / Bluetooth firmware / touch probing) so every `NX789J` firmware and RAM tier works without touching stock Android or user data. Just 1–2 complete boot logs from **10 Pro+ / CN / 12 GB or 24 GB / Android 16 (RedMagicOS 11)** units (showing where `nxtouch:`, `rm-fan:`, and `bt:` stop) are enough to implement targeted compatibility fixes.
+- Please open an issue at **[GitHub Issues](https://github.com/GIT-LINCC/nx789j-hakios-ios26/issues)** using the format below (**redact IMEIs/serials and NEVER upload `LUN 5` / `modemst` dumps**):
+  - **Title Format**: `[Compat] <Model & RAM> <Android/RedMagicOS Build> - <Affected Subsystems>`  
+    Example: `[Compat] 10 Pro+ 24GB RedMagicOS11(Android 16) - Touch/Fan/Bluetooth broken`
+  - **Required Information**:
+    1. **Android Firmware & Hardware Info** (run in Android `_b` and paste full output):
+       ```bash
+       adb shell "getprop ro.product.model; getprop ro.product.name; getprop ro.build.display.id; getprop ro.build.version.release; getprop ro.boot.hardware.revision; getprop ro.boot.slot_suffix; head -n 1 /proc/meminfo"
+       ```
+    2. **Flashed Build & Symptoms**: Release tag (e.g. `v76`) or commit hash, whether you rebuilt `boot.img` from your own stock `uefi`, and a list of what works vs. what fails.
+    3. **iOS Console CDC Boot Log (Most Important)**: Capture the full boot log over the console USB CDC serial port (the non-`hotd` CDC port, e.g. `COM6` on Windows, `115200 8N1`), keeping lines with `hakios:`, `nxtouch:`, `rm-fan:`, `bt:`, `wifi:`, and `mem`. If `hotd` connects, also include:
+       ```bash
+       python scripts/host/hot.py sysctl hw.nx789j_touch_power
+       python scripts/host/hot.py sysctl hw.nx789j_fan_stats
+       python scripts/host/hot.py sysctl hw.nx789j_bt_stats
+       ```
+    4. **(Optional, for DDR / Hardware Topology Checks)**: Redacted DDR regions from Android `/proc/iomem` or `sgdisk --info=13 /dev/block/sda`.
+
 ---
 
 ## 3. Repository Structure & Upstream Baselines

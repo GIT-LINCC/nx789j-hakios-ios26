@@ -57,6 +57,39 @@
 | 越狱与 USB 调试 | 正常 | `/var/jb` 无根越狱（Procursus / Sileo / OpenSSH），Dual-CDC 串口 + `hotd` 高速 USB 通道与 SSH 隧道 |
 | 受限项 | 受限 | 不支持 Face ID / Touch ID、iCloud 高级数据保护（缺 SEP）、Apple Intelligence（无 ANE）、肩键与 RGB 灯效 |
 
+### 已验证底包基线、多版本兼容性与适配 Issue 提交指南
+
+> **当前已验证基线**：本仓库预编译 Release（`boot.img` / `vendor_boot.img`）及上表全部外设状态仅在以下开发机基线上完成全量真机验证：
+> - **机型与硬件**：`NX789J`（红魔 10 Pro，主板版本 `NX789J_V1AMB`，`16 GB` 内存，国际版 7050 mAh 架构）
+> - **原厂安卓底包**：`RedMagicOS 10.0.10MR1_NX789J_EEA`（**Android 15**，安全补丁 `2026-04-05`，A/B 槽底层固件一致）
+
+**为什么同为 `NX789J`（如红魔 10 Pro+、国行或其他系统版本）仍可能出现触摸 / 风扇 / 蓝牙异常？**
+- 虽然红魔 10 Pro 与 10 Pro+ 的触控（GT9916）、散热风扇与蓝牙/Wi-Fi 硬件高度同源，但本双系统方案只替换 Slot A 的 `boot_a` 与 `vendor_boot_a`，手机原本的 `xbl_a`/`tz_a`/`aop_a`/`devcfg_a`/`qupfw_a`/`bluetooth_a/b`/`modem` 仍沿用原厂底包；同时预编译 `boot.img` 内嵌的是从上述 Android 15 EEA 开发机提取的原厂 UEFI DXE 驱动，UEFI `MemoryMap` 也按 `16 GB` 内存实测编写。
+- 因此在 **红魔 10 Pro+（尤其是 24 GB / 120W）**、**12 GB 版本**、**国行不同版本底包**、**Android 16（RedMagicOS 11）** 或 **A/B 槽底层固件不同步** 的设备上，可能因 SPMI 通道归属权、`cmd-db`/`qupfw`、蓝牙固件命名或内存布局差异触发触控/风扇/蓝牙异常或驱动自锁保护。
+- **重要避坑原则（切勿洗机或强刷旧底包）**：
+  - 本方案主打无损双系统，**不要求也不建议**清除原厂安卓数据去降级/换区刷底包；
+  - **严禁**仅向 Slot A 单独强刷旧版 `xbl_a`/`tz_a`/`aop_a` 等底层固件分区（高通防回滚熔丝 ARB 可能导致直接进 9008 变砖，或损坏 Slot B 安卓的 TEE/Keymaster 密钥）；
+  - 若同为 **Android 15（RedMagicOS 10）** 仅地区/小版本不同，可按第六节用 `scripts/uefi/extract-uefi-drivers.py` 从本机原厂 `uefi` 分区提取驱动重编匹配本机的 `boot.img`。
+
+**欢迎提交适配 Issue（协助实现多底包/多规格代码级动态兼容）**：
+- 本项目的中期目标是**通过代码动态兼容实现“不碰原厂安卓和用户数据、各版本底包通吃”**：只要收集到 1–2 份 **10 Pro+ / 国行 / 12 GB 或 24 GB / Android 16（RedMagicOS 11）** 用户的完整日志（定位 `nxtouch:`、`rm-fan:`、`bt:` 具体卡在哪一步），即可针对性将硬编码改为动态探测与兼容分支（如 `12/16/24 GB` 动态 `MemoryMap`、不同底包的 SPMI/蓝牙固件/触控探测）。
+- 如你在非基线版本上遇到上述问题，欢迎前往 **[GitHub Issues](https://github.com/GIT-LINCC/nx789j-hakios-ios26/issues)** 提交报告（请先脱敏，**切勿上传 IMEI、设备序列号或 `LUN 5` / `modemst` 分区**）：
+  - **标题格式**：`[Compat] <机型与内存> <安卓/RedMagicOS 版本> - <异常现象>`  
+    示例：`[Compat] 10 Pro+ 24GB RedMagicOS11(Android 16) - 触摸/风扇/蓝牙异常`
+  - **必附内容**：
+    1. **安卓侧底包与硬件信息**（在 Android `_b` 执行并粘贴完整输出）：
+       ```bash
+       adb shell "getprop ro.product.model; getprop ro.product.name; getprop ro.build.display.id; getprop ro.build.version.release; getprop ro.boot.hardware.revision; getprop ro.boot.slot_suffix; head -n 1 /proc/meminfo"
+       ```
+    2. **刷入信息与现象**：使用的 Release 版本（如 `v76`）或源码 commit、是否用本机 `uefi` 重编过 `boot.img`，以及逐项说明哪些外设正常、哪些异常。
+    3. **iOS 侧控制台串口开机日志（最关键）**：开机连电脑后捕获控制台 CDC 串口（Windows 中除 `hotd` 外的另一路 CDC 串口，如 `COM6`，`115200 8N1`）的完整开机输出，重点保留包含 `hakios:`、`nxtouch:`、`rm-fan:`、`bt:`、`wifi:`、`mem` 的日志；若已能连上 `hotd`，请一并附上：
+       ```bash
+       python scripts/host/hot.py sysctl hw.nx789j_touch_power
+       python scripts/host/hot.py sysctl hw.nx789j_fan_stats
+       python scripts/host/hot.py sysctl hw.nx789j_bt_stats
+       ```
+    4. **（可选，用于内存与硬件拓扑差异排查）**：在 Android Root 下导出脱敏后的 `/proc/iomem`（DDR 内存段信息）或 `sgdisk --info=13 /dev/block/sda` 输出。
+
 ---
 
 ## 三、仓库结构与上游基线
