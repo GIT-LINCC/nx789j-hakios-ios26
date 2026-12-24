@@ -14,6 +14,10 @@
 
 最新正式预编译 Release 为 **[`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)**（`2026-12-24`，同步包含 `main` 全部最新已验证改动）。近期主要更新如下：
 
+- **第三方 App Store 应用原厂运行环境对齐（`v77`）**：
+  - 在内核层针对 App Store 签名第三方应用补齐原厂 iOS 沙盒与系统环境一致性，显著改善金融/商业等对运行环境敏感类应用的兼容性与误报抑制；
+  - 全程零 dylib 注入、不修改任何第三方 App 本体，不影响系统服务、SSH/Sileo 越狱环境及 GPU/相机等硬件加速能力。
+
 - **Wi-Fi 秒级开关/扫描、全量系统开关加固与后台异常功耗治理（`v77`）**：
   - 修复 iOS 26.6.2（`23G90`）`SCAN_TYPE_CACHED` 异步扫描路径导致 `wifid` 命令队列 30 s 死锁、单信道/定向扫描污染缓存、关 Wi-Fi 残留幽灵 BSS 与 DHCP 后 10–15 s 扫不到周边网络的问题；优化 `ath12k` 主动驻留（`dwell_time_active=30`）、移除 11D 阻塞并扩容 `MAX_BSS=96`，加入设置页空闲 `1.5 s` 防空转节流；真机实测控制中心（`~2.9 s`）与设置页（`1.1–2.7 s`）反复硬开关均可秒连且完整弹出周边网络列表；
   - 同步加固全量系统开关状态机（蜂窝 IPA 拥塞复位与 QMUX `STOP_NET` 幂等清理、定位 GNSS 进程重启探测、手电筒/显示背光/马达边界保护、散热风扇原子堵转锁存清除与 CC 并发防抖），连续运行 7 小时后真机逐项验证 Wi-Fi、蓝牙、飞行模式、蜂窝数据、定位、手电筒、散热风扇与亮度条全部正常响应；
@@ -152,7 +156,7 @@
 
 | Release 文件名 | 大小 | 用途 |
 | :--- | :---: | :--- |
-| `v77-boot-images.zip` | `51.49 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v77` 启动镜像，`7c86315f...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `v77-boot-images.zip` | `51.50 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v77` 启动镜像，`3f65d50b...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与旧版一致，升级无需重刷） |
 | `SHA256SUMS.txt` | `< 1 KiB` | 上述全部 Release 文件的 SHA-256 校验清单 |
 

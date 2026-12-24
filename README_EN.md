@@ -14,6 +14,10 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 The latest pre-built Release is **[`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)** (`2026-12-24`), including all verified upgrades on `main`. Recent highlights:
 
+- **Stock iOS App Store Environment Parity (`v77`)**:
+  - Improved kernel-level stock iOS sandbox and runtime environment parity strictly for App Store–signed third-party apps, resolving false-positive environment warnings on security-sensitive commercial and financial apps;
+  - Strictly zero dylib injection and zero modification to third-party app binaries, leaving system services, SSH/Sileo, and GPU/camera hardware acceleration unaffected.
+
 - **Instant Wi-Fi Toggle/Scan, Full System-Switch Hardening & Background CPUMON Thermal Guard (`v77`)**:
   - Fixed the iOS 26.6.2 (`23G90`) `SCAN_TYPE_CACHED` async scan path that deadlocked `wifid` for 30 s, along with single-channel/directed scan cache poisoning, stale BSS ghosts after `POWER=0`, and the 10–15 s post-DHCP scan blind window; tuned `ath12k` (`dwell_time_active=30`, 11D stall disabled, `MAX_BSS=96`) and added `1.5 s` Settings-idle anti-spin pacing. Verified on device across repeated Control Center (`~2.9 s`) and Settings (`1.1–2.7 s`) hard toggles with immediate full neighbor lists.
   - Hardened all remaining system switch paths (cellular IPA congestion reset + idempotent QMUX `STOP_NET` cleanup, GNSS demand-PID restart detection, torch/display/haptics guards, and atomic cooling-fan stall-latch reset + CC debounce) and live-verified all 8 switch families (Wi-Fi, Bluetooth, Airplane Mode, Cellular Data, Location, Torch, Cooling Fan, Brightness) after 7 hours of continuous uptime.
@@ -152,7 +156,7 @@ Download all assets from **[Releases (`v77`)](https://github.com/GIT-LINCC/nx789
 
 | Asset | Size | Purpose |
 | :--- | :---: | :--- |
-| `v77-boot-images.zip` | `51.49 MiB` | Contains `boot.img` (UEFI, `8cef9672...`), `vendor_boot.img` (`v77` boot image, `7c86315f...`), and `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `v77-boot-images.zip` | `51.50 MiB` | Contains `boot.img` (UEFI, `8cef9672...`), `vendor_boot.img` (`v77` boot image, `3f65d50b...`), and `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK font bundle (flashed at `unixnu @ 20 GiB`, unchanged from previous releases) |
 | `SHA256SUMS.txt` | `< 1 KiB` | Complete SHA-256 manifest for the Release assets above |
 
