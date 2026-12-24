@@ -301,7 +301,7 @@ static inline void delay_for_interval(uint32_t v, uint64_t s) { __atomic_fetch_a
 #endif
 """,
     "kern/kalloc.h": "#ifndef _W53_KALLOC_H_\n#define _W53_KALLOC_H_\n#include <stdlib.h>\n#define Z_WAITOK 0\n#define Z_ZERO 1\nstatic inline void *kalloc_data(size_t n, int f) { return (f & Z_ZERO) ? calloc(1, n) : malloc(n); }\nstatic inline void kfree_data(void *p, size_t n) { (void)n; free(p); }\n#endif\n",
-    "kern/locks.h": "#ifndef _W53_LOCKS_H_\n#define _W53_LOCKS_H_\n#endif\n",
+    "kern/locks.h": "#ifndef _W53_LOCKS_H_\n#define _W53_LOCKS_H_\n#include <pthread.h>\ntypedef int lck_grp_t;\ntypedef pthread_mutex_t lck_mtx_t;\n#define LCK_GRP_DECLARE(var, name) lck_grp_t var __attribute__((unused)) = 0\n#define LCK_MTX_DECLARE(var, grp)  lck_mtx_t var = PTHREAD_MUTEX_INITIALIZER\nstatic inline void lck_mtx_lock(lck_mtx_t *m) { pthread_mutex_lock(m); }\nstatic inline void lck_mtx_unlock(lck_mtx_t *m) { pthread_mutex_unlock(m); }\n#endif\n",
     "libkern/libkern.h": "#ifndef _W53_LIBKERN_H_\n#define _W53_LIBKERN_H_\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <string.h>\n#include <stdio.h>\nstatic inline int memset_s(void *s, size_t smax, int c, size_t n) { if (!s || n > smax) return 22; memset(s, c, n); return 0; }\n#endif\n",
     "mach/mach_types.h": "#ifndef _W53_MACH_H_\n#define _W53_MACH_H_\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\ntypedef uint64_t user_addr_t;\n#define USER_ADDR_NULL 0ULL\n#ifndef __unused\n#define __unused __attribute__((unused))\n#endif\n#ifndef __printflike\n#define __printflike(a,b)\n#endif\n#endif\n",
     "pexpert/pexpert.h": "#ifndef _W53_PEXPERT_H_\n#define _W53_PEXPERT_H_\n#include <stdbool.h>\n#include <stddef.h>\nstatic inline bool PE_parse_boot_argn(const char *n, void *p, size_t s) { (void)n; (void)p; (void)s; return false; }\n#endif\n",
@@ -380,7 +380,7 @@ enum { REDWOOD_STA_OPEN, REDWOOD_STA_WPA2_PSK };
 struct redwood_sta_channel { uint16_t frequency; uint8_t flags; };
 struct redwood_sta_bss { uint8_t bssid[6], ssid_length, ssid[32]; uint16_t frequency, beacon_interval, capability, elements_length; int8_t rssi; uint32_t age_ms; uint8_t elements[384]; };
 struct redwood_sta_state { int phase; struct redwood_sta_bss bss; };
-struct redwood_sta_scan { uint8_t ssid_length, ssid[32]; bool passive, skip_air; };
+struct redwood_sta_scan { uint8_t ssid_length, ssid[32]; bool passive, skip_air; unsigned frequency_count; uint16_t frequencies[64]; };
 struct redwood_sta_join { uint8_t bssid[6], ssid_length, ssid[32]; int security; uint8_t passphrase_length, passphrase[64], pmk[32]; };
 struct redwood_sta_ops {
 	uint8_t address[6];
@@ -389,11 +389,14 @@ struct redwood_sta_ops {
 	int (*join)(const struct redwood_sta_join *); int (*leave)(void);
 	void (*state)(struct redwood_sta_state *);
 	unsigned (*channels)(struct redwood_sta_channel *, unsigned);
+	void (*clear_scan_cache)(void);
 };
 extern void redwood_sta_attach(const struct redwood_sta_ops *ops);
 extern void redwood_sta_refresh_heard(void);
 extern void redwood_sta_lost(int err);
 extern bool redwood_sta_busy(void);
+extern bool redwood_sta_has_urgent_work(void);
+extern void redwood_sta_clear_scan_cache(void);
 #endif
 """,
 }

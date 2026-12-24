@@ -1582,7 +1582,8 @@ qmux_wds_handle_modem_sdu(struct hakios_bb_qmux *q, uint32_t slot,
 		if (w->stop_pending != 0U && w->stop_txn == txn) {
 			w->stop_pending = 0U;
 		}
-		if (res == 0U) {
+		/* Wave-56: treat QMI_ERR_NO_EFFECT (0x001A) / INVALID_HANDLE (0x0009) as stopped so w->up & IPv6 DAD cache never go stale. */
+		if (res == 0U || (res == 1U && (err == 0x001AU || err == 0x0009U))) {
 			w->up = 0U;
 			w->mtu = 0U;
 			qmux_wds_reconcile(q, st);

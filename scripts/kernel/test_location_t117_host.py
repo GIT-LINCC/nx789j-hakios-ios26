@@ -87,6 +87,9 @@ def check_gate1_static_and_lf() -> None:
     assert "native_seen" in nocmt, "Missing native locationd heading yield guard"
     assert "CLOCK_UPTIME_RAW" in nocmt, "Throttle must use monotonic CLOCK_UPTIME_RAW, not wall-clock"
     assert "objc_storeWeak" in nocmt and "objc_loadWeakRetained" in nocmt, "Must use ObjC weak refs to prevent UAF"
+    assert "com.apple.locationd/Prefs" in nocmt, "Missing runtime Settings Location Services toggle notify watcher"
+    assert "CFNotificationCenterAddObserver" in nocmt, "Missing Darwin notify observer for runtime toggle"
+    assert "rw_loc_demand_for_enabled" in nocmt, "Missing pure demand state helper"
     print(f"  PASS: {len(owned)} owned files pure LF (CR=0), zero forbidden hardware/baseband touches")
 
 
@@ -520,7 +523,13 @@ int main(void) {
         assert(last_ms == 1000u);
     }
 
-    printf("  PASS: all 14 ASan+UBSan compass/WMM/hard-iron/concurrency/ABI unit test groups PASSED\n");
+    /* 15. Wave-56 runtime Location Services toggle demand state */
+    assert(rw_loc_demand_for_enabled(1, 420u) == (RW_LOC_DEMAND_PID_TAG | 420ULL));
+    assert(rw_loc_demand_for_enabled(-1, 420u) == (RW_LOC_DEMAND_PID_TAG | 420ULL));
+    assert(rw_loc_demand_for_enabled(0, 420u) == 0ULL);
+    assert(rw_loc_demand_for_enabled(1, 0u) == 0ULL);
+
+    printf("  PASS: all 15 ASan+UBSan compass/WMM/hard-iron/concurrency/ABI/toggle unit test groups PASSED\n");
     return 0;
 }
 '''

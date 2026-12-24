@@ -363,13 +363,15 @@ rw_fan_next_toggle_mode(rw_fan_mode_t current, rw_fan_mode_t last_on_mode)
 }
 
 /*
- * Translate a mode into safe sysctl write order for redwood_rm_fan.c:
+ * Translate a mode into glitch-free sysctl write order for redwood_rm_fan.c:
+ * Always write the non-zero target FIRST so Auto <-> Manual transitions never pass through
+ * a transient (auto=0, duty=0) state that would trigger immediate_stop + 500 ms thrash holdoff:
  *   - OFF:   auto=0 first, then duty=0 (duty_first=false)
- *   - QUIET: duty=0 first, then auto=1 (duty_first=true, clears manual override first!)
- *   - PERF:  duty=0 first, then auto=2 (duty_first=true, Smart Auto thermal curve)
- *   - LOW:   auto=0 first, then duty=45 (duty_first=false, manual constant)
- *   - MID:   auto=0 first, then duty=75 (duty_first=false, manual constant)
- *   - MAX:   auto=0 first, then duty=100 (duty_first=false, manual constant)
+ *   - QUIET: auto=1 first, then duty=0 (duty_first=false; manual stays active until duty=0)
+ *   - PERF:  auto=2 first, then duty=0 (duty_first=false; Smart Auto thermal curve)
+ *   - LOW:   duty=45 first, then auto=0 (duty_first=true; manual overrides auto seamlessly)
+ *   - MID:   duty=75 first, then auto=0 (duty_first=true; manual overrides auto seamlessly)
+ *   - MAX:   duty=100 first, then auto=0 (duty_first=true; manual overrides auto seamlessly)
  */
 static inline bool
 rw_fan_mode_to_sysctls(rw_fan_mode_t mode, int *auto_out, int *duty_out, bool *duty_first_out)
@@ -386,27 +388,27 @@ rw_fan_mode_to_sysctls(rw_fan_mode_t mode, int *auto_out, int *duty_out, bool *d
 	case RW_FAN_MODE_QUIET:
 		*auto_out = 1;
 		*duty_out = 0;
-		*duty_first_out = true;
+		*duty_first_out = false;
 		return true;
 	case RW_FAN_MODE_PERF:
 		*auto_out = 2;
 		*duty_out = 0;
-		*duty_first_out = true;
+		*duty_first_out = false;
 		return true;
 	case RW_FAN_MODE_LOW:
 		*auto_out = 0;
 		*duty_out = RW_FAN_DUTY_LOW;
-		*duty_first_out = false;
+		*duty_first_out = true;
 		return true;
 	case RW_FAN_MODE_MID:
 		*auto_out = 0;
 		*duty_out = RW_FAN_DUTY_MID;
-		*duty_first_out = false;
+		*duty_first_out = true;
 		return true;
 	case RW_FAN_MODE_MAX:
 		*auto_out = 0;
 		*duty_out = RW_FAN_DUTY_MAX;
-		*duty_first_out = false;
+		*duty_first_out = true;
 		return true;
 	default:
 		return false;
@@ -463,7 +465,7 @@ rw_fanctl_parse_args(int argc, const char *const *argv, int *auto_out, int *duty
 		}
 		*auto_out = 0;
 		*duty_out = d;
-		*duty_first_out = false;
+		*duty_first_out = (d > 0);
 		return true;
 	}
 	return false;

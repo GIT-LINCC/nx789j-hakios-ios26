@@ -460,7 +460,7 @@ static inline void delay_for_interval(uint32_t v, uint64_t s) { (void)v; (void)s
 #endif
 """,
     "kern/kalloc.h": "#ifndef _V17_WKALLOC_H_\n#define _V17_WKALLOC_H_\n#include <stdlib.h>\n#define Z_WAITOK 0\n#define Z_ZERO 1\nstatic inline void *kalloc_data(size_t n, int f) { return (f & Z_ZERO) ? calloc(1, n) : malloc(n); }\nstatic inline void kfree_data(void *p, size_t n) { (void)n; free(p); }\n#endif\n",
-    "kern/locks.h": "#ifndef _V17_WLOCKS_H_\n#define _V17_WLOCKS_H_\n#endif\n",
+    "kern/locks.h": "#ifndef _V17_WLOCKS_H_\n#define _V17_WLOCKS_H_\n#include <pthread.h>\ntypedef int lck_grp_t;\ntypedef pthread_mutex_t lck_mtx_t;\n#define LCK_GRP_DECLARE(n, s) lck_grp_t __attribute__((unused)) n = 0\n#define LCK_MTX_DECLARE(n, g) lck_mtx_t n = PTHREAD_MUTEX_INITIALIZER\nstatic inline void lck_mtx_lock(lck_mtx_t *m) { pthread_mutex_lock(m); }\nstatic inline void lck_mtx_unlock(lck_mtx_t *m) { pthread_mutex_unlock(m); }\n#endif\n",
     "libkern/libkern.h": "#ifndef _V17_WLIBKERN_H_\n#define _V17_WLIBKERN_H_\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <string.h>\n#include <stdio.h>\nstatic inline int memset_s(void *s, size_t smax, int c, size_t n) { if (!s || n > smax) return 22; memset(s, c, n); return 0; }\n#endif\n",
     "mach/mach_types.h": "#ifndef _V17_WMACH_H_\n#define _V17_WMACH_H_\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\ntypedef uint64_t user_addr_t;\n#define USER_ADDR_NULL 0ULL\n#ifndef __unused\n#define __unused __attribute__((unused))\n#endif\n#ifndef __printflike\n#define __printflike(a,b)\n#endif\n#endif\n",
     "pexpert/pexpert.h": "#ifndef _V17_WPEXPERT_H_\n#define _V17_WPEXPERT_H_\n#include <stdbool.h>\n#include <stddef.h>\nstatic inline bool PE_parse_boot_argn(const char *n, void *p, size_t s) { (void)n; (void)p; (void)s; return false; }\n#endif\n",
@@ -531,7 +531,7 @@ enum { REDWOOD_STA_OPEN, REDWOOD_STA_WPA2_PSK };
 struct redwood_sta_channel { uint16_t frequency; uint8_t flags; };
 struct redwood_sta_bss { uint8_t bssid[6], ssid_length, ssid[32]; uint16_t frequency, beacon_interval, capability, elements_length; int8_t rssi; uint32_t age_ms; uint8_t elements[384]; };
 struct redwood_sta_state { int phase; struct redwood_sta_bss bss; };
-struct redwood_sta_scan { uint8_t ssid_length, ssid[32]; bool passive, skip_air; };
+struct redwood_sta_scan { uint8_t ssid_length, ssid[32]; bool passive, skip_air; unsigned frequency_count; uint16_t frequencies[64]; };
 struct redwood_sta_join { uint8_t bssid[6], ssid_length, ssid[32]; int security; uint8_t passphrase_length, passphrase[64], pmk[32]; };
 struct redwood_sta_ops {
     uint8_t address[6];
@@ -540,11 +540,13 @@ struct redwood_sta_ops {
     int (*join)(const struct redwood_sta_join *); int (*leave)(void);
     void (*state)(struct redwood_sta_state *);
     unsigned (*channels)(struct redwood_sta_channel *, unsigned);
+    void (*clear_scan_cache)(void);
 };
 static inline void redwood_sta_attach(const struct redwood_sta_ops *o) { (void)o; }
 static inline void redwood_sta_refresh_heard(void) {}
 static inline void redwood_sta_lost(int e) { (void)e; }
 static inline bool redwood_sta_busy(void) { return false; }
+static inline void redwood_sta_clear_scan_cache(void) {}
 #endif
 """,
 }
@@ -722,6 +724,7 @@ typedef uint64_t u64;
 #define WLAN_EID_SUPP_RATES 1u
 #define WLAN_EID_EXT_SUPP_RATES 50u
 #define RX_FLAG_8023 (1u << 12)
+#define NW_SCAN_FREQ_MAX 64
 
 enum {{ NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP }};
 enum {{ REQ_NONE, REQ_SCAN, REQ_CONNECT, REQ_DISCONNECT }};
@@ -780,6 +783,8 @@ static unsigned g_txq_n;
 static volatile unsigned g_tx_submitted;
 static int g_scan_running, g_connect_waits, g_scan_directed;
 static u8 g_scan_ssid[32], g_scan_ssid_len;
+static u16 g_scan_freqs[NW_SCAN_FREQ_MAX];
+static u8 g_scan_nfreqs;
 static int rates_2g[] = {{ 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c }};
 static int rates_5g[] = {{ 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c }};
 
@@ -806,7 +811,7 @@ static void tx_frame(struct sk_buff *skb) {{
 }}
 static void tx_eth(const u8 *e, unsigned len) {{ (void)e; (void)len; g_tx_eth_cnt++; }}
 static void note_bss(struct sk_buff *skb) {{ (void)skb; }}
-static void do_scan(const u8 *s, unsigned l) {{ (void)s; (void)l; g_do_scan_cnt++; }}
+static void do_scan(const u8 *s, unsigned l, const u16 *f, unsigned nf) {{ (void)s; (void)l; (void)f; (void)nf; g_do_scan_cnt++; }}
 static void start_connect(void) {{ g_start_conn_cnt++; C.bmiss_at = 0; C.bmiss_probes = 0; C.ap_rx_frames = 0; }}
 static void mock_cancel_scan(struct ieee80211_hw *hw, struct ieee80211_vif *v) {{ (void)hw; (void)v; g_cancel_scan_cnt++; }}
 static const struct ieee80211_ops g_ops_obj = {{ .cancel_hw_scan = mock_cancel_scan }};

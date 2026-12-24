@@ -1,0 +1,62 @@
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -2596,6 +2596,7 @@
+ 	uint64_t        interval_ns;
+ 	uint64_t        balance_ns;
+ 	boolean_t       fatal = FALSE;
++	boolean_t       bg_rearm = FALSE;
+ 	boolean_t       send_exc_resource = TRUE; /* in addition to RESOURCE_NOTIFY */
+ 	kern_return_t   kr;
+ 
+@@ -2613,8 +2614,24 @@
+ 	 */
+ 	task_lock(task);
+ 	if (task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_FATAL_CPUMON) {
+-		fatal = TRUE;
+-		send_exc_resource = TRUE;
++		/*
++		 * Wave-56: if fatal was self-promoted by Strike 1 (0x20) but the app has since
++		 * returned to foreground or started realtime audio, cancel the promoted kill.
++		 */
++		if ((task->rusage_cpu_flags & 0x20) != 0 &&
++		    (task->effective_policy.tep_role == TASK_FOREGROUND_APPLICATION ||
++		    task->task_jetsam_realtime_audio)) {
++			task->rusage_cpu_flags &= ~0x20;
++		} else {
++			task->rusage_cpu_flags &= ~0x20;
++			fatal = TRUE;
++			send_exc_resource = TRUE;
++		}
++	} else if (task_is_app(task) &&
++	    task->effective_policy.tep_role != TASK_FOREGROUND_APPLICATION &&
++	    !task->task_jetsam_realtime_audio) {
++		/* Strike 1 on runaway non-foreground app: arm fresh 75%/60s fatal monitor. */
++		bg_rearm = TRUE;
+ 	}
+ 	/* Only one thread can be here at a time.  Whichever makes it through
+ 	 *  first will successfully suspend the monitor and proceed to send the
+@@ -2722,6 +2739,23 @@
+ #else
+ 		task_terminate_internal(task);
+ #endif
++	} else if (bg_rearm) {
++		task_lock(task);
++		if (task->active && task_is_app(task) &&
++		    task->effective_policy.tep_role != TASK_FOREGROUND_APPLICATION &&
++		    !task->task_jetsam_realtime_audio) {
++			thread_t th;
++			task->rusage_cpu_perthr_percentage = 75;
++			task->rusage_cpu_perthr_interval = 60ULL * NSEC_PER_SEC;
++			task->rusage_cpu_flags |= TASK_RUSECPU_FLAGS_PERTHR_LIMIT |
++			    TASK_RUSECPU_FLAGS_FATAL_CPUMON | 0x20;
++			queue_iterate(&task->threads, th, thread_t, task_threads) {
++				act_set_astledger(th);
++			}
++			printf("process %s[%d]: background CPUMON strike-1 armed fatal 75%%/60s guard\n",
++			    procname, pid);
++		}
++		task_unlock(task);
+ 	}
+ }
+ 

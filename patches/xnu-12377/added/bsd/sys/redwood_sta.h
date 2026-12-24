@@ -83,6 +83,7 @@ struct redwood_sta_ops {
 	void (*state)(struct redwood_sta_state *state);         /* on any thread; does not sleep */
 	unsigned (*channels)(struct redwood_sta_channel *channels, unsigned most);      /* what the radio may tune to */
 	uint8_t address[6];
+	void (*clear_scan_cache)(void);         /* optional: reset per-channel scan cooldown (SCANCACHE_CLEAR) */
 };
 
 /* What happens, said to whoever listens (the Apple80211 side). */
@@ -110,7 +111,9 @@ int      redwood_sta_ask_join(const struct redwood_sta_join *what);
 int      redwood_sta_ask_join_standing(const struct redwood_sta_join *what);
 int      redwood_sta_ask_leave(void);
 bool     redwood_sta_busy(void);                                        /* something asked for is not over yet */
+bool     redwood_sta_has_urgent_work(void);                             /* power/leave/join queued: preempt coalesced sleep */
 bool     redwood_sta_powered(void);
+void     redwood_sta_clear_scan_cache(void);                            /* SCANCACHE_CLEAR: reset air-scan cooldown */
 unsigned redwood_sta_heard_count(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
 bool     redwood_sta_heard(unsigned index, struct redwood_sta_bss *bss);

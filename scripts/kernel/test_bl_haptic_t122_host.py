@@ -182,7 +182,13 @@ int main(void) {
     assert(hakios_dada_panel_set_brightness(2000u));
     assert(panel_bl_blanked == false && panel_bl_ok == 3u && mock_pkt_count == 8 && mock_ar_writes == 0);
 
-    printf("[PASS] DPU VBlank-synced live brightness tests (4/4 cases, 0 AR pauses, ASan+UBSan clean)\n");
+    /* 5. Wave-56: while panel_off==true, set_brightness MUST return false (never poison bl.applied_v) & keep panel_bl! */
+    panel_off = true;
+    assert(!hakios_dada_panel_set_brightness(1800u));
+    assert(panel_bl == 2000u && panel_bl_ok == 3u && mock_pkt_count == 8 && mock_ar_writes == 0);
+    panel_off = false;
+
+    printf("[PASS] DPU VBlank-synced live brightness tests (5/5 cases, 0 AR pauses, ASan+UBSan clean)\n");
     return 0;
 }
 '''

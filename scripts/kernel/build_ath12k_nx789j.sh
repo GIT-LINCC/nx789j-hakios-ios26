@@ -342,8 +342,26 @@ patch_file("gen/ath12k-src/reg.c", [
     ),
 ])
 
-# 5. wmi.c + core.c: scan_priority (cfa013a74f) + disable async SBS (658c139dd9, no shared struct change!)
+# 5. wmi.c + core.c: scan_priority (cfa013a74f) + fast-scan dwell (UniXNU/Ath12kWifi 24e29df4) + disable async SBS (658c139dd9)
 patch_file("gen/ath12k-src/wmi.c", [
+    (
+        "\targ->dwell_time_active = 50;\n"
+        "\targ->dwell_time_active_2g = 0;\n"
+        "\targ->dwell_time_passive = 150;\n"
+        "\targ->dwell_time_active_6g = 70;\n"
+        "\targ->dwell_time_passive_6g = 70;\n"
+        "\targ->min_rest_time = 50;\n"
+        "\targ->max_rest_time = 500;",
+        "\t/* Wave-56 (UniXNU/Ath12kWifi 24e29df4): fast-scan dwell & home-channel return cadence. */\n"
+        "\targ->dwell_time_active = 30;\n"
+        "\targ->dwell_time_active_2g = 0;\n"
+        "\targ->dwell_time_passive = 105;\n"
+        "\targ->dwell_time_active_6g = 70;\n"
+        "\targ->dwell_time_passive_6g = 70;\n"
+        "\targ->min_rest_time = 25;\n"
+        "\targ->max_rest_time = 100;\n"
+        "\targ->adaptive_dwell_time_mode = WMI_SCAN_DWELL_MODE_CONSERVATIVE;",
+    ),
     (
         "\tif (ar->state_11d == ATH12K_11D_PREPARING)\n"
         "\t\targ->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;\n"
@@ -481,6 +499,67 @@ patch_file("gen/ath12k-src/mac.c", [
         "\tar->num_started_vdevs++;\n\tath12k_dbg(ab, ATH12K_DBG_MAC,  \"vdev %pM started, vdev_id %d\\n\",",
         "\tif (!restart)\n\t\tar->num_started_vdevs++;\n\tath12k_dbg(ab, ATH12K_DBG_MAC,  \"vdev %pM started, vdev_id %d\\n\",",
     ),
+    (
+        "\tret = wait_for_completion_timeout(&ar->scan.started, 1 * HZ);",
+        "\t/* Wave-56 (UniXNU/Ath12kWifi 24e29df4): allow 3s scan start under associated traffic. */\n"
+        "\tret = wait_for_completion_timeout(&ar->scan.started, 3 * HZ);",
+    ),
+    (
+        "\tif (ar->state_11d == ATH12K_11D_PREPARING &&\n"
+        "\t    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&\n"
+        "\t    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE)\n"
+        "\t\tath12k_mac_11d_scan_start(ar, arvif->vdev_id);",
+        "\tif (0 && ar->state_11d == ATH12K_11D_PREPARING &&\n"
+        "\t    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&\n"
+        "\t    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE)\n"
+        "\t\tath12k_mac_11d_scan_start(ar, arvif->vdev_id);",
+    ),
+    (
+        "void ath12k_mac_11d_scan_start(struct ath12k *ar, u32 vdev_id)\n"
+        "{\n"
+        "\tstruct wmi_11d_scan_start_arg arg;\n"
+        "\tint ret;\n\n"
+        "\tlockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);\n\n"
+        "\tif (ar->regdom_set_by_user)",
+        "void ath12k_mac_11d_scan_start(struct ath12k *ar, u32 vdev_id)\n"
+        "{\n"
+        "\tstruct wmi_11d_scan_start_arg arg;\n"
+        "\tint ret;\n\n"
+        "\tlockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);\n\n"
+        "\t/* Wave-56 (UniXNU/Ath12kWifi 24e29df4): disable 4.88s per-scan 11D offload stall. */\n"
+        "\tgoto fin;\n"
+        "\tif (ar->regdom_set_by_user)",
+    ),
+    (
+        "\t\tif (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&\n"
+        "\t\t    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&\n"
+        "\t\t    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE) {\n"
+        "\t\t\treinit_completion(&ar->completed_11d_scan);\n"
+        "\t\t\tar->state_11d = ATH12K_11D_PREPARING;\n"
+        "\t\t}",
+        "\t\tif (0 && test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&\n"
+        "\t\t    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&\n"
+        "\t\t    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE) {\n"
+        "\t\t\treinit_completion(&ar->completed_11d_scan);\n"
+        "\t\t\tar->state_11d = ATH12K_11D_PREPARING;\n"
+        "\t\t}",
+    ),
+    (
+        "\tif (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&\n"
+        "\t    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&\n"
+        "\t    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE &&\n"
+        "\t    ar->state_11d != ATH12K_11D_PREPARING) {\n"
+        "\t\treinit_completion(&ar->completed_11d_scan);\n"
+        "\t\tar->state_11d = ATH12K_11D_PREPARING;\n"
+        "\t}",
+        "\tif (0 && test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&\n"
+        "\t    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&\n"
+        "\t    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE &&\n"
+        "\t    ar->state_11d != ATH12K_11D_PREPARING) {\n"
+        "\t\treinit_completion(&ar->completed_11d_scan);\n"
+        "\t\tar->state_11d = ATH12K_11D_PREPARING;\n"
+        "\t}",
+    ),
 ])
 
 patch_file("gen/ath12k-src/dp_rx.c", [
@@ -586,6 +665,98 @@ patch_file("gen/src/nw_net.c", [
 ])
 
 patch_file("gen/src/nw_sta.c", [
+    (
+        "#define MAX_BSS 48",
+        "/* Wave-56 (UniXNU/Ath12kWifi): double BSS cache capacity to 96 for dense environments. */\n"
+        "#define MAX_BSS 96\n"
+        "#define NW_SCAN_FREQ_MAX 64",
+    ),
+    (
+        "int nw_wifi_bss_count(void) { return g_nbss; }",
+        "int nw_wifi_bss_count(void) { return __atomic_load_n(&g_nbss, __ATOMIC_ACQUIRE); }\n"
+        "void nw_wifi_bss_clear(void) { lock(); g_nbss = 0; nw_wifi_stats.bss_seen = 0; unlock(); }",
+    ),
+    (
+        "  if (at < 0) { if (g_nbss < MAX_BSS) at = g_nbss++; else { u64 old = ~0ull; for (int i = 0; i < MAX_BSS; i++) if (g_bss[i].seen < old) { old = g_bss[i].seen; at = i; } } }",
+        "  if (at < 0) {\n"
+        "    if (g_nbss < MAX_BSS) at = g_nbss++;\n"
+        "    else {\n"
+        "      u64 old = ~0ull;\n"
+        "      for (int i = 0; i < MAX_BSS; i++) {\n"
+        "        if (C.state >= NW_STA_AUTH && !memcmp(g_bss[i].bssid, C.ap.bssid, 6)) continue;\n"
+        "        if (g_bss[i].seen < old) { old = g_bss[i].seen; at = i; }\n"
+        "      }\n"
+        "      if (at < 0) { unlock(); return; }\n"
+        "    }\n"
+        "  }",
+    ),
+    (
+        "static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;",
+        "static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;\n"
+        "static u16 g_scan_freqs[NW_SCAN_FREQ_MAX]; static u8 g_scan_nfreqs;",
+    ),
+    (
+        "static void do_scan(const u8 *ssid, u8 len) {\n"
+        "  if (!g_hw || !g_vif || g_scan_running || g_connect_waits || (C.state >= NW_STA_AUTH && C.state != NW_STA_UP)) return;\n"
+        "  int n = 0; for (int b = 0; b < NUM_NL80211_BANDS; b++) if (g_hw->wiphy->bands[b]) n += g_hw->wiphy->bands[b]->n_channels;\n"
+        "  struct ieee80211_scan_request *rq = lx_alloc(sizeof *rq + sizeof(struct ieee80211_channel *) * n + 2 * sizeof(struct cfg80211_ssid), 1); if (!rq) return;\n"
+        "  struct cfg80211_ssid *ss = (struct cfg80211_ssid *)((u8 *)rq + sizeof *rq + sizeof(struct ieee80211_channel *) * n);\n"
+        "  int k = 0;\n"
+        "  /* 6 GHz is left out: the system is never offered its channels, and its 59 passive channels were most of an 11 s scan */\n"
+        "  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n"
+        "    for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }\n"
+        "  rq->req.n_channels = k; rq->req.wiphy = g_hw->wiphy; rq->req.flags = 0;",
+        "static void do_scan(const u8 *ssid, u8 len, const u16 *freqs, u8 nfreqs) {\n"
+        "  if (!g_hw || !g_vif || g_scan_running || g_connect_waits || (C.state >= NW_STA_AUTH && C.state != NW_STA_UP)) {\n"
+        "    if (!g_scan_running && g_ev.scan_done) g_ev.scan_done();\n"
+        "    return;\n"
+        "  }\n"
+        "  int n = 0; for (int b = 0; b < NUM_NL80211_BANDS; b++) if (g_hw->wiphy->bands[b]) n += g_hw->wiphy->bands[b]->n_channels;\n"
+        "  struct ieee80211_scan_request *rq = lx_alloc(sizeof *rq + sizeof(struct ieee80211_channel *) * n + 2 * sizeof(struct cfg80211_ssid), 1); if (!rq) { if (g_ev.scan_done) g_ev.scan_done(); return; }\n"
+        "  struct cfg80211_ssid *ss = (struct cfg80211_ssid *)((u8 *)rq + sizeof *rq + sizeof(struct ieee80211_channel *) * n);\n"
+        "  int k = 0;\n"
+        "  /* Wave-56: honor requested 2.4/5 GHz channel subsets for sub-second Settings/wifid scans; fall back to full 2.4/5 GHz sweep. */\n"
+        "  if (freqs && nfreqs > 0) {\n"
+        "    for (u8 fi = 0; fi < nfreqs && k < n; fi++) {\n"
+        "      u32 target = freqs[fi];\n"
+        "      if (target >= 5925u) continue;\n"
+        "      for (int b = 0; b < NUM_NL80211_BANDS; b++) {\n"
+        "        struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n"
+        "        for (int i = 0; i < sb->n_channels; i++) {\n"
+        "          if ((u32)sb->channels[i].center_freq == target && !(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) {\n"
+        "            int dup = 0; for (int j = 0; j < k; j++) if (rq->req.channels[j] == &sb->channels[i]) { dup = 1; break; }\n"
+        "            if (!dup) rq->req.channels[k++] = &sb->channels[i];\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  if (k == 0) {\n"
+        "    for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n"
+        "      for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }\n"
+        "  }\n"
+        "  rq->req.n_channels = k; rq->req.wiphy = g_hw->wiphy; rq->req.flags = 0;",
+    ),
+    (
+        "int nw_wifi_scan(const uint8_t *ssid, size_t len) { lock(); g_req.kind = REQ_SCAN; g_scan_directed = len != 0; g_scan_ssid_len = len > 32 ? 32 : len; if (ssid) memcpy(g_scan_ssid, ssid, g_scan_ssid_len); unlock(); return 0; }",
+        "int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint16_t *freqs, size_t nfreqs) {\n"
+        "  lock();\n"
+        "  g_req.kind = REQ_SCAN;\n"
+        "  g_scan_directed = len != 0;\n"
+        "  g_scan_ssid_len = len > 32 ? 32 : (u8)len;\n"
+        "  if (ssid && g_scan_ssid_len) memcpy(g_scan_ssid, ssid, g_scan_ssid_len);\n"
+        "  if (freqs && nfreqs > 0) {\n"
+        "    u8 cnt = nfreqs > NW_SCAN_FREQ_MAX ? NW_SCAN_FREQ_MAX : (u8)nfreqs;\n"
+        "    memcpy(g_scan_freqs, freqs, (size_t)cnt * sizeof(u16));\n"
+        "    g_scan_nfreqs = cnt;\n"
+        "  } else {\n"
+        "    g_scan_nfreqs = 0;\n"
+        "  }\n"
+        "  unlock();\n"
+        "  return 0;\n"
+        "}\n"
+        "int nw_wifi_scan(const uint8_t *ssid, size_t len) { return nw_wifi_scan_frequencies(ssid, len, 0, 0); }",
+    ),
     (
         "static void lock(void) { while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) { } }",
         "static void lock(void) { while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) { __asm__ volatile(\"yield\" ::: \"memory\"); } }",
@@ -1087,11 +1258,15 @@ patch_file("gen/src/nw_sta.c", [
         "    else if (kind == REQ_DISCONNECT && C.state >= NW_STA_AUTH) { teardown(0, 0); C.state = NW_STA_IDLE; }\n"
         "    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }",
         "void nw_sta_run(void) {\n"
-        "  int kind, sdir = 0; u8 sssid[32]; u8 sslen = 0;\n"
+        "  int kind, sdir = 0; u8 sssid[32]; u8 sslen = 0; u16 sfreqs[NW_SCAN_FREQ_MAX]; u8 snfreqs = 0;\n"
         "  lock();\n"
         "  kind = g_req.kind; g_req.kind = REQ_NONE;\n"
-        "  if (kind == REQ_SCAN) { sdir = g_scan_directed; sslen = g_scan_ssid_len; if (sslen > 32) sslen = 32; if (sslen) memcpy(sssid, g_scan_ssid, sslen); }\n"
-        "  else if (kind == REQ_CONNECT) { g_conn_req = g_req; memset(&g_req.pass, 0, sizeof g_req.pass); }\n"
+        "  if (kind == REQ_SCAN) {\n"
+        "    sdir = g_scan_directed; sslen = g_scan_ssid_len; if (sslen > 32) sslen = 32;\n"
+        "    if (sslen) memcpy(sssid, g_scan_ssid, sslen);\n"
+        "    snfreqs = g_scan_nfreqs > NW_SCAN_FREQ_MAX ? NW_SCAN_FREQ_MAX : g_scan_nfreqs;\n"
+        "    if (snfreqs) memcpy(sfreqs, g_scan_freqs, (size_t)snfreqs * sizeof(u16));\n"
+        "  } else if (kind == REQ_CONNECT) { g_conn_req = g_req; memset(&g_req.pass, 0, sizeof g_req.pass); }\n"
         "  unlock();\n"
         "  if (g_vif) {\n"
         "    if (kind == REQ_DISCONNECT) {\n"
@@ -1100,7 +1275,7 @@ patch_file("gen/src/nw_sta.c", [
         "      if (g_scan_running && g_ops->cancel_hw_scan) g_ops->cancel_hw_scan(g_hw, g_vif);\n"
         "      if (C.state >= NW_STA_AUTH) { teardown(0, 0); C.state = NW_STA_IDLE; }\n"
         "    } else if (kind == REQ_SCAN) {\n"
-        "      do_scan(sdir ? sssid : 0, sdir ? sslen : 0);\n"
+        "      do_scan(sdir ? sssid : 0, sdir ? sslen : 0, snfreqs ? sfreqs : 0, snfreqs);\n"
         "    } else if (kind == REQ_CONNECT && g_scan_running) {\n"
         "      if (!g_connect_waits) { g_connect_waits = 1; lx_log(6, \"wifi: join waits for the running scan, which is cancelled\"); g_ops->cancel_hw_scan(g_hw, g_vif); }\n"
         "    } else if (kind == REQ_CONNECT) {\n"

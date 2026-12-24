@@ -4279,14 +4279,20 @@ ipa_pdp_ioctl(ifnet_t ifp, u_long command, void *data)
 #ifdef SIOCSIFCONGESTEDLINK
 	case SIOCSIFCONGESTEDLINK:
 		if (ifr != NULL) {
-			pdp->congested = (ifr->ifr_intval != 0);
+			bool cong = (ifr->ifr_intval != 0);
+			ipa_tx_lock();
+			pdp->congested = cong;
+			pdp->congested_since_ms = cong ? ipa_now_ms() : 0ULL;
+			ipa_tx_unlock();
 		}
 		return 0;
 #endif
 #ifdef SIOCGIFCONGESTEDLINK
 	case SIOCGIFCONGESTEDLINK:
 		if (ifr != NULL) {
+			ipa_tx_lock();
 			ifr->ifr_intval = pdp->congested ? 1 : 0;
+			ipa_tx_unlock();
 		}
 		return 0;
 #endif
@@ -6895,6 +6901,7 @@ hakios_ipa_set_pdp_family_state(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_
 	struct ipa_pdp_ctx *pdp = &g_ipa.pdp[mux_id - 1u];
 	uint32_t eff_mtu = 0u;
 	ipa_tx_lock();
+	bool was_any_up = pdp->v4_up || __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE);
 	if (ip_ver == 4u) {
 		__atomic_store_n(&pdp->v4_up, up, __ATOMIC_RELEASE);
 	} else {
@@ -6910,6 +6917,11 @@ hakios_ipa_set_pdp_family_state(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_
 		eff_mtu = IPA_IPV6_MIN_MTU;
 	}
 	bool any_up = pdp->v4_up || v6_active;
+	/* Wave-56: clear stale QMAP/ioctl congestion latch across PDP disconnect or fresh reconnect. */
+	if (!any_up || (up && !was_any_up)) {
+		pdp->congested = false;
+		pdp->congested_since_ms = 0ULL;
+	}
 	if (mux_id == 2u && !any_up) {
 		__atomic_store_n(&g_ipa.pdp1_rx_last_ms, 0ULL, __ATOMIC_RELAXED);
 		__atomic_store_n(&g_ipa.pdp1_rtp_last_ms, 0ULL, __ATOMIC_RELAXED);

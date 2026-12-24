@@ -178,6 +178,40 @@ redwood_torch_serve_sleep_ms(bool strobe_on, uint32_t applied_level,
 	}
 	return REDWOOD_TORCH_IDLE_POLL_MS;
 }
+
+enum redwood_torch_trouble_kind {
+	TORCH_TROUBLE_NONE = 0,
+	TORCH_TROUBLE_TRANSIENT = 1,
+	TORCH_TROUBLE_FATAL = 2,
+};
+
+/*
+ * Wave-56 pure trouble classifier (host-testable, FP_ARITH=0):
+ *   - SPMI read failure or hard channel open/short (status1 != 0) or unexplained RT fault => FATAL.
+ *   - Thermal/supply protection (battery >= hottest_c, PMIC alarm stage != 0, or STATUS2 OTST1/OTST2/VPH_LOW
+ *     with status1 == 0) => TRANSIENT so the torch shuts off safely without permanently killing serve().
+ */
+static inline enum redwood_torch_trouble_kind
+redwood_torch_classify_trouble(bool read_ok, uint8_t rt, uint8_t status1, uint8_t status2,
+    uint8_t alarm_stage, int batt_c, int hottest_c)
+{
+	if (!read_ok) {
+		return TORCH_TROUBLE_FATAL;
+	}
+	if (status1 != 0u) {
+		return TORCH_TROUBLE_FATAL;
+	}
+	if ((status2 & (0x20u | 0x10u | 0x01u)) != 0u || alarm_stage != 0u) {
+		return TORCH_TROUBLE_TRANSIENT;
+	}
+	if ((rt & 0x01u) != 0u) {
+		return TORCH_TROUBLE_FATAL;
+	}
+	if (batt_c >= hottest_c) {
+		return TORCH_TROUBLE_TRANSIENT;
+	}
+	return TORCH_TROUBLE_NONE;
+}
 /* ---- End pure v22 torch serve cadence helper ---- */
 
 /* Called with torch_hw_mtx held; arms wait before releasing mutex so no wakeup is missed. */
@@ -501,18 +535,33 @@ show_registers(void)
 }
 
 static const char *
-trouble(void)
+trouble_check(bool *transient_out)
 {
 	static char why[180];
 	uint8_t rt = 0, status1 = 0, status2 = 0, alarm_status = 0, stage = 0;
+	bool read_ok;
+	int batt_c;
+	enum redwood_torch_trouble_kind kind;
 
-	if (!get(&flash, FLASH_INT_RT_STS, &rt) || !get(&flash, FLASH_STATUS1, &status1) ||
-	    !get(&flash, FLASH_STATUS2, &status2) || (alarm.found && !get(&alarm, ALARM_STATUS, &alarm_status))) {
+	if (transient_out != NULL) {
+		*transient_out = false;
+	}
+	read_ok = get(&flash, FLASH_INT_RT_STS, &rt) && get(&flash, FLASH_STATUS1, &status1) &&
+	    get(&flash, FLASH_STATUS2, &status2) && (!alarm.found || get(&alarm, ALARM_STATUS, &alarm_status));
+	if (!read_ok) {
 		return "a read of the flags that failed";
 	}
 	if (alarm.found) {
 		stage = alarm_subtype == 0x08 ? (alarm_status & 0x03) : ((alarm_status >> 4) & 0x07);
 		last_alarm_stage = stage;
+	}
+	batt_c = redwood_battery_temperature();
+	kind = redwood_torch_classify_trouble(true, rt, status1, status2, stage, batt_c, HOTTEST_BATTERY_C);
+	if (kind == TORCH_TROUBLE_NONE) {
+		return NULL;
+	}
+	if (transient_out != NULL) {
+		*transient_out = (kind == TORCH_TROUBLE_TRANSIENT);
 	}
 	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0) {
 		uint8_t more[8] = { 0 }, latched[2] = { 0 };
@@ -524,11 +573,14 @@ trouble(void)
 		    more[6], more[7], latched[0], stage);
 		return why;
 	}
-	if (redwood_battery_temperature() >= HOTTEST_BATTERY_C) {
-		snprintf(why, sizeof(why), "the battery is at %d C", redwood_battery_temperature());
-		return why;
-	}
-	return NULL;
+	snprintf(why, sizeof(why), "the battery is at %d C", batt_c);
+	return why;
+}
+
+static const char *
+trouble(void)
+{
+	return trouble_check(NULL);
 }
 
 static bool configured, lit;
@@ -566,14 +618,18 @@ configure(void)
 }
 
 static bool
-light(uint32_t permille)
+light_ex(uint32_t permille, bool *transient_out)
 {
 	unsigned nch = mask_popcount(ch_mask);
 	uint32_t total_ua = torch_ma * 1000u * permille / 1000u;
 	uint32_t per_ch_ua = total_ua / nch;
 	uint32_t max_code, code;
 	const char *why;
+	bool transient = false;
 
+	if (transient_out != NULL) {
+		*transient_out = false;
+	}
 	if (per_ch_ua < IRES_UA) {
 		per_ch_ua = IRES_UA;
 	}
@@ -586,7 +642,14 @@ light(uint32_t permille)
 	if (code > 0x7f) {
 		code = 0x7f;
 	}
-	if (!lit && (why = trouble()) != NULL) {
+	if (!lit && (why = trouble_check(&transient)) != NULL) {
+		if (transient) {
+			note("not lit (transient): %s", why);
+			if (transient_out != NULL) {
+				*transient_out = true;
+			}
+			return false;
+		}
 		note("not lit: %s", why);
 		give_up("trouble before the light");
 		return false;
@@ -612,8 +675,14 @@ light(uint32_t permille)
 }
 
 static bool
+light(uint32_t permille)
+{
+	return light_ex(permille, NULL);
+}
+
+static bool
 strobe_on(uint32_t mode, uint32_t req_ma, uint32_t req_ms, uint32_t req_mask,
-    uint32_t *out_ma, uint32_t *out_ms, uint32_t *out_mask)
+    uint32_t *out_ma, uint32_t *out_ms, uint32_t *out_mask, bool *transient_out)
 {
 	uint32_t mask = (req_mask & 0x0fu) != 0u ? (req_mask & 0x0fu) :
 	    (sm8750 ? REDWOOD_TORCH_DUAL_LED_MASK : ch_mask);
@@ -625,7 +694,11 @@ strobe_on(uint32_t mode, uint32_t req_ma, uint32_t req_ms, uint32_t req_mask,
 	unsigned nch = mask_popcount(mask);
 	uint32_t per_ch_ma, per_ch_ua, code, timer_code;
 	const char *why;
+	bool transient = false;
 
+	if (transient_out != NULL) {
+		*transient_out = false;
+	}
 	if (total_ma > max_total) {
 		total_ma = max_total;
 	}
@@ -653,7 +726,14 @@ strobe_on(uint32_t mode, uint32_t req_ma, uint32_t req_ms, uint32_t req_mask,
 		timer_code = 0x7fu;
 	}
 
-	if ((why = trouble()) != NULL) {
+	if ((why = trouble_check(&transient)) != NULL) {
+		if (transient) {
+			note("strobe refused (transient): %s", why);
+			if (transient_out != NULL) {
+				*transient_out = true;
+			}
+			return false;
+		}
 		note("strobe refused: %s", why);
 		give_up("trouble before strobe");
 		return false;
@@ -718,6 +798,7 @@ static volatile uint32_t wanted;
 static volatile uint32_t asked;
 static uint32_t max_secs = 300;
 static uint32_t shown;
+static bool waiting_for_off;            /* protected by torch_hw_mtx */
 
 static uint32_t
 parse_torch_ascii(const char *buf, size_t len)
@@ -805,7 +886,15 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		next_wanted = parse_torch_ascii((const char *)raw, (size_t)resid);
 	}
 	lck_mtx_lock(&torch_hw_mtx);
+	if (broken && next_wanted != 0u) {
+		lck_mtx_unlock(&torch_hw_mtx);
+		return EIO;
+	}
 	wanted = next_wanted;
+	if (next_wanted == 0u) {
+		/* Clear waiting_for_off synchronously so rapid OFF->ON (RW_TORCH_OP_RESET_THEN_WRITE) never races serve(). */
+		waiting_for_off = false;
+	}
 	asked++;
 	lck_mtx_unlock(&torch_hw_mtx);
 	thread_wakeup(&torch_wait_ev);
@@ -854,6 +943,7 @@ torch_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 		asked++;
 		if (req->mode == REDWOOD_TORCH_STROBE_OFF) {
 			wanted = 0u;
+			waiting_for_off = false;
 			if (strobe_active || lit) {
 				if (!dark()) {
 					err = EIO;
@@ -868,8 +958,9 @@ torch_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 			note("strobe OFF (ioctl)");
 		} else {
 			uint32_t eff_ma = 0u, eff_ms = 0u, eff_mask = 0u;
+			bool strobe_transient = false;
 			if (strobe_on(req->mode, req->current_ma, req->duration_ms, req->ch_mask,
-			    &eff_ma, &eff_ms, &eff_mask)) {
+			    &eff_ma, &eff_ms, &eff_mask, &strobe_transient)) {
 				strobe_active = true;
 				strobe_mode = req->mode;
 				strobe_ma = eff_ma;
@@ -930,13 +1021,15 @@ serve(void)
 {
 	uint32_t applied = 0, cut = 0;
 	uint64_t since = 0, last_look = 0;
-	bool waiting_for_off = false;
 	int major = cdevsw_add(-1, &torch_cdevsw);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-torch") == NULL) {
 		say("torch: /dev/redwood-torch cannot be made\n");
 		return;
 	}
+	lck_mtx_lock(&torch_hw_mtx);
+	waiting_for_off = false;
+	lck_mtx_unlock(&torch_hw_mtx);
 	say("torch: ready on /dev/redwood-torch: max %u mA (mask %#x, strobe mask %#x), limit %u s\n",
 	    torch_ma, ch_mask, sm8750 ? REDWOOD_TORCH_DUAL_LED_MASK : ch_mask, max_secs);
 	while (!broken) {
@@ -959,16 +1052,23 @@ serve(void)
 				shown = 0u;
 			} else if (now - last_look >= 50ull) {
 				const char *why;
+				bool transient = false;
 
 				last_look = now;
-				if ((why = trouble()) != NULL) {
-					note("STROBE OFF: %s", why);
-					(void)dark();
+				if ((why = trouble_check(&transient)) != NULL) {
+					bool dark_ok;
+					note("STROBE OFF%s: %s", transient ? " (transient)" : "", why);
+					dark_ok = dark();
 					strobe_active = false;
 					strobe_mode = REDWOOD_TORCH_STROBE_OFF;
+					strobe_ma = 0u;
+					strobe_mask = 0u;
+					strobe_until_ms = 0u;
 					shown = 0u;
-					give_up("trouble during strobe");
-					stop_loop = true;
+					if (!transient || !dark_ok) {
+						give_up("trouble during strobe");
+						stop_loop = true;
+					}
 				}
 			}
 			if (stop_loop) {
@@ -987,7 +1087,8 @@ serve(void)
 			want = 0;
 		}
 		if (want != applied) {
-			if (want == 0 ? dark() : light(want)) {
+			bool transient = false;
+			if (want == 0 ? dark() : light_ex(want, &transient)) {
 				if (applied == 0 && want != 0) {
 					since = now;
 					total_times_lit++;
@@ -1000,6 +1101,11 @@ serve(void)
 				}
 				applied = want;
 				shown = want;
+			} else if (want != 0 && transient) {
+				/* Transient thermal/VPH refusal: stay dark until iOS toggles OFF/retries, never kill serve(). */
+				waiting_for_off = true;
+				applied = 0;
+				shown = 0;
 			} else {
 				stop_loop = true;
 			}
@@ -1016,13 +1122,21 @@ serve(void)
 		}
 		if (!stop_loop && applied != 0 && now - last_look >= 100) {
 			const char *why;
+			bool transient = false;
 
 			last_look = now;
-			if ((why = trouble()) != NULL) {
-				note("OFF: %s", why);
-				(void)dark();
-				give_up("trouble while lit");
-				stop_loop = true;
+			if ((why = trouble_check(&transient)) != NULL) {
+				bool dark_ok;
+				note("OFF%s: %s", transient ? " (transient)" : "", why);
+				dark_ok = dark();
+				applied = 0;
+				shown = 0;
+				if (!transient || !dark_ok) {
+					give_up("trouble while lit");
+					stop_loop = true;
+				} else {
+					waiting_for_off = true;
+				}
 			}
 		}
 		if (stop_loop) {

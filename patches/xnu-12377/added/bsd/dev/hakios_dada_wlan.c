@@ -60,7 +60,10 @@ struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int las
 extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
 extern void nw_wifi_set_events(const struct nw_wifi_events *ev) __attribute__((weak));
 extern int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak));
+extern int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint16_t *freqs_mhz, size_t freq_count) __attribute__((weak));
+extern bool redwood_sta_has_urgent_work(void) __attribute__((weak));
 extern int nw_wifi_bss_count(void) __attribute__((weak));
+extern void nw_wifi_bss_clear(void) __attribute__((weak));
 extern int nw_wifi_bss_get(int i, struct nw_bss_info *out) __attribute__((weak));
 extern int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak));
 extern void nw_wifi_disconnect(void) __attribute__((weak));
@@ -1143,7 +1146,7 @@ hakios_dada_wlan_early(void)
 /* ---- the driver's events (on its thread: no sleeping) ---- */
 
 static volatile int ev_scan_done, ev_unsolicited_scan, ev_join_done, ev_join_result;
-static volatile uint64_t last_air_scan_ms, link_up_ms, last_lost_ms;
+static volatile uint64_t last_air_scan_ms, link_up_ms, dhcp_ack_ms, last_lost_ms;
 static volatile bool vdev_dirty;
 static bool disconnecting_expected;
 static volatile uint32_t disconnect_count, link_loss_count, deauth_count, bmiss_loss_count;
@@ -1180,6 +1183,7 @@ static void
 ev_join(int result)
 {
 	__atomic_store_n(&ev_join_result, result, __ATOMIC_RELEASE);
+	__atomic_store_n(&dhcp_ack_ms, 0ULL, __ATOMIC_RELEASE);
 	if (result == NW_RES_OK && __atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) == 0u) {
 		bool verbose = hakios_dada_wifi_verbose != NULL && hakios_dada_wifi_verbose() != 0;
 
@@ -1204,11 +1208,15 @@ ev_join(int result)
 	__atomic_store_n(&ev_join_done, 1, __ATOMIC_RELEASE);
 }
 
+static void wlan_air_cache_reset(void);
+
 static void
 ev_lost(int reason)
 {
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
-	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);   /* force fresh air scan on immediate reconnect after drop */
+	__atomic_store_n(&dhcp_ack_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+	wlan_air_cache_reset();   /* force fresh air scan on immediate reconnect after drop */
 	__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
@@ -1254,7 +1262,9 @@ hakios_dada_wlan_on_fw_fault(int reason)
 	int32_t code = (reason != 0) ? (int32_t)reason : (int32_t)-EIO;
 
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&dhcp_ack_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+	wlan_air_cache_reset();
 	__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
@@ -1280,6 +1290,8 @@ hakios_dada_wlan_on_fw_recovered(void)
 		say("firmware recovered: clearing RDDM fault latch\n");
 	}
 }
+
+static inline bool wlan_is_dhcpv4_ack(const uint8_t *eth, size_t len);
 
 static void
 ev_rx(const uint8_t *eth, size_t len)
@@ -1314,7 +1326,12 @@ ev_rx(const uint8_t *eth, size_t len)
 	}
 	__atomic_fetch_add(&rx_frames, 1ULL, __ATOMIC_RELAXED);
 	if (is_ctrl || __atomic_load_n(&rx_batch_pending, __ATOMIC_RELAXED) == 0u) {
-		__atomic_store_n(&last_traffic_ms, cont_ms(), __ATOMIC_RELAXED);
+		uint64_t rx_now = cont_ms();
+		__atomic_store_n(&last_traffic_ms, rx_now, __ATOMIC_RELAXED);
+		if (is_ctrl && __atomic_load_n(&dhcp_ack_ms, __ATOMIC_RELAXED) == 0ULL &&
+		    wlan_is_dhcpv4_ack(eth, len)) {
+			__atomic_store_n(&dhcp_ack_ms, rx_now, __ATOMIC_RELEASE);
+		}
 	}
 	if (__atomic_load_n(&pkt_log_left, __ATOMIC_RELAXED) != 0u) {
 		log_l2_diag("rx", eth, len);
@@ -1369,7 +1386,9 @@ sta_drain_disconnect(const char *why, bool clear_lost)
 	struct nw_wifi_status cur;
 
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&dhcp_ack_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+	wlan_air_cache_reset();
 	__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
@@ -1416,8 +1435,12 @@ sta_power(bool on)
 {
 	if (!on) {
 		sta_drain_disconnect("power off", true);
+		if (nw_wifi_bss_clear != NULL) {
+			nw_wifi_bss_clear();
+		}
 	} else {
 		__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);   /* ensure fresh scan immediately after radio power-on */
+		wlan_air_cache_reset();
 	}
 	return 0;
 }
@@ -1685,14 +1708,291 @@ wlan_scan_should_coalesce_ex(uint32_t state, int have_bss, bool named, bool asso
 }
 /* ---- End pure Wave-1 scan-coalesce & DHCP/RA/handshake guard ------------------------------------ */
 
+/* ---- Pure Wave-56 per-channel air-scan cooldown (modeled on UniXNU WifiScanPolicy.h, FP_ARITH=0) -- */
+#define WLAN_AIR_SCAN_CHANNELS 64u
+
+struct wlan_air_scan_cache {
+	uint64_t every_ms;
+	uint16_t mhz[WLAN_AIR_SCAN_CHANNELS];
+	uint64_t at_ms[WLAN_AIR_SCAN_CHANNELS];
+};
+
+static inline void
+wlan_air_scan_reset(struct wlan_air_scan_cache *air)
+{
+	if (air == NULL) {
+		return;
+	}
+	air->every_ms = 0ULL;
+	for (uint32_t i = 0u; i < WLAN_AIR_SCAN_CHANNELS; i++) {
+		air->mhz[i] = 0u;
+		air->at_ms[i] = 0ULL;
+	}
+}
+
+static inline void
+wlan_air_scan_mark(struct wlan_air_scan_cache *air, const uint16_t *freqs, uint32_t count, uint64_t now_ms)
+{
+	if (air == NULL || now_ms == 0ULL) {
+		return;
+	}
+	if (freqs == NULL || count == 0u) {
+		air->every_ms = now_ms;
+		return;
+	}
+	for (uint32_t i = 0u; i < count; i++) {
+		uint16_t f = freqs[i];
+		if (f == 0u || f >= 5925u) {
+			continue;
+		}
+		uint32_t place = 0u;
+		for (uint32_t s = 0u; s < WLAN_AIR_SCAN_CHANNELS; s++) {
+			if (air->mhz[s] == f) {
+				place = s;
+				break;
+			}
+			if (air->at_ms[s] < air->at_ms[place]) {
+				place = s;
+			}
+		}
+		air->mhz[place] = f;
+		air->at_ms[place] = now_ms;
+	}
+}
+
+static inline bool
+wlan_air_scan_ts_recent(uint64_t at_ms, uint64_t now_ms, uint64_t win_ms)
+{
+	return at_ms != 0ULL && now_ms >= at_ms && (now_ms - at_ms) < win_ms;
+}
+
+/* Returns true if EVERY requested 2.4/5 GHz channel (or full-band sweep when count==0) was scanned within win_ms. */
+static inline bool
+wlan_air_scan_all_recent(const struct wlan_air_scan_cache *air, const uint16_t *freqs, uint32_t count,
+    uint64_t now_ms, uint64_t win_ms)
+{
+	if (air == NULL || win_ms == 0ULL) {
+		return false;
+	}
+	if (wlan_air_scan_ts_recent(air->every_ms, now_ms, win_ms)) {
+		return true;
+	}
+	if (freqs == NULL || count == 0u) {
+		return false;
+	}
+	bool checked_any = false;
+	for (uint32_t i = 0u; i < count; i++) {
+		uint16_t f = freqs[i];
+		if (f == 0u || f >= 5925u) {
+			continue;
+		}
+		checked_any = true;
+		uint32_t s = 0u;
+		while (s < WLAN_AIR_SCAN_CHANNELS && air->mhz[s] != f) {
+			s++;
+		}
+		if (s == WLAN_AIR_SCAN_CHANNELS || !wlan_air_scan_ts_recent(air->at_ms[s], now_ms, win_ms)) {
+			return false;
+		}
+	}
+	return checked_any;
+}
+
+static inline uint32_t
+wlan_coalesced_pace_ms(uint32_t state, bool dark, bool named, uint32_t base_sleep_ms)
+{
+	/* Pace bright settled associated coalesced scans (~1500 ms, interruptible on join/power/leave) so Settings never spins 40x/min. */
+	if (state == NW_STA_UP && !dark && !named) {
+		return base_sleep_ms > 1500u ? base_sleep_ms : 1500u;
+	}
+	return base_sleep_ms;
+}
+
+static inline bool
+wlan_is_dhcpv4_ack(const uint8_t *eth, size_t len)
+{
+	if (eth == NULL || len < 14u + 20u + 8u + 243u) {
+		return false;
+	}
+	uint16_t etype = (uint16_t)((uint16_t)eth[12] << 8 | eth[13]);
+	if (etype != 0x0800u || eth[23] != 17u) {
+		return false;
+	}
+	bool ip4_first_frag = ((eth[20] & 0x1fu) == 0u && eth[21] == 0u);
+	size_t ihl = (size_t)(eth[14] & 0x0fu) * 4u;
+	if (!ip4_first_frag || ihl < 20u || len < 14u + ihl + 8u + 243u) {
+		return false;
+	}
+	const uint8_t *udp = eth + 14u + ihl;
+	uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
+	uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
+	if (sp != 67u || dp != 68u) {
+		return false;
+	}
+	const uint8_t *bootp = udp + 8u;
+	if (bootp[236] != 99u || bootp[237] != 130u || bootp[238] != 83u || bootp[239] != 99u) {
+		return false;
+	}
+	size_t opt = 240u, max_opt = len - (14u + ihl + 8u);
+	while (opt < max_opt && bootp[opt] != 255u) {
+		if (bootp[opt] == 0u) {
+			opt++;
+			continue;
+		}
+		if (opt + 2u > max_opt) {
+			break;
+		}
+		size_t olen = bootp[opt + 1u];
+		if (olen > max_opt - (opt + 2u)) {
+			break;
+		}
+		if (bootp[opt] == 53u && olen >= 1u) {
+			return bootp[opt + 2u] == 5u;   /* RFC 2132 DHCPACK */
+		}
+		opt += 2u + olen;
+	}
+	return false;
+}
+
+static inline bool
+wlan_post_assoc_settled(uint64_t now_ms, uint64_t up_ms, uint64_t ack_ms)
+{
+	if (up_ms == 0ULL || now_ms < up_ms) {
+		return false;
+	}
+	if (now_ms - up_ms >= 15000ULL) {
+		return true;
+	}
+	/* Once DHCPv4 ACK arrived for this association, 200 ms settles ARP + IPv6 RS/RA so Settings populates immediately. */
+	if (ack_ms != 0ULL && ack_ms >= up_ms && now_ms >= ack_ms && (now_ms - ack_ms) >= 200ULL) {
+		return true;
+	}
+	return false;
+}
+
+static inline bool
+wlan_scan_should_coalesce_w56(uint32_t state, int have_bss, bool named, bool assoc_scan, bool dark,
+    uint32_t dark_override_ms, bool touch_active, bool passive_or_null, bool weak_active_traffic,
+    uint64_t now_ms, uint64_t up_ms, uint64_t ack_ms, uint64_t last_scan_ms, uint32_t *sleep_ms_out)
+{
+	uint64_t eff_up = up_ms;
+	uint64_t eff_now = now_ms;
+	uint64_t eff_last = last_scan_ms;
+
+	if (state == NW_STA_UP && wlan_post_assoc_settled(now_ms, up_ms, ack_ms)) {
+		if (eff_now <= 15000ULL) {
+			eff_now += 15001ULL;
+			if (eff_last != 0ULL) {
+				eff_last += 15001ULL;
+			}
+		}
+		eff_up = eff_now - 15000ULL;
+	}
+	return wlan_scan_should_coalesce_ex(state, have_bss, named, assoc_scan, dark, dark_override_ms,
+	    touch_active, passive_or_null, weak_active_traffic, eff_now, eff_up, eff_last, sleep_ms_out);
+}
+/* ---- End pure Wave-56 per-channel air-scan cooldown --------------------------------------------- */
+
+static LCK_GRP_DECLARE(wlan_air_lck_grp, "dwlan-air");
+static LCK_MTX_DECLARE(wlan_air_lock, &wlan_air_lck_grp);
+static struct wlan_air_scan_cache wlan_air_cache;
+
+static void
+wlan_air_cache_reset(void)
+{
+	lck_mtx_lock(&wlan_air_lock);
+	wlan_air_scan_reset(&wlan_air_cache);
+	lck_mtx_unlock(&wlan_air_lock);
+}
+
+static void
+wlan_air_cache_mark(const uint16_t *freqs, uint32_t count, uint64_t now_ms)
+{
+	lck_mtx_lock(&wlan_air_lock);
+	wlan_air_scan_mark(&wlan_air_cache, freqs, count, now_ms);
+	lck_mtx_unlock(&wlan_air_lock);
+}
+
+static bool
+wlan_air_cache_recent(const uint16_t *freqs, uint32_t count, uint64_t now_ms, uint64_t win_ms)
+{
+	bool recent;
+
+	lck_mtx_lock(&wlan_air_lock);
+	recent = wlan_air_scan_all_recent(&wlan_air_cache, freqs, count, now_ms, win_ms);
+	lck_mtx_unlock(&wlan_air_lock);
+	return recent;
+}
+
+static void
+sta_clear_scan_cache(void)
+{
+	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+	wlan_air_cache_reset();
+}
+
+static void
+ms_interruptible(uint32_t total_ms)
+{
+	uint32_t done = 0u;
+
+	while (done < total_ms) {
+		if (redwood_sta_has_urgent_work != NULL && redwood_sta_has_urgent_work()) {
+			break;
+		}
+		uint32_t step = total_ms - done;
+		if (step > 40u) {
+			step = 40u;
+		}
+		ms(step);
+		done += step;
+	}
+}
+
+static int
+wlan_fresh_bss_count(bool joined, const uint8_t *cur_bssid)
+{
+	int raw_n, fresh = 0;
+	uint32_t stale_limit = joined ? 120000u : 60000u;
+
+	if (nw_wifi_bss_count == NULL) {
+		return 0;
+	}
+	raw_n = nw_wifi_bss_count();
+	if (raw_n <= 0) {
+		return 0;
+	}
+	if (nw_wifi_bss_get == NULL) {
+		return raw_n;
+	}
+	struct nw_bss_info *b = kalloc_data(sizeof(*b), Z_WAITOK);
+	if (b == NULL) {
+		return raw_n;
+	}
+	for (int i = 0; i < raw_n; i++) {
+		if (nw_wifi_bss_get(i, b) != 0) {
+			continue;
+		}
+		if (joined && cur_bssid != NULL && memcmp(b->bssid, cur_bssid, 6) == 0) {
+			continue;
+		}
+		if (b->age_ms <= stale_limit) {
+			fresh++;
+		}
+	}
+	kfree_data(b, sizeof(*b));
+	return fresh;
+}
+
 static int
 sta_scan(const struct redwood_sta_scan *what)
 {
 	static int32_t assoc_scan = -1;
 	struct nw_wifi_status s;
-	int have = nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0;
+	int have = 0;
 	uint64_t now = cont_ms();
 	uint64_t up_ms = __atomic_load_n(&link_up_ms, __ATOMIC_ACQUIRE);
+	uint64_t ack_ms = __atomic_load_n(&dhcp_ack_ms, __ATOMIC_ACQUIRE);
 	uint64_t last_scan = __atomic_load_n(&last_air_scan_ms, __ATOMIC_ACQUIRE);
 	bool named = what != NULL && what->ssid_length != 0;
 	bool dark = false;
@@ -1703,11 +2003,13 @@ sta_scan(const struct redwood_sta_scan *what)
 		return ENETDOWN;
 	}
 	if (what != NULL && what->skip_air) {
-		ms(20);
+		/* Ensure _Apple80211ScanAsync has armed asyncScanPending=1 before EVENT_SCAN_DONE posts. */
+		ms(35);
 		return 0;
 	}
 	if (assoc_scan < 0) {
-		uint32_t v = 0;
+		/* Wave-56: enable bright settled associated scans by default (matching real iPhone & stock Android); dadawifi_assocscan=0 opts out. */
+		uint32_t v = 1;
 
 		(void)PE_parse_boot_argn("dadawifi_assocscan", &v, sizeof(v));
 		assoc_scan = v != 0 ? 1 : 0;
@@ -1716,6 +2018,7 @@ sta_scan(const struct redwood_sta_scan *what)
 	if (nw_wifi_status_get != NULL) {
 		nw_wifi_status_get(&s);
 	}
+	have = wlan_fresh_bss_count(s.state >= NW_STA_AUTH, s.bssid);
 	{
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		extern uint64_t redwood_touch_last __attribute__((weak));
@@ -1743,25 +2046,89 @@ sta_scan(const struct redwood_sta_scan *what)
 	}
 	uint64_t lt = __atomic_load_n(&last_traffic_ms, __ATOMIC_RELAXED);
 	bool weak_active = wlan_rssi_is_weak_cached() && lt != 0ULL && now >= lt && (now - lt) < 3000ULL;
+	bool settled = (s.state == NW_STA_UP) && wlan_post_assoc_settled(now, up_ms, ack_ms);
+	/*
+	 * Wave-56b: When bright, just associated, and 0 fresh neighbor APs exist (e.g. Settings Wi-Fi
+	 * hard-toggle OFF->ON where a 1-ch AutoJoin scan preceded ASSOCIATE), wait briefly (<= 800 ms,
+	 * interruptible) for DHCPv4 ACK + 200 ms settle instead of coalescing & discarding Settings'
+	 * initial UI scan (which otherwise puts WFScanManager to sleep for its 10 s refresh timer!).
+	 */
+	if (s.state == NW_STA_UP && !dark && assoc_scan != 0 && !named && have == 0 && !settled &&
+	    up_ms != 0ULL && now >= up_ms && (now - up_ms) < 2000ULL) {
+		uint32_t waited = 0u;
+		while (waited < 800u) {
+			if (__atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u ||
+			    (redwood_sta_has_urgent_work != NULL && redwood_sta_has_urgent_work())) {
+				break;
+			}
+			now = cont_ms();
+			ack_ms = __atomic_load_n(&dhcp_ack_ms, __ATOMIC_ACQUIRE);
+			if (wlan_post_assoc_settled(now, up_ms, ack_ms)) {
+				settled = true;
+				break;
+			}
+			ms(25);
+			waited += 25u;
+		}
+		now = cont_ms();
+		ack_ms = __atomic_load_n(&dhcp_ack_ms, __ATOMIC_ACQUIRE);
+		settled = wlan_post_assoc_settled(now, up_ms, ack_ms);
+	}
+	const uint16_t *req_freqs = (what != NULL && what->frequency_count > 0) ? what->frequencies : NULL;
+	uint32_t req_fcnt = (req_freqs != NULL) ? what->frequency_count : 0u;
+	/*
+	 * Wave-56b per-channel + full-band air-scan cache gate (UniXNU WifiScanPolicy.h):
+	 *   - Associated bright settled wildcard scan: coalesce ONLY if EVERY requested channel
+	 *     (or full-band sweep when req_fcnt == 0) was scanned within win_ms (20 s normal, 45 s weak active).
+	 *     Prevents a 1-channel connect scan from poisoning last_air_scan_ms and blocking Settings!
+	 *   - Unjoined bright wildcard scan (outside active-touch scroll deferral): same guard over 4.5 s
+	 *     so a 1-channel scan never blocks a subsequent full-band Settings scan.
+	 */
+	uint64_t eff_last_scan = last_scan;
+	if (!dark && !named && have > 0) {
+		if (s.state == NW_STA_UP && assoc_scan != 0 && settled) {
+			uint64_t win_ms = weak_active ? 45000ULL : 20000ULL;
+			if (!wlan_air_cache_recent(req_freqs, req_fcnt, now, win_ms)) {
+				eff_last_scan = 0ULL;
+			}
+		} else if (s.state < NW_STA_AUTH && !((what == NULL || what->passive) && touch_active)) {
+			if (!wlan_air_cache_recent(req_freqs, req_fcnt, now, 4500ULL)) {
+				eff_last_scan = 0ULL;
+			}
+		}
+	}
 	/* Atomic snapshot equivalent to wlan_unjoined_scan_coalesce_ms(dark, wlan_dark_scan_ms) */
-	if (wlan_scan_should_coalesce_ex(s.state, have, named, assoc_scan != 0, dark,
+	if (wlan_scan_should_coalesce_w56(s.state, have, named, assoc_scan != 0, dark,
 	    __atomic_load_n(&wlan_dark_scan_ms, __ATOMIC_ACQUIRE), touch_active,
-	    what == NULL || what->passive, weak_active, now, up_ms, last_scan, &sleep_ms)) {
+	    what == NULL || what->passive, weak_active, now, up_ms, ack_ms, eff_last_scan, &sleep_ms)) {
 		__atomic_fetch_add(&scan_coalesced, 1u, __ATOMIC_RELAXED);
 		if (dark) {
 			__atomic_fetch_add(&dark_scan_coalesced, 1u, __ATOMIC_RELAXED);
 		}
-		ms(sleep_ms);
+		if (sleep_ms < 35u) {
+			sleep_ms = 35u;
+		}
+		uint32_t pace_ms = (redwood_sta_has_urgent_work != NULL && have > 0) ?
+		    wlan_coalesced_pace_ms(s.state, dark, named, sleep_ms) : sleep_ms;
+		if (pace_ms > sleep_ms) {
+			ms_interruptible(pace_ms);
+		} else {
+			ms(sleep_ms);
+		}
 		return 0;
 	}
-	if (nw_wifi_scan == NULL) {
+	if (nw_wifi_scan == NULL && nw_wifi_scan_frequencies == NULL) {
 		return ENXIO;
 	}
 	__atomic_store_n(&ev_scan_done, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&ev_unsolicited_scan, 0, __ATOMIC_RELEASE);
 	{
 		size_t slen = named ? (what->ssid_length > 32 ? 32 : what->ssid_length) : 0;
-		int rc = nw_wifi_scan(named ? what->ssid : NULL, slen);
+		const uint16_t *freqs = req_freqs;
+		size_t fcnt = req_fcnt;
+		int rc = (nw_wifi_scan_frequencies != NULL) ?
+		    nw_wifi_scan_frequencies(named ? what->ssid : NULL, slen, freqs, fcnt) :
+		    nw_wifi_scan(named ? what->ssid : NULL, slen);
 		if (rc != 0) {
 			say("scan request failed: %d\n", rc);
 			return EIO;
@@ -1771,6 +2138,8 @@ sta_scan(const struct redwood_sta_scan *what)
 	/* a scan that runs already (the driver's own first one) ends as this one would */
 	if (!wait_flag(&ev_scan_done, 15000)) {
 		say("a scan did not end in 15 s: what was heard so far is answered\n");
+	} else if (!named) {
+		wlan_air_cache_mark(req_freqs, req_fcnt, cont_ms());
 	}
 	__atomic_store_n(&ev_unsolicited_scan, 0, __ATOMIC_RELEASE);
 	return 0;
@@ -1894,6 +2263,8 @@ sta_join(const struct redwood_sta_join *what)
 			wlan_wake_driver();
 			if (!wait_flag(&ev_scan_done, 15000)) {
 				say("pre-join vdev clean scan timed out after 15 s\n");
+			} else if (slen == 0) {
+				wlan_air_cache_mark(NULL, 0u, cont_ms());
 			}
 		} else {
 			say("pre-join vdev clean scan request failed\n");
@@ -1946,6 +2317,8 @@ sta_join(const struct redwood_sta_join *what)
 				wlan_wake_driver();
 				if (!wait_flag(&ev_scan_done, 15000)) {
 					say("post-ENOENT refresh scan timed out after 15 s\n");
+				} else if (slen == 0) {
+					wlan_air_cache_mark(NULL, 0u, cont_ms());
 				}
 				__atomic_store_n(&ev_unsolicited_scan, 0, __ATOMIC_RELEASE);
 				continue;
@@ -2111,6 +2484,7 @@ static struct redwood_sta_ops wlan_ops = {
 	.leave = sta_leave,
 	.state = sta_state,
 	.channels = sta_channels,
+	.clear_scan_cache = sta_clear_scan_cache,
 };
 
 /* from the driver's loop: the station is attached once the driver's initial boot scan has succeeded (stage >= 6) */

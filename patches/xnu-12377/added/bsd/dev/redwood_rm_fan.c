@@ -1152,6 +1152,7 @@ static volatile int      g_soc_ema_dc = -2730;  /* Wave-6 de-glitched SoC EMA (0
 static volatile int      g_want_duty;           /* target effective duty before acoustic ramp */
 static volatile bool     g_fast_charging;       /* PMIH010X CHGR_STATUS_1 in fast/taper charge */
 static struct fan_stall_fsm_w7 g_stall;         /* Wave-7 active 0-RPM stall & kick-retry FSM */
+static uint32_t g_stall_reset_pending;          /* Wave-56 atomic OFF->ON stall-latch reset request */
 static struct fan_wear_w8      g_wear;          /* Wave-8 low-RPM degradation & RAM-only spin wear */
 static struct fan_thrash_w8    g_thrash;        /* Wave-8 high-frequency toggle-thrash guard */
 static volatile bool           g_low_batt_cap;  /* Wave-9 low-battery (<=15% unplugged) 65% auto cap */
@@ -1881,8 +1882,8 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 			g_fast_charging = false;
 			g_low_batt_cap = false;
 		}
-		if (immediate_stop) {
-			/* Explicit user OFF (manual==0 && auto==0) resets stall latch so user can retry after clearing debris. */
+		if (immediate_stop || __atomic_exchange_n(&g_stall_reset_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+			/* Explicit user OFF (including rapid OFF->ON before worker woke) resets stall latch. */
 			if (g_stall.stalled || g_stall.kicking || g_stall.zero_streak > 0u) {
 				fan_stall_reset_w7(&g_stall, true);
 			}
@@ -2084,6 +2085,9 @@ sysctl_nx789j_fan_duty(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 		return EIO;
 	}
 	g_target_duty = val;
+	if (val == 0 && g_auto_mode <= 0) {
+		__atomic_store_n(&g_stall_reset_pending, 1u, __ATOMIC_RELEASE);
+	}
 	fan_signal_worker();
 	return 0;
 }
@@ -2122,6 +2126,9 @@ sysctl_nx789j_fan_auto(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 		g_auto_soc_active = false;
 		g_batt_ema_dc = -2730;
 		g_soc_ema_dc = -2730;
+		if (g_target_duty <= 0) {
+			__atomic_store_n(&g_stall_reset_pending, 1u, __ATOMIC_RELEASE);
+		}
 	}
 	fan_signal_worker();
 	return 0;

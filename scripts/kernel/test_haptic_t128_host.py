@@ -404,6 +404,19 @@ static void test_wave15_aw86927_enhancements(void) {
     assert(haptic_serve_should_wake_now(false, false, 1u, bid1, 5000ull, 5000ull, &st));
     assert(haptic_serve_should_wake_now(false, false, 1u, bid1 - 1u, 1000ull, 5000ull, &st));
     assert(haptic_serve_should_wake_now(true, false, 1u, bid1, 1000ull, 5000ull, &st));
+
+    /* Wave-56: IDLE with partial <1-period burst (burst==true, queued==0) MUST NOT busy-spin wake_now! */
+    haptic_stream_init(&st, true, 0x80u);
+    memset(pcm, 0, 256 * sizeof(int16_t));
+    fill_sine(pcm, 256, 167.2, 8000.0 / 32767.0, 0); /* 256 < 287 samples -> burst=true, queued=0 */
+    assert(!haptic_stream_push_pcm(&st, pcm, 256, TEST_THRESH));
+    assert(st.burst && haptic_stream_queued(&st) == 0u);
+    assert(!haptic_serve_should_wake_now(false, false, 0u, 0u, 1000ull, 5000ull, &st));
+    assert(haptic_serve_wait_us(0u, 1000ull, 0ull, 0ull, 0ull, 0u, true) == 4000ull);
+    /* Once chunk 2 finishes the period (queued > 0), IDLE wakes immediately */
+    assert(haptic_stream_push_pcm(&st, pcm, 256, TEST_THRESH));
+    assert(haptic_stream_queued(&st) > 0u);
+    assert(haptic_serve_should_wake_now(false, false, 0u, 0u, 1000ull, 5000ull, &st));
     printf("  Wave-15 AW86927: icache=%u/%u tail=%u dropped=%u(idle=1) attack_wav=1 min_gain=0x%02x preempt=OK\n",
            cache_hits, i2c_puts, tail_suppressed, st.low_noise_drops, light.gain);
 }

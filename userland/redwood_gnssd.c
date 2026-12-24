@@ -1669,13 +1669,22 @@ gnssd_prepare_cold_start_assist(int fd, const char *xtra_path,
 	}
 }
 
+static inline bool
+rw_gnssd_demand_pid_restarted(uint32_t prev_pid, uint32_t cur_pid)
+{
+	return prev_pid > 1u && cur_pid > 1u && prev_pid != cur_pid;
+}
+
 static uint64_t
-gnssd_read_demand_state(int demand_tok)
+gnssd_read_demand_state(int demand_tok, uint32_t *pid_out)
 {
 	uint64_t raw = 0ULL;
 	bool is_pid = false;
 	uint32_t pid = 0u;
 
+	if (pid_out != NULL) {
+		*pid_out = 0u;
+	}
 	if (demand_tok == NOTIFY_TOKEN_INVALID) {
 		return 0ULL;
 	}
@@ -1687,6 +1696,9 @@ gnssd_read_demand_state(int demand_tok)
 		/* If locationd was SIGKILLed / Jetsammed without running its destructor, drop demand */
 		if (kill((pid_t)pid, 0) < 0 && errno == ESRCH) {
 			return 0ULL;
+		}
+		if (pid_out != NULL) {
+			*pid_out = pid;
 		}
 	}
 	return decoded;
@@ -1912,6 +1924,7 @@ main(int argc, char **argv)
 	uint64_t last_imu_ts = 0ULL;
 	double last_gx = 0.0, last_gy = 0.0, last_gz = 0.0;
 	bool have_gyro_state = false;
+	uint32_t last_demand_pid = 0u;
 
 	while (!g_stop) {
 		struct redwood_gps_event ev;
@@ -1924,7 +1937,24 @@ main(int argc, char **argv)
 			gnssd_ensure_demand_notify(true, &demand_fd, &demand_tok,
 			    now_ms, &next_notify_retry_ms, &notify_retry_streak);
 			gnssd_drain_demand_fd(demand_fd);
-			uint64_t dcnt = gnssd_read_demand_state(demand_tok);
+			uint32_t cur_pid = 0u;
+			uint64_t dcnt = gnssd_read_demand_state(demand_tok, &cur_pid);
+			if (rw_gnssd_demand_pid_restarted(last_demand_pid, cur_pid)) {
+				/* Wave-56: locationd restarted within grace window -> tear down stale CLSimulationManager proxy. */
+				if (sim_mgr != nil) {
+					void *pool = objc_autoreleasePoolPush();
+					((void (*)(id, SEL))objc_msgSend)(sim_mgr, sel_registerName("release"));
+					objc_autoreleasePoolPop(pool);
+					sim_mgr = nil;
+				}
+				fsm.sim_active = false;
+				last_sim_retry_ms = 0ULL;
+				fprintf(stderr, "[redwood-gnssd] locationd PID changed (%u -> %u): rebuilding CLSimulationManager\n",
+				    last_demand_pid, cur_pid);
+			}
+			if (cur_pid > 1u) {
+				last_demand_pid = cur_pid;
+			}
 			enum rw_gnssd_demand_action dact = rw_gnssd_demand_step(&demand_fsm, dcnt, now_ms);
 			if (dact == RW_GNSSD_DEMAND_START) {
 				rw_gnssd_sim_fsm_reset_session(&fsm);

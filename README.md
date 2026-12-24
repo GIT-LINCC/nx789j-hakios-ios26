@@ -14,6 +14,11 @@
 
 当前主分支（`main`）最新进展已领先最新正式预编译 Release **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)**（`2026-12-13`）。近期主要更新如下：
 
+- **Wi-Fi 秒级开关/扫描、全量系统开关加固与后台异常功耗治理（`main`）**：
+  - 修复 iOS 26.6.2（`23G90`）`SCAN_TYPE_CACHED` 异步扫描路径导致 `wifid` 命令队列 30 s 死锁、单信道/定向扫描污染缓存、关 Wi-Fi 残留幽灵 BSS 与 DHCP 后 10–15 s 扫不到周边网络的问题；优化 `ath12k` 主动驻留（`dwell_time_active=30`）、移除 11D 阻塞并扩容 `MAX_BSS=96`，加入设置页空闲 `1.5 s` 防空转节流；真机实测控制中心（`~2.9 s`）与设置页（`1.1–2.7 s`）反复硬开关均可秒连且完整弹出周边网络列表；
+  - 同步加固全量系统开关状态机（蜂窝 IPA 拥塞复位与 QMUX `STOP_NET` 幂等清理、定位 GNSS 进程重启探测、手电筒/显示背光/马达边界保护、散热风扇原子堵转锁存清除与 CC 并发防抖），连续运行 7 小时后真机逐项验证 Wi-Fi、蓝牙、飞行模式、蜂窝数据、定位、手电筒、散热风扇与亮度条全部正常响应；
+  - 在 XNU 补齐后台失控第三方应用 2-strike CPUMON 熔断保护（收紧 `PRIV_PROC_CPUMON_OVERRIDE` 权限校验，后台超 `75% / 60 s` 触发终止并豁免前台应用、实时音频与系统守护进程），根治后台异常死循环导致的无故发热。
+
 - **SM8750 SE4 20 MHz GSI DMA + 原厂 Goodix GT9916 THP 触控闭环与 `gpu55-tu41` 性能温控升级（`main`）**：
   - 触控内核驱动（`hakios_nx789j_touch.c`）接通 SM8750 QUPv3 SE4 + `gpi_dma1` 20 MHz 单次突发全双工 GSI/GPI DMA（单帧 1,990 B 均值 `~0.84 ms`、`errs=0`），实现 `/dev/nx789j-thp` 20 槽环形桥接、原厂 `zte_tpd.ko` 挂起/唤醒两字节事件闭环（`last_wake_ms=66 ms`，息屏 `0.0% CPU`）与 125 Hz 静按零 boost 保活（`redwood_touch_post_stationary`），解决游戏静按掉帧问题；
   - 新增 `redwood_thpd`（`arm64` + `custom-x18-abi`）通过 Bionic ELF 加载器原生托管本机自备原厂 MR1 `libgdix_tsc.so`/`libgdix_tsa.so`/`libgdix_afeH018AM2900.so`（不入 Git，未部署时零报错自动回落内核协调模式），实测亮屏 `446–449 Hz` 稳态零错帧；
@@ -44,7 +49,7 @@
 | 硬件视频编解码 | 正常 | Iris VPU v3.5 系统级 `libredwood-vt.dylib`，支持 H.264/HEVC 4K 及 10-bit P010/HLG |
 | CPU 与温控风扇 | 正常 | Oryon 3 档策略（`hw.nx789j_cpu_profile`），Geekbench 5 实测 2071 / 7375，支持主动风扇温控 |
 | 5G/LTE 基带与通话 | 正常 | 5G/LTE 数据、VoLTE 通话、短信、独立听筒与 `AMIC3` 主麦，`LUN 5` 永久只读 |
-| Wi-Fi 7 与蓝牙 5.4 | 正常 | WCN7860 80 MHz 2SS（L1.1 省电 + 固件异常自动切 5G），QCC2072 蓝牙与蓝牙音频 |
+| Wi-Fi 7 与蓝牙 5.4 | 正常 | WCN7860 80 MHz 2SS（L1.1 省电、秒级开关/扫描与固件异常自动切 5G），QCC2072 蓝牙与蓝牙音频 |
 | 存储与持久化 | 正常 | 只读 APFS 系统卷（7.72 GiB）+ 可写 HFSX+Journal `/private/var`（5.5 GiB，支持 FPFS `fsctl` 与原子 `clonefile`）+ 完整 `/private/var/mobile` USB MTP + CJK 字体包 |
 | 相机（四摄） | 可用（持续调优） | 主摄 / 超广角 / 2x ISZ / 前置 UDC 接入原厂多帧与 HDR 库；暗室场景较接近原厂，户外逆光/夜景及 `pLTMStats` 仍在完善 |
 | 传感器、GNSS 与 NFC | 正常 | ADSP 传感器、L1+L5 GNSS、ST21NFC、AW86927 线性马达与物理静音滑块 |

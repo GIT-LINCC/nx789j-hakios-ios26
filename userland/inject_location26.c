@@ -204,56 +204,37 @@ rw_loc_process_role(const char *progname)
 static inline bool
 rw_loc_verify_heading_type_encoding(const char *enc)
 {
-	const char *p;
-	int d_cnt = 0;
-	int i_cnt = 0;
+	const char *p = enc;
+	int d_cnt = 0, i_cnt = 0;
 
-	if (enc == NULL) {
+	if (p == NULL) {
 		return false;
 	}
-	p = enc;
-	while (*p != '\0' && *p != '{') {
-		p++;
-	}
-	if (*p != '{') {
-		return false;
-	}
-	while (*p != '\0' && *p != '=') {
-		p++;
-	}
+	while (*p != '\0' && *p != '{') p++;
+	while (*p != '\0' && *p != '=') p++;
 	if (*p != '=') {
 		return false;
 	}
-	p++;
-	while (*p != '\0' && *p != '}') {
+	for (p++; *p != '\0' && *p != '}'; p++) {
 		if (*p == '"') {
-			p++;
-			while (*p != '\0' && *p != '"') {
-				p++;
-			}
-			if (*p == '"') {
-				p++;
-			}
-			continue;
-		}
-		if (*p == 'd') {
-			if (i_cnt > 0) {
+			for (p++; *p != '\0' && *p != '"'; p++) {}
+			if (*p != '"') {
 				return false;
 			}
+		} else if (*p == 'd' && i_cnt == 0) {
 			d_cnt++;
 		} else if (*p == 'i') {
 			i_cnt++;
 		} else {
 			return false;
 		}
-		p++;
 	}
 	return (*p == '}') && (d_cnt == 10) && (i_cnt == 2);
 }
 
 /* ---- Pure-C angle & WMM-2025 geomagnetic declination helpers ---- */
 
-static inline double
+static __attribute__((noinline, unused)) double
 rw_wrap_deg360(double deg)
 {
 	double r = fmod(deg, 360.0);
@@ -383,7 +364,7 @@ rw_compass_init(struct rw_compass_state *st)
 	}
 }
 
-static inline void
+static __attribute__((noinline, unused)) void
 rw_compass_update_location(struct rw_compass_state *st, double lat_deg, double lon_deg)
 {
 	if (st == NULL || !isfinite(lat_deg) || !isfinite(lon_deg)) {
@@ -785,7 +766,9 @@ rw_parse_sensor_stats_mag(const char *stats, int32_t *mx_mut, int32_t *my_mut,
 	p = strstr(stats, "mag_mut=(");
 	if (p != NULL && sscanf(p, "mag_mut=(%d,%d,%d,a=%d)", &mx, &my, &mz, &acc) == 4) {
 		ok = true;
-	} else if ((p = strstr(stats, "mag_ut=(")) != NULL) {
+	}
+#ifdef RW_LOCATION_HOST_TEST
+	else if ((p = strstr(stats, "mag_ut=(")) != NULL) {
 		double dx = 0.0, dy = 0.0, dz = 0.0;
 		if (sscanf(p, "mag_ut=(%lf,%lf,%lf,a=%d)", &dx, &dy, &dz, &acc) == 4) {
 			mx = (int)llround(dx * 1000.0);
@@ -794,6 +777,7 @@ rw_parse_sensor_stats_mag(const char *stats, int32_t *mx_mut, int32_t *my_mut,
 			ok = true;
 		}
 	}
+#endif
 	if (!ok) {
 		return false;
 	}
@@ -1173,9 +1157,11 @@ rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gp
 	st->gnss.source = RW_LOC_SRC_GNSS;
 	st->gnss.lat_deg = lat;
 	st->gnss.lon_deg = lon;
+	st->gnss.hor_acc_m = hacc;
+	st->gnss.mono_ms = now_mono_ms;
+#if defined(RW_LOCATION_HOST_TEST) || RW_LOC_HAS_EMBEDDED_EKF
 	st->gnss.alt_m = ((ev->valid_mask & RW_LOC_GPS_VALID_ALT_MSL) != 0u) ?
 	    ((double)ev->alt_msl_mm * 1e-3) : 0.0;
-	st->gnss.hor_acc_m = hacc;
 	st->gnss.vert_acc_m = ((ev->valid_mask & RW_LOC_GPS_VALID_VERT_UNC) != 0u &&
 	    ev->vert_unc_mm > 0) ? ((double)ev->vert_unc_mm * 1e-3) : -1.0;
 	st->gnss.speed_m_s = ((ev->valid_mask & RW_LOC_GPS_VALID_SPEED) != 0u &&
@@ -1184,8 +1170,8 @@ rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gp
 	    ev->heading_mdeg >= 0 && ev->heading_mdeg <= 360000) ?
 	    ((double)ev->heading_mdeg * 1e-3) : -1.0;
 	st->gnss.utc_ms = ev->utc_ms;
-	st->gnss.mono_ms = now_mono_ms;
 	st->gnss.sv_tracking = ev->sv_tracking;
+#endif
 	st->has_gnss = true;
 	st->gnss_accepted++;
 	return true;
@@ -1207,9 +1193,11 @@ rw_loc_fusion_ingest_wifi(struct rw_loc_fusion_state *st, double lat_deg, double
 	st->wifi.lat_deg = lat_deg;
 	st->wifi.lon_deg = lon_deg;
 	st->wifi.hor_acc_m = hor_acc_m;
+#ifdef RW_LOCATION_HOST_TEST
 	st->wifi.vert_acc_m = -1.0;
 	st->wifi.speed_m_s = -1.0;
 	st->wifi.course_deg = -1.0;
+#endif
 	st->wifi.mono_ms = now_mono_ms;
 	st->has_wifi = true;
 	return true;
@@ -1346,6 +1334,12 @@ rw_loc_demand_encode_pid(uint32_t pid)
 	return (pid > 0u) ? (RW_LOC_DEMAND_PID_TAG | (uint64_t)(pid & 0x7FFFFFFFu)) : 0ULL;
 }
 
+static inline uint64_t
+rw_loc_demand_for_enabled(int enabled_state, uint32_t pid)
+{
+	return (enabled_state == 0) ? 0ULL : rw_loc_demand_encode_pid(pid);
+}
+
 /* ========================================================================== *
  * Darwin / iOS 26 Runtime Integration (arm64e dylib only; skipped in tests)  *
  * ========================================================================== */
@@ -1353,7 +1347,6 @@ rw_loc_demand_encode_pid(uint32_t pid)
 #ifndef RW_LOCATION_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -1431,90 +1424,113 @@ rw_responds(id obj, SEL sel)
 static void
 rw_mkdir_p(const char *path, mode_t mode)
 {
-	char tmp[256];
-	size_t len = 0u;
+	char tmp[96];
+	size_t n = 0u;
 
-	if (path == NULL) {
-		return;
-	}
-	while (path[len] != '\0') {
-		if (len + 1u >= sizeof(tmp)) {
-			return;
-		}
-		tmp[len] = path[len];
-		len++;
-	}
-	if (len == 0u) {
-		return;
-	}
-	tmp[len] = '\0';
-	for (char *p = tmp + 1; *p != '\0'; p++) {
-		if (*p == '/') {
-			*p = '\0';
+	while (path[n] != '\0' && n + 1u < sizeof(tmp)) {
+		tmp[n] = path[n];
+		if (n > 0u && tmp[n] == '/') {
+			tmp[n] = '\0';
 			(void)mkdir(tmp, mode);
-			*p = '/';
+			tmp[n] = '/';
 		}
+		n++;
 	}
+	tmp[n] = '\0';
 	(void)mkdir(tmp, mode);
 }
 
-/* ---- Role 1: locationd startup hygiene (zero background threads, fast ExitTimeOut=3) ---- */
+/* ---- Role 1: locationd startup hygiene & runtime Location Services toggle sync ---- */
 
-static inline void
+static int g_locd_demand_tok;           /* valid iff g_locd_demand_ok (zero-init -> __bss, 0 __DATA file bytes!) */
+static bool g_locd_demand_ok;
+static uint8_t g_locd_last_en_plus1;    /* 0=unset, 1=disabled(0), 2=enabled(1) (zero-init -> __bss!) */
+static uint32_t g_locd_pid;
+
+static int
+rw_locationd_sync_pref(bool allow_seed)
+{
+	CFStringRef k_en = CFSTR("LocationServicesEnabledIn8.0");
+	CFStringRef k_dom = CFSTR("com.apple.locationd");
+	CFStringRef k_mob = CFSTR("mobile");
+	int en = -1;
+	bool seeded = false;
+
+	(void)CFPreferencesSynchronize(k_dom, k_mob, kCFPreferencesCurrentHost);
+	CFPropertyListRef cur = CFPreferencesCopyValue(k_en, k_dom, k_mob, kCFPreferencesCurrentHost);
+	if (cur == NULL) {
+		if (allow_seed) {
+			CFPreferencesSetValue(k_en, kCFBooleanTrue, k_dom, k_mob, kCFPreferencesCurrentHost);
+			(void)CFPreferencesSynchronize(k_dom, k_mob, kCFPreferencesCurrentHost);
+			seeded = true;
+			en = 1;
+		}
+	} else {
+		if (CFGetTypeID(cur) == CFBooleanGetTypeID()) {
+			en = CFBooleanGetValue((CFBooleanRef)cur) ? 1 : 0;
+		}
+		CFRelease(cur);
+	}
+	uint8_t enc = (en >= 0) ? (uint8_t)(en + 1) : 0u;
+	if (g_locd_demand_ok && (allow_seed || (enc != 0u && enc != g_locd_last_en_plus1))) {
+		g_locd_last_en_plus1 = enc;
+		(void)notify_set_state(g_locd_demand_tok, rw_loc_demand_for_enabled(en, g_locd_pid));
+		(void)notify_post(RW_LOC_DEMAND_NOTIFY_NAME);
+	}
+	return seeded ? 2 : en;
+}
+
+static void
+rw_locd_prefs_cb(CFNotificationCenterRef center, void *obs, CFNotificationName name,
+    const void *obj, CFDictionaryRef info)
+{
+	(void)center;
+	(void)obs;
+	(void)name;
+	(void)obj;
+	(void)info;
+	(void)rw_locationd_sync_pref(false);
+}
+
+static int
+rw_cls_supported(const char *cls_name)
+{
+	Class c = objc_getClass(cls_name);
+	SEL s = sel_registerName("isSupported");
+	if (c != Nil && rw_responds((id)c, s)) {
+		return ((BOOL (*)(Class, SEL))objc_msgSend)(c, s) ? 1 : 0;
+	}
+	return -1;
+}
+
+static void
 rw_locationd_init(void)
 {
-	CFPropertyListRef cur;
-	bool seeded = false;
-	int enabled_state = -1;
-	int dtok = 0;
-	pid_t pid = getpid();
 	void *pool = objc_autoreleasePoolPush();
+	g_locd_pid = (uint32_t)getpid();
 
 	rw_mkdir_p("/private/var/root/Library/Caches/locationd", 0755);
 	rw_mkdir_p("/private/var/db/locationd", 0755);
 	rw_mkdir_p("/private/var/mobile/Library/locationd", 0755);
 
+	g_locd_demand_ok = (notify_register_check(RW_LOC_DEMAND_NOTIFY_NAME, &g_locd_demand_tok) == NOTIFY_STATUS_OK);
 	/*
-	 * 23G90 locationd 0x100512d1c -> 0x100512e40 reads:
-	 *   CFPreferencesCopyValue(CFSTR("LocationServicesEnabledIn8.0"),
-	 *                          CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost)
-	 * Only seed true if completely absent (NULL) on a fresh boot; NEVER override explicit user false!
+	 * 23G90 locationd reads LocationServicesEnabledIn8.0 in mobile/com.apple.locationd.
+	 * Seed true ONLY if absent on fresh boot, and observe runtime toggles via Darwin notify.
 	 */
-	CFStringRef k_en = CFSTR("LocationServicesEnabledIn8.0");
-	CFStringRef k_dom = CFSTR("com.apple.locationd");
-	CFStringRef k_mob = CFSTR("mobile");
-
-	cur = CFPreferencesCopyValue(k_en, k_dom, k_mob, kCFPreferencesCurrentHost);
-	if (cur == NULL) {
-		CFPreferencesSetValue(k_en, kCFBooleanTrue, k_dom, k_mob, kCFPreferencesCurrentHost);
-		(void)CFPreferencesSynchronize(k_dom, k_mob, kCFPreferencesCurrentHost);
-		seeded = true;
-		enabled_state = 1;
-	} else {
-		if (CFGetTypeID(cur) == CFBooleanGetTypeID()) {
-			enabled_state = CFBooleanGetValue((CFBooleanRef)cur) ? 1 : 0;
+	int st = rw_locationd_sync_pref(true);
+	if (g_locd_demand_ok) {
+		CFNotificationCenterRef dc = CFNotificationCenterGetDarwinNotifyCenter();
+		if (dc != NULL) {
+			CFNotificationCenterAddObserver(dc, NULL, rw_locd_prefs_cb,
+			    CFSTR("com.apple.locationd/Prefs"), NULL,
+			    CFNotificationSuspensionBehaviorDeliverImmediately);
 		}
-		CFRelease(cur);
 	}
-
-	int wifi_loc_sup = -1;
-	int wifi_svc_sup = -1;
-	Class wlp = objc_getClass("CLWifiLocationProviderAdapter");
-	Class wsv = objc_getClass("CLWifiServiceAdapter");
-	SEL s_sup = sel_registerName("isSupported");
-	if (wlp != Nil && rw_responds((id)wlp, s_sup)) {
-		wifi_loc_sup = ((BOOL (*)(Class, SEL))objc_msgSend)(wlp, s_sup) ? 1 : 0;
-	}
-	if (wsv != Nil && rw_responds((id)wsv, s_sup)) {
-		wifi_svc_sup = ((BOOL (*)(Class, SEL))objc_msgSend)(wsv, s_sup) ? 1 : 0;
-	}
-
-	if (notify_register_check(RW_LOC_DEMAND_NOTIFY_NAME, &dtok) == NOTIFY_STATUS_OK) {
-		(void)notify_set_state(dtok, enabled_state == 0 ? 0ULL : rw_loc_demand_encode_pid((uint32_t)pid));
-		(void)notify_post(RW_LOC_DEMAND_NOTIFY_NAME);
-	}
-	say("[redwood26-location] locationd ready (pid=%d, loc_en=%d%s, wifi_loc=%d, wifi_svc=%d)\n",
-	    (int)pid, enabled_state, seeded ? ":seeded" : "", wifi_loc_sup, wifi_svc_sup);
+	say("[redwood26-location] locationd ready (pid=%u, loc_en=%d%s, wifi_loc=%d, wifi_svc=%d)\n",
+	    g_locd_pid, st == 2 ? 1 : st, st == 2 ? ":seeded" : "",
+	    rw_cls_supported("CLWifiLocationProviderAdapter"),
+	    rw_cls_supported("CLWifiServiceAdapter"));
 	objc_autoreleasePoolPop(pool);
 }
 
@@ -1580,18 +1596,15 @@ static IMP g_orig[RW_ORIG_COUNT];
 static bool
 rw_sensors_available_on_device(void)
 {
-	struct stat st;
 	char buf[256];
 	size_t len = sizeof(buf) - 1u;
 
-	if (stat(RW_LOC_SENSORS_DEV_PATH, &st) == 0) {
+	if (access(RW_LOC_SENSORS_DEV_PATH, F_OK) == 0) {
 		return true;
 	}
 	if (sysctlbyname("hw.nx789j_sensor_stats", buf, &len, NULL, 0) == 0 && len > 0u) {
 		buf[len] = '\0';
-		if (strstr(buf, "mag:") != NULL && strstr(buf, "mag:none") == NULL) {
-			return true;
-		}
+		return strstr(buf, "mag:") != NULL && strstr(buf, "mag:none") == NULL;
 	}
 	return false;
 }
@@ -1614,7 +1627,7 @@ rw_active_mgr_count_locked(void)
 }
 
 /* Clears slot under g_loc_lock and returns any retained last_heading for release OUTSIDE lock. */
-static id
+static inline id
 rw_clear_slot_locked(unsigned idx)
 {
 	id old_h = g_mgrs[idx].last_heading;
@@ -1689,7 +1702,7 @@ struct rw_heading_dispatch_ctx {
 	id mgrs[RW_MAX_HEADING_MANAGERS]; /* strongly retained via objc_loadWeakRetained; released in main cb */
 };
 
-static int32_t
+static inline int32_t
 rw_read_heading_orient(id mgr)
 {
 	SEL s_ho = sel_registerName("headingOrientation");
@@ -1700,14 +1713,14 @@ rw_read_heading_orient(id mgr)
 	return RW_CL_ORIENT_PORTRAIT;
 }
 
-static inline bool
+static __attribute__((noinline)) bool
 rw_loc_mag_ctl(int fd, uint32_t en)
 {
 	struct rw_loc_imu_ctl ctl = { .enable = en, .rate_hz = en ? 50u : 0u };
 	return (fd >= 0) && (ioctl(fd, RW_LOC_SNSIOC_MAG_CTL, &ctl) == 0);
 }
 
-static uint64_t
+static inline uint64_t
 rw_mono_uptime_ms(void)
 {
 	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
@@ -1812,7 +1825,7 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 	free(ctx);
 }
 
-static void
+static inline void
 rw_dispatch_heading_on_main(struct rw_cl_client_heading ch)
 {
 	struct rw_heading_dispatch_ctx *ctx =

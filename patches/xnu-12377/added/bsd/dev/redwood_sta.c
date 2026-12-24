@@ -17,6 +17,7 @@
  * another network -- as iOS itself rejoins the networks it knows. If that other network cannot
  * be joined (a wrong passphrase), the standing one is joined again.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
@@ -60,8 +61,18 @@ static struct redwood_sta_join last_joined;     /* last succeeded join, restored
 
 static struct redwood_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
+static uint64_t heard_at_ms;                    /* mach_continuous_time() in ms when heard[] was populated */
 static struct redwood_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
+
+static uint64_t
+sta_now_ms(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
 
 static void
 heard_one(const struct redwood_sta_bss *bss, __unused void *context)
@@ -71,6 +82,18 @@ heard_one(const struct redwood_sta_bss *bss, __unused void *context)
 		heard[heard_count++] = *bss;
 	}
 	lck_mtx_unlock(&sta_lock);
+}
+
+static void
+sta_pull_heard(const struct redwood_sta_ops *ops)
+{
+	uint64_t snap_ms = sta_now_ms();
+
+	lck_mtx_lock(&sta_lock);
+	heard_count = 0;
+	heard_at_ms = snap_ms;
+	lck_mtx_unlock(&sta_lock);
+	ops->heard(heard_one, NULL);
 }
 
 static void
@@ -124,6 +147,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			if (!power_on) {
 				lck_mtx_lock(&sta_lock);
 				sta_joined = false;
+				/* Wave-56: clear stale pre-power-off heard[] snapshot so next power-on never returns expired ghosts. */
+				heard_count = 0;
+				heard_at_ms = 0;
 				lck_mtx_unlock(&sta_lock);
 				if (was_joined) {
 					redwood_apple80211_event(REDWOOD_STA_LINK, 0);
@@ -167,13 +193,14 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 					bzero(&fresh, sizeof(fresh));
 					(void)ops->scan(&fresh);
-					lck_mtx_lock(&sta_lock);
-					heard_count = 0;
-					lck_mtx_unlock(&sta_lock);
-					ops->heard(heard_one, NULL);
+					sta_pull_heard(ops);
 					redwood_apple80211_event(REDWOOD_STA_SCAN_DONE, 0);
 					error = ops->join(&join);
 				}
+			}
+			/* Wave-56: sync heard[] after join so pre-join vdev-clean/ENOENT air scans populate Settings immediately. */
+			if (ops->heard != NULL) {
+				sta_pull_heard(ops);
 			}
 			lck_mtx_lock(&sta_lock);
 			if_down_rejoin_retry = false;
@@ -203,11 +230,17 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			bzero(&fallback, sizeof(fallback));
 			lck_mtx_unlock(&sta_lock);
 		} else if (do_scan) {
+			bool pull = true;
+
 			error = ops->scan(&scan);
-			lck_mtx_lock(&sta_lock);
-			heard_count = 0;
-			lck_mtx_unlock(&sta_lock);
-			ops->heard(heard_one, NULL);
+			if (scan.skip_air) {
+				lck_mtx_lock(&sta_lock);
+				pull = (heard_count == 0);
+				lck_mtx_unlock(&sta_lock);
+			}
+			if (pull) {
+				sta_pull_heard(ops);
+			}
 			redwood_apple80211_event(REDWOOD_STA_SCAN_DONE, error);
 		}
 
@@ -238,6 +271,7 @@ redwood_sta_attach(const struct redwood_sta_ops *ops)
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
 		heard_count = channel_count = 0;
+		heard_at_ms = 0;
 		lck_mtx_unlock(&sta_lock);
 		return;
 	}
@@ -287,6 +321,7 @@ redwood_sta_refresh_heard(void)
 	}
 	sta_reads++;
 	heard_count = 0;
+	heard_at_ms = sta_now_ms();
 	lck_mtx_unlock(&sta_lock);
 
 	ops->heard(heard_one, NULL);
@@ -323,9 +358,44 @@ redwood_sta_busy(void)
 	return busy;
 }
 
+bool
+redwood_sta_has_urgent_work(void)
+{
+	bool urgent;
+
+	lck_mtx_lock(&sta_lock);
+	urgent = sta_ops == NULL || !sta_on || if_down_suspended || asked_power || asked_leave || asked_join;
+	lck_mtx_unlock(&sta_lock);
+	return urgent;
+}
+
+void
+redwood_sta_clear_scan_cache(void)
+{
+	const struct redwood_sta_ops *ops;
+
+	lck_mtx_lock(&sta_lock);
+	ops = sta_ops;
+	if (ops != NULL) {
+		sta_reads++;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (ops != NULL) {
+		if (ops->clear_scan_cache != NULL) {
+			ops->clear_scan_cache();
+		}
+		lck_mtx_lock(&sta_lock);
+		sta_reads--;
+		lck_mtx_unlock(&sta_lock);
+		thread_wakeup((event_t)&sta_calls);
+	}
+}
+
 int
 redwood_sta_ask_power(bool on)
 {
+	unsigned dropped_scans = 0;
+
 	lck_mtx_lock(&sta_lock);
 	if (sta_ops == NULL) {
 		lck_mtx_unlock(&sta_lock);
@@ -344,12 +414,18 @@ redwood_sta_ask_power(bool on)
 			if_down_wifid_powered_off = true;
 		}
 		asked_join = asked_leave = false;
+		dropped_scans = asked_scans_count;
 		asked_scans_head = asked_scans_count = 0;
+		heard_count = 0;
+		heard_at_ms = 0;
 		power_report_pending = false;           /* the join never runs; "power off" is said on its own */
 	} else {
 		if_down_wifid_powered_off = false;
 	}
 	lck_mtx_unlock(&sta_lock);
+	if (dropped_scans > 0) {
+		redwood_apple80211_event(REDWOOD_STA_SCAN_DONE, ECANCELED);
+	}
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
 }
@@ -359,6 +435,7 @@ redwood_sta_if_flags(bool up)
 {
 	bool wake = false;
 	bool was_on, was_joined, susp, rejoin = false, pwr_restore = false;
+	unsigned dropped_scans = 0;
 
 	lck_mtx_lock(&sta_lock);
 	if (sta_ops == NULL) {
@@ -380,6 +457,7 @@ redwood_sta_if_flags(bool up)
 			if_down_wifid_powered_off = false;
 			asked_join = false;
 			bzero(&asked_join_what, sizeof(asked_join_what));
+			dropped_scans = asked_scans_count;
 			asked_scans_head = asked_scans_count = 0;
 			if (sta_joined) {
 				asked_leave = true;
@@ -420,6 +498,9 @@ redwood_sta_if_flags(bool up)
 		rejoin = if_down_rejoin;
 	}
 	lck_mtx_unlock(&sta_lock);
+	if (dropped_scans > 0) {
+		redwood_apple80211_event(REDWOOD_STA_SCAN_DONE, ECANCELED);
+	}
 	printf("sta: if_flags up=%d (on=%d joined=%d susp=%d rejoin=%d pwr_restore=%d wake=%d)\n",
 	    up ? 1 : 0, was_on ? 1 : 0, was_joined ? 1 : 0, susp ? 1 : 0, rejoin ? 1 : 0,
 	    pwr_restore ? 1 : 0, wake ? 1 : 0);
@@ -522,12 +603,21 @@ bool
 redwood_sta_heard(unsigned index, struct redwood_sta_bss *bss)
 {
 	bool there;
+	uint64_t snap_ms = 0;
 
 	lck_mtx_lock(&sta_lock);
 	if ((there = index < heard_count)) {
 		*bss = heard[index];
+		snap_ms = heard_at_ms;
 	}
 	lck_mtx_unlock(&sta_lock);
+	if (there && snap_ms != 0ULL) {
+		uint64_t now = sta_now_ms();
+		if (now > snap_ms) {
+			uint64_t age = (uint64_t)bss->age_ms + (now - snap_ms);
+			bss->age_ms = age > 0xffffffffULL ? 0xffffffffu : (uint32_t)age;
+		}
+	}
 	return there;
 }
 

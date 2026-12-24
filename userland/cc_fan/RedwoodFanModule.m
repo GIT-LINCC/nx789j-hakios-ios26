@@ -327,6 +327,7 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	int _stateNotifyToken;
 	uint64_t _requestSeq;
 	uint64_t _latestApplySeq;
+	bool _pendingStallReset;
 	uint32_t _consecutiveReadFailures;
 }
 @end
@@ -628,6 +629,10 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 - (void)_selectMode:(rw_fan_mode_t)mode postStatusBanner:(BOOL)postBanner
 {
 	BOOL zh = rw_fan_is_zh();
+	if (mode == RW_FAN_MODE_OFF && _telemetry.stalled) {
+		/* Preserve explicit stall-reset OFF even if a rapid OFF->ON tap coalesces this block. */
+		__atomic_store_n(&_pendingStallReset, true, __ATOMIC_RELEASE);
+	}
 	if (rw_fan_is_valid_on_mode(mode)) {
 		_lastOnMode = rw_fan_remember_on_mode(mode, _lastOnMode);
 		rw_fan_save_last_on_mode(_lastOnMode);
@@ -671,6 +676,14 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 		    __atomic_load_n(&gateSelf->_latestApplySeq, __ATOMIC_ACQUIRE) != seq) {
 			/* Coalesce rapid repeated taps: newer user selection already queued. */
 			return;
+		}
+		if (gateSelf != nil) {
+			if (mode != RW_FAN_MODE_OFF &&
+			    __atomic_exchange_n(&gateSelf->_pendingStallReset, false, __ATOMIC_ACQ_REL)) {
+				(void)rw_fan_apply_mode_blocking(RW_FAN_MODE_OFF);
+			} else if (mode == RW_FAN_MODE_OFF) {
+				__atomic_store_n(&gateSelf->_pendingStallReset, false, __ATOMIC_RELEASE);
+			}
 		}
 		int err = rw_fan_apply_mode_blocking(mode);
 		if (err == 0) {

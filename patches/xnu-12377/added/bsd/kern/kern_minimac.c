@@ -619,8 +619,12 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 {
 	proc_t proc = current_proc();
 
-	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO ||
-	    priv == PRIV_PROC_CPUMON_OVERRIDE) {
+	/*
+	 * Wave-56: PRIV_PROC_CPUMON_OVERRIDE MUST require root (kern_priv.c) or the
+	 * com.apple.private.kernel.override-cpumon entitlement (minisandbox_privileges[])
+	 * so unprivileged 3rd-party apps cannot disable/escape XNU's CPU monitor.
+	 */
+	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO) {
 		return 0;
 	}
 	/* (the entitlements are the current process's: only for a question about its own credential) */

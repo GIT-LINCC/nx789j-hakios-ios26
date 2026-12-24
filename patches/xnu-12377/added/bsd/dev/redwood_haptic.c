@@ -1041,8 +1041,8 @@ haptic_serve_should_wake_now(bool leaving_f, bool broken_f, unsigned st_code,
 		return true;
 	}
 	q = haptic_stream_queued(s);
-	if (st_code == 0u) { /* IDLE */
-		return q > 0u || s->burst;
+	if (st_code == 0u) { /* IDLE: only wake immediately for a queued period (burst-only sleeps via wait_us) */
+		return q > 0u;
 	}
 	if (st_code == 1u && q > 0u) { /* TAP: wake on next_us OR any fresher queued burst_id */
 		return now >= next_us || haptic_stream_has_newer_burst(s, active_bid);
@@ -1527,7 +1527,8 @@ serve(void)
 		bool wake_now;
 		lck_spin_lock(&haptic_stream_lock);
 		wake_now = haptic_serve_should_wake_now(leaving, broken, (unsigned)state,
-		    active_burst_id, now, next_us, &hstream);
+		    active_burst_id, now, next_us, &hstream) ||
+		    (wait_us == 0ull && hstream.burst);
 		lck_spin_unlock(&haptic_stream_lock);
 		if (wake_now) {
 			clear_wait(current_thread(), THREAD_AWAKENED);

@@ -79,7 +79,7 @@ typedef void *event_t;
 typedef int wait_result_t;
 #define LCK_SLEEP_DEFAULT 0
 #define THREAD_UNINT 0
-#define LCK_GRP_DECLARE(var, name) lck_grp_t var = 0
+#define LCK_GRP_DECLARE(var, name) lck_grp_t var __attribute__((unused)) = 0
 #define LCK_MTX_DECLARE(var, grp)  lck_mtx_t var = PTHREAD_MUTEX_INITIALIZER
 static inline void lck_mtx_lock(lck_mtx_t *m) { pthread_mutex_lock(m); }
 static inline void lck_mtx_unlock(lck_mtx_t *m) { pthread_mutex_unlock(m); }
@@ -346,7 +346,10 @@ static struct redwood_sta_bss g_sta_heard[8];
 static unsigned g_sta_heard_count = 0;
 static unsigned g_ask_leave_calls = 0;
 static unsigned g_ask_scan_calls = 0;
+static struct redwood_sta_scan g_last_ask_scan;
 static unsigned g_ask_power_calls = 0;
+static unsigned g_bss_clear_calls = 0;
+static unsigned g_clear_cache_calls = 0;
 static unsigned g_sta_lost_calls = 0;
 static int g_sta_lost_last_err = 0;
 static const struct redwood_sta_ops *g_attached_ops = NULL;
@@ -364,7 +367,7 @@ bool redwood_sta_powered(void) { return g_sta_present && g_sta_powered; }
 bool redwood_sta_busy(void) { return g_sta_busy; }
 int redwood_sta_ask_power(bool on) { g_ask_power_calls++; g_sta_powered = on; return g_sta_present ? 0 : ENXIO; }
 int redwood_sta_ask_scan(const struct redwood_sta_scan *w) {
-	(void)w;
+	if (w != NULL) g_last_ask_scan = *w;
 	g_ask_scan_calls++;
 	if (g_ask_scan_override_err != 0) return g_ask_scan_override_err;
 	return g_sta_present ? 0 : ENXIO;
@@ -386,6 +389,8 @@ unsigned redwood_sta_channels(struct redwood_sta_channel *out, unsigned most) {
 void redwood_sta_attach(const struct redwood_sta_ops *ops) { g_attached_ops = ops; g_sta_present = (ops != NULL); g_sta_powered = g_sta_present; }
 void redwood_sta_lost(int err) { g_sta_lost_calls++; g_sta_lost_last_err = err; }
 void redwood_sta_refresh_heard(void) {}
+void redwood_sta_clear_scan_cache(void) { g_clear_cache_calls++; }
+bool redwood_sta_has_urgent_work(void) { return false; }
 bool redwood_net_attach(const struct redwood_net_link *l) { g_attached_link = l; return true; }
 void redwood_net_link_state(bool up) { g_net_link_up = up; g_net_link_events++; }
 void redwood_net_input(const uint8_t *f, size_t n) { (void)f; (void)n; }
@@ -451,6 +456,7 @@ int nw_wifi_scan(const uint8_t *ssid, size_t len) {
 	return 0;
 }
 int nw_wifi_bss_count(void) { return 2; }
+void nw_wifi_bss_clear(void) { g_bss_clear_calls++; }
 int nw_wifi_bss_get(int i, struct nw_bss_info_stub *out) {
 	memset(out, 0, sizeof(*out));
 	out->bssid[5] = (uint8_t)(i + 1);
@@ -705,10 +711,44 @@ test_deauth_reason_and_scancache_clear(void)
 	stub_self_pid = 99;
 	assert(do_ioctl(false, 11, 0, sr, sizeof(*sr), NULL) == 0);
 	assert(memcmp(sr->ssid, "AP0", 3) == 0);
-	/* Now clear scan cache -> cursor MUST reset back to AP0 instead of advancing to AP1! */
+	/* Now clear scan cache -> cursor MUST reset back to AP0 and notify redwood_sta_clear_scan_cache()! */
+	g_clear_cache_calls = 0;
 	assert(do_ioctl(true, 90, 0, NULL, 0, NULL) == 0);
+	assert(g_clear_cache_calls == 1);
 	assert(do_ioctl(false, 11, 0, sr, sizeof(*sr), NULL) == 0);
 	assert(memcmp(sr->ssid, "AP0", 3) == 0);
+
+	/* Wave-56b: SCAN_TYPE_CACHED (3) MUST ALWAYS schedule redwood_sta_ask_scan() so _Apple80211ScanAsync
+	 * never deadlocks wifid's 30 s command queue waiting for EVENT_SCAN_DONE:
+	 *   - stale neighbors (>120 s) -> skip_air=false (real air scan)
+	 *   - only currently connected AP fresh (neighbors stale) -> skip_air=false (real air scan)
+	 *   - fresh neighbor AP (<=120 s) -> skip_air=true (async EVENT_SCAN_DONE without touching radio) */
+	g_sta_state.phase = REDWOOD_STA_JOINED;
+	memset(g_sta_state.bss.bssid, 0, 6);
+	g_sta_state.bss.bssid[5] = 0xAA;
+	g_sta_heard[0].bssid[5] = 0xAA; /* currently connected AP */
+	g_sta_heard[1].bssid[5] = 0xBB; /* neighbor AP */
+	g_sta_heard[0].age_ms = 130000u;
+	g_sta_heard[1].age_ms = 140000u;
+	g_ask_scan_calls = 0;
+	{
+		struct apple80211_scan_request *sc_cached = calloc(1, sizeof(*sc_cached));
+		assert(sc_cached != NULL);
+		sc_cached->version = 1;
+		sc_cached->scan_type = 3; /* APPLE80211_SCAN_TYPE_CACHED */
+		assert(do_ioctl(true, 10, 0, sc_cached, sizeof(*sc_cached), NULL) == 0);
+		assert(g_ask_scan_calls == 1 && !g_last_ask_scan.skip_air);
+		/* Connected AP fresh (age=0) while neighbor stale (>120 s): MUST still run air scan! */
+		g_sta_heard[0].age_ms = 0u;
+		assert(do_ioctl(true, 10, 0, sc_cached, sizeof(*sc_cached), NULL) == 0);
+		assert(g_ask_scan_calls == 2 && !g_last_ask_scan.skip_air);
+		/* Fresh neighbor AP (5 s <= 120 s): schedules skip_air=true so EVENT_SCAN_DONE fires cleanly! */
+		g_sta_heard[1].age_ms = 5000u;
+		assert(do_ioctl(true, 10, 0, sc_cached, sizeof(*sc_cached), NULL) == 0);
+		assert(g_ask_scan_calls == 3 && g_last_ask_scan.skip_air);
+		free(sc_cached);
+	}
+	g_sta_state.phase = REDWOOD_STA_IDLE;
 	free(sr);
 
 	printf("[PASS] test_deauth_reason_and_scancache_clear\n");
@@ -765,14 +805,16 @@ test_dada_wlan_sleep_disconnect_reconnect(void)
 	assert(g_attached_ops->scan(&sc) == 0);
 	assert(g_nw_scan_calls == 3);  /* fresh air scan immediately after leave! */
 
-	/* 5. Rejoin + sta_power(false) then sta_power(true): drains to IDLE + fresh scan on power-on */
+	/* 5. Rejoin + sta_power(false) then sta_power(true): drains to IDLE + clears BSS + fresh scan on power-on */
 	assert(g_attached_ops->join(&jn) == 0);
 	assert(g_nw_state == 6);
 	g_sta_lost_calls = 0;
+	g_bss_clear_calls = 0;
 	g_nw_fire_lost_on_disconnect = true;
 	assert(g_attached_ops->power(false) == 0);
 	g_nw_fire_lost_on_disconnect = false;
 	assert(g_nw_state == 1 && !g_net_link_up && g_sta_lost_calls == 0);
+	assert(g_bss_clear_calls == 1);
 	assert(g_attached_ops->power(true) == 0);
 	assert(g_attached_ops->scan(&sc) == 0);
 	assert(g_nw_scan_calls == 4);
@@ -1061,6 +1103,7 @@ kernel_thread_start(thread_continue_t fn, void *param, thread_t *out)
 }
 
 void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; (void)name; }
+uint64_t stub_now_ns = 10000000000ULL;
 
 /* Event log + mock station ops */
 static pthread_mutex_t g_ev_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -1103,7 +1146,16 @@ static int mock_scan(const struct redwood_sta_scan *w) {
 	pthread_mutex_unlock(&g_ev_mtx);
 	return 0;
 }
-static void mock_heard(void (*each)(const struct redwood_sta_bss *, void *), void *ctx) { (void)each; (void)ctx; }
+static unsigned g_mock_heard_emit = 0;
+static void mock_heard(void (*each)(const struct redwood_sta_bss *, void *), void *ctx) {
+	if (g_mock_heard_emit == 0 || each == NULL) return;
+	struct redwood_sta_bss b;
+	memset(&b, 0, sizeof(b));
+	b.bssid[0] = 0x02; b.bssid[5] = 0x99;
+	b.ssid_length = 8; memcpy(b.ssid, "HomeWiFi", 8);
+	b.frequency = 5180; b.rssi = -52; b.age_ms = 1000u;
+	each(&b, ctx);
+}
 static int mock_join(const struct redwood_sta_join *w) {
 	pthread_mutex_lock(&g_ev_mtx);
 	g_op_join++;
@@ -1238,10 +1290,34 @@ main(void)
 	assert(g_op_join == 5); /* did NOT rejoin forgotten network! */
 	assert(g_op_scan == prev_scans + 1); /* woke wifid with fresh scan! */
 
-	/* Case C: Explicit user POWER off (Settings switch) + ifconfig down->up MUST keep radio OFF */
+	/* Case C: Explicit user POWER off (Settings switch) clears heard[], preserves skip_air heard[], & ifconfig down->up MUST keep radio OFF */
+	g_mock_heard_emit = 1;
+	redwood_sta_refresh_heard();
+	assert(redwood_sta_heard_count() == 1u);
+	{
+		struct redwood_sta_bss hb;
+		uint64_t saved_ns = stub_now_ns;
+		assert(redwood_sta_heard(0, &hb) && hb.age_ms == 1000u);
+		stub_now_ns += 5000ULL * 1000000ULL; /* +5 s -> live age_ms MUST advance to 6000 ms! */
+		assert(redwood_sta_heard(0, &hb) && hb.age_ms == 6000u);
+		stub_now_ns = saved_ns;
+	}
+	/* Wave-56b: skip_air scan MUST deliver EVENT_SCAN_DONE WITHOUT wiping existing heard[] (even when mock_heard_emit==0)! */
+	g_mock_heard_emit = 0;
+	{
+		struct redwood_sta_scan cached_sc;
+		unsigned sd_before = g_ev_scan_done;
+		memset(&cached_sc, 0, sizeof(cached_sc));
+		cached_sc.skip_air = true;
+		assert(redwood_sta_ask_scan(&cached_sc) == 0);
+		wait_idle();
+		assert(g_ev_scan_done == sd_before + 1u);
+		assert(redwood_sta_heard_count() == 1u);
+	}
 	assert(redwood_sta_ask_power(false) == 0);
 	wait_idle();
 	assert(!redwood_sta_powered());
+	assert(redwood_sta_heard_count() == 0u); /* Wave-56: power-off clears stale heard[] cache */
 	redwood_sta_if_flags(false);
 	redwood_sta_if_flags(true);
 	wait_idle();

@@ -396,6 +396,7 @@ TRACKED_PATCHES=(
   sysopt-wave3-sched-vm.patch
   arm64-ssbs-ccidx-w50.patch
   arm64-perf-w51.patch
+  cpumon-bg-fatal-w56.patch
 )
 
 PATCH_FP="$(
@@ -454,7 +455,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     vm-apple-protect-decrypt-err.patch \
     sched-w46-upmigrate.patch \
     arm64-ssbs-ccidx-w50.patch \
-    arm64-perf-w51.patch; do
+    arm64-perf-w51.patch \
+    cpumon-bg-fatal-w56.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done

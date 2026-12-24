@@ -97,7 +97,8 @@ type_name(int32_t type)
 #define CHANNEL_6GHZ            0x2000u         /* Wi-Fi 6E / 7 6 GHz band (5935..7115 MHz) */
 
 #define SCAN_TYPE_CACHED        3u              /* IO80211 reads held results immediately without waiting for EVENT_SCAN_DONE */
-#define STALE_BSS_MS            60000u          /* omit held scan entries older than 60 s */
+#define STALE_BSS_MS            60000u          /* omit unjoined held scan entries older than 60 s */
+#define STALE_BSS_JOINED_MS     120000u         /* omit joined neighbor entries older than 120 s (cur AP exempt; real air scans run every 20s) */
 
 struct apple80211_channel {
 	uint32_t version, channel, flags;
@@ -784,7 +785,7 @@ get(struct apple80211req *request)
 		}
 		redwood_sta_state(cur);
 		joined = cur->phase >= REDWOOD_STA_JOINING;
-		stale_limit = joined ? 3600000u : STALE_BSS_MS;
+		stale_limit = joined ? STALE_BSS_JOINED_MS : STALE_BSS_MS;
 		for (;;) {
 			lck_mtx_lock(&apple80211_lock);
 			index = (*result_cursor_locked(pid))++;
@@ -1065,18 +1066,55 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		parse_channels(raw, to_copy, SCAN_MULT_CHAN_COUNT, SCAN_MULT_CHANNELS, what, &raw_chans, &unknown);
 	}
 
+	/*
+	 * scan_type == 3 (kScanTypeCached):
+	 *   23G90 _Apple80211ScanAsync (used by wifid __WiFiDeviceScanAsyncQueued) ALWAYS sets
+	 *   asyncScanPending=1 after ioctl(SIOCSA80211, 10) returns 0 and blocks wifid's entire
+	 *   command queue on a 30 s watchdog until EVENT_SCAN_DONE arrives!
+	 *   Therefore NEVER return 0 via `goto out` without scheduling redwood_sta_ask_scan():
+	 *   when fresh neighbor results exist (excluding the connected AP itself so a 1-channel
+	 *   connect scan never masks missing neighbors), set skip_air=true so wifi-station delivers
+	 *   EVENT_SCAN_DONE asynchronously (~35 ms) without touching the radio; otherwise run a
+	 *   real air scan so Settings never sees an empty/stale list.
+	 */
+	if (scan_type == SCAN_TYPE_CACHED && !what->skip_air) {
+		unsigned n = redwood_sta_heard_count();
+		if (n > 0) {
+			struct redwood_sta_bss *probe = kalloc_data(sizeof(*probe), Z_WAITOK);
+			struct redwood_sta_state *cur = kalloc_data(sizeof(*cur), Z_WAITOK | Z_ZERO);
+			bool has_fresh = false;
+			if (probe != NULL && cur != NULL) {
+				redwood_sta_state(cur);
+				bool joined = cur->phase >= REDWOOD_STA_JOINING;
+				uint32_t stale_limit = joined ? STALE_BSS_JOINED_MS : STALE_BSS_MS;
+				for (unsigned i = 0; i < n; i++) {
+					if (!redwood_sta_heard(i, probe)) {
+						continue;
+					}
+					if (joined && memcmp(probe->bssid, cur->bss.bssid, 6) == 0) {
+						continue;
+					}
+					if (probe->age_ms <= stale_limit) {
+						has_fresh = true;
+						break;
+					}
+				}
+			}
+			if (probe != NULL) {
+				kfree_data(probe, sizeof(*probe));
+			}
+			if (cur != NULL) {
+				kfree_data(cur, sizeof(*cur));
+			}
+			if (has_fresh) {
+				what->skip_air = true;
+			}
+		}
+	}
+
 	snprintf(said, said_size, " (scan%s: type %u, %u chans [%u unsupported], %u ms, ssid_len %u, named %u%s)",
 	    request->req_type == 86 ? "_mult" : "", scan_type, raw_chans, unknown, what->dwell_ms,
 	    what->ssid_length, name_count, what->skip_air ? ", skip_air" : "");
-
-	/* scan_type == 3 (kScanTypeCached): IO80211 reads held results immediately without waiting on EVENT_SCAN_DONE. */
-	if (scan_type == SCAN_TYPE_CACHED && redwood_sta_heard_count() > 0) {
-		lck_mtx_lock(&apple80211_lock);
-		*result_cursor_locked(proc_selfpid()) = 0;
-		lck_mtx_unlock(&apple80211_lock);
-		error = 0;
-		goto out;
-	}
 
 	lck_mtx_lock(&apple80211_lock);
 	*result_cursor_locked(proc_selfpid()) = 0;
@@ -1299,10 +1337,11 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		}
 		return 0;
 	}
-	case 90:                                /* SCANCACHE_CLEAR: reset per-PID scan cursors */
+	case 90:                                /* SCANCACHE_CLEAR: reset per-PID scan cursors & per-channel air cooldown */
 		lck_mtx_lock(&apple80211_lock);
 		result_reset_all_locked();
 		lck_mtx_unlock(&apple80211_lock);
+		redwood_sta_clear_scan_cache();
 		return 0;
 	case 470:                               /* DHCP_RENEWAL_DATA (1-byte CFBoolean WoW offload toggle) */
 	case 482:                               /* INTERFACE_SETTING (1-byte CFBoolean state toggle) */

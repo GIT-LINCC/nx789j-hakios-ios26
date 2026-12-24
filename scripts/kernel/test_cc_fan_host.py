@@ -1231,13 +1231,41 @@ static void test_mode_transitions_and_sysctl_order(void) {
     int a = -1, d = -1;
     bool df = false;
     assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_OFF,   &a, &d, &df) && a == 0 && d == 0   && df == false);
-    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_QUIET, &a, &d, &df) && a == 1 && d == 0   && df == true);
-    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_PERF,  &a, &d, &df) && a == 2 && d == 0   && df == true);
-    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_LOW,   &a, &d, &df) && a == 0 && d == 45  && df == false);
-    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_MID,   &a, &d, &df) && a == 0 && d == 75  && df == false);
-    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_MAX,   &a, &d, &df) && a == 0 && d == 100 && df == false);
+    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_QUIET, &a, &d, &df) && a == 1 && d == 0   && df == false);
+    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_PERF,  &a, &d, &df) && a == 2 && d == 0   && df == false);
+    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_LOW,   &a, &d, &df) && a == 0 && d == 45  && df == true);
+    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_MID,   &a, &d, &df) && a == 0 && d == 75  && df == true);
+    assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_MAX,   &a, &d, &df) && a == 0 && d == 100 && df == true);
     assert(!rw_fan_mode_to_sysctls(RW_FAN_MODE_MANUAL, &a, &d, &df));
     assert(!rw_fan_mode_to_sysctls(RW_FAN_MODE_OFF, NULL, &d, &df));
+
+    /* Wave-56: switching between ANY two ON modes MUST NEVER pass through transient (auto=0, duty=0)! */
+    {
+        static const rw_fan_mode_t on_modes[5] = {
+            RW_FAN_MODE_QUIET, RW_FAN_MODE_PERF, RW_FAN_MODE_LOW, RW_FAN_MODE_MID, RW_FAN_MODE_MAX
+        };
+        for (size_t i = 0; i < 5; i++) {
+            int pa = 0, pd = 0;
+            bool pdf = false;
+            assert(rw_fan_mode_to_sysctls(on_modes[i], &pa, &pd, &pdf));
+            for (size_t j = 0; j < 5; j++) {
+                int na = 0, nd = 0;
+                bool ndf = false;
+                assert(rw_fan_mode_to_sysctls(on_modes[j], &na, &nd, &ndf));
+                int cur_a = pa, cur_d = pd;
+                if (ndf) {
+                    cur_d = nd;
+                    assert(!(cur_a == 0 && cur_d == 0));
+                    cur_a = na;
+                } else {
+                    cur_a = na;
+                    assert(!(cur_a == 0 && cur_d == 0));
+                    cur_d = nd;
+                }
+                assert(cur_a == na && cur_d == nd && !(cur_a == 0 && cur_d == 0));
+            }
+        }
+    }
 }
 
 static void test_formatters(void) {
@@ -1426,15 +1454,15 @@ static void test_fanctl_args_strict(void) {
     const char *ok_d100[]  = {"rw-fanctl", "duty", "100"};
 
     assert(rw_fanctl_parse_args(2, ok_off,   &a, &d, &df) && a == 0 && d == 0   && !df);
-    assert(rw_fanctl_parse_args(2, ok_auto,  &a, &d, &df) && a == 2 && d == 0   &&  df);
-    assert(rw_fanctl_parse_args(2, ok_quiet, &a, &d, &df) && a == 1 && d == 0   &&  df);
-    assert(rw_fanctl_parse_args(2, ok_perf,  &a, &d, &df) && a == 2 && d == 0   &&  df);
-    assert(rw_fanctl_parse_args(2, ok_low,   &a, &d, &df) && a == 0 && d == 45  && !df);
-    assert(rw_fanctl_parse_args(2, ok_mid,   &a, &d, &df) && a == 0 && d == 75  && !df);
-    assert(rw_fanctl_parse_args(2, ok_max,   &a, &d, &df) && a == 0 && d == 100 && !df);
+    assert(rw_fanctl_parse_args(2, ok_auto,  &a, &d, &df) && a == 2 && d == 0   && !df);
+    assert(rw_fanctl_parse_args(2, ok_quiet, &a, &d, &df) && a == 1 && d == 0   && !df);
+    assert(rw_fanctl_parse_args(2, ok_perf,  &a, &d, &df) && a == 2 && d == 0   && !df);
+    assert(rw_fanctl_parse_args(2, ok_low,   &a, &d, &df) && a == 0 && d == 45  &&  df);
+    assert(rw_fanctl_parse_args(2, ok_mid,   &a, &d, &df) && a == 0 && d == 75  &&  df);
+    assert(rw_fanctl_parse_args(2, ok_max,   &a, &d, &df) && a == 0 && d == 100 &&  df);
     assert(rw_fanctl_parse_args(3, ok_d0,    &a, &d, &df) && a == 0 && d == 0   && !df);
-    assert(rw_fanctl_parse_args(3, ok_d55,   &a, &d, &df) && a == 0 && d == 55  && !df);
-    assert(rw_fanctl_parse_args(3, ok_d100,  &a, &d, &df) && a == 0 && d == 100 && !df);
+    assert(rw_fanctl_parse_args(3, ok_d55,   &a, &d, &df) && a == 0 && d == 55  &&  df);
+    assert(rw_fanctl_parse_args(3, ok_d100,  &a, &d, &df) && a == 0 && d == 100 &&  df);
 
     const char *bad1[] = {"rw-fanctl"};
     const char *bad2[] = {"rw-fanctl", "duty", "-1"};
@@ -1601,9 +1629,9 @@ static void test_wave20_cc_ui_state_machine_fuzz(void) {
                 bool df = false;
                 assert(rw_fan_mode_to_sysctls(m, &sa, &sd, &df));
                 if (m == RW_FAN_MODE_QUIET || m == RW_FAN_MODE_PERF) {
-                    assert(df && sd == 0 && (sa == 1 || sa == 2));
+                    assert(!df && sd == 0 && (sa == 1 || sa == 2));
                 } else {
-                    assert(!df && sa == 0 && sd >= 0 && sd <= 100);
+                    assert(df == (sd > 0) && sa == 0 && sd >= 0 && sd <= 100);
                 }
             }
 

@@ -94,6 +94,9 @@ def test_static_invariants() -> None:
     assert "serve_wait_locked(" in torch_s
     assert "assert_wait_timeout(&torch_wait_ev, THREAD_UNINT, ms, NSEC_PER_MSEC);" in torch_s
     assert "leaving = true;\n\tif (ml_get_interrupts_enabled()) {\n\t\tthread_wakeup(&torch_wait_ev);\n\t}" in torch_s
+    assert "redwood_torch_classify_trouble(" in torch_s
+    assert "static bool waiting_for_off;" in torch_s
+    assert "if (broken && next_wanted != 0u)" in torch_s
     assert "ml_io_unmap(" not in torch_s
 
     # Ensure zero floating-point keywords in all three v22 pure helpers
@@ -232,6 +235,17 @@ static void test_torch_cadence(void) {{
     /* Strobe active always takes priority -> 10 ms */
     assert(redwood_torch_serve_sleep_ms(true, 0u, 0u, false) == 10u);
     assert(redwood_torch_serve_sleep_ms(true, 1000u, 1000u, true) == 10u);
+
+    /* Wave-56 trouble classifier: transient thermal/VPH protection vs fatal SPMI/open-short faults */
+    assert(redwood_torch_classify_trouble(true,  0x00u, 0x00u, 0x00u, 0u, 36, 45) == TORCH_TROUBLE_NONE);
+    assert(redwood_torch_classify_trouble(true,  0x00u, 0x00u, 0x00u, 0u, 45, 45) == TORCH_TROUBLE_TRANSIENT);
+    assert(redwood_torch_classify_trouble(true,  0x00u, 0x00u, 0x00u, 1u, 35, 45) == TORCH_TROUBLE_TRANSIENT);
+    assert(redwood_torch_classify_trouble(true,  0x01u, 0x00u, 0x20u, 0u, 35, 45) == TORCH_TROUBLE_TRANSIENT); /* OTST1 + RT_STS_FAULT */
+    assert(redwood_torch_classify_trouble(true,  0x01u, 0x00u, 0x10u, 0u, 35, 45) == TORCH_TROUBLE_TRANSIENT); /* OTST2 + RT_STS_FAULT */
+    assert(redwood_torch_classify_trouble(true,  0x01u, 0x00u, 0x01u, 0u, 35, 45) == TORCH_TROUBLE_TRANSIENT); /* VPH_LOW + RT_STS_FAULT */
+    assert(redwood_torch_classify_trouble(false, 0x00u, 0x00u, 0x00u, 0u, 35, 45) == TORCH_TROUBLE_FATAL);     /* SPMI read failure */
+    assert(redwood_torch_classify_trouble(true,  0x01u, 0x02u, 0x20u, 0u, 35, 45) == TORCH_TROUBLE_FATAL);     /* status1 LED open/short beats OTST */
+    assert(redwood_torch_classify_trouble(true,  0x01u, 0x00u, 0x00u, 0u, 35, 45) == TORCH_TROUBLE_FATAL);     /* unexplained RT_STS_FAULT */
 }}
 
 static void test_fuzz_50k(void) {{

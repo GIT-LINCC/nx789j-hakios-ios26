@@ -161,6 +161,7 @@ static void hakios_dada_panel_shutdown_blank(uint8_t *fb, uint32_t rb, bool all)
 static uint32_t mock_ar = 0x80000001u;
 static uint32_t mock_rdbk_data0 = 0x219c0000u; /* type=0x21, data=0x9c (SLPOUT+DISON) */
 static uint32_t mock_timeout_status = 0;
+static unsigned mock_fail_dma_pkt_idx = 0; /* 1-based packet index to force DMA timeout on */
 static uint32_t mock_tpg_ctrl = 0;
 static uint32_t mock_dma_len = 0;
 static uint32_t mock_fifo_words[256];
@@ -194,7 +195,12 @@ static uint32_t rd(vm_offset_t a) {
     if (a == DSI0_PHYS + 0x3c) return 0x14000000u;
     if (a == DSI0_PHYS + 0x390) return 0x2u;
     if (a == DSI0_PHYS + 0x4c) return mock_dma_len;
-    if (a == DSI0_PHYS + 0x110) return 0x1u; /* DMA_DONE ready */
+    if (a == DSI0_PHYS + 0x110) {
+        if (mock_fail_dma_pkt_idx != 0u && mock_pkt_count == mock_fail_dma_pkt_idx) {
+            return 0u; /* force DMA_DONE timeout on this packet */
+        }
+        return 0x1u; /* DMA_DONE ready */
+    }
     if (a == DSI0_PHYS + 0x6c) return mock_rdbk_data0;
     if (a == DSI0_PHYS + 0xc0) return mock_timeout_status;
     return 0;
@@ -231,6 +237,7 @@ static void reset_hw(void) {
     mock_ar = 0x80000001u;
     mock_rdbk_data0 = 0x21100000u; /* DISON=0, SLPOUT=1 (0x10) */
     mock_timeout_status = 0;
+    mock_fail_dma_pkt_idx = 0;
     mock_tpg_ctrl = 0;
     mock_fifo_n = 0;
     mock_fifo_words_in_pkt = 0;
@@ -318,7 +325,17 @@ int main(void) {
     assert(mock_iosleep_calls == 0); /* STRICT INTERRUPT-SAFE GUARANTEE */
     assert(mock_shutdown_blank_calls == 1 && mock_shutdown_blank_fb == (uint8_t *)fb_mem && mock_shutdown_blank_rb == 16 && !mock_shutdown_blank_all);
 
-    printf("[PASS] Suite 29B DPU/DSI OLED host tests (7/7 cases, ASan+UBSan clean)\n");
+    /* Case 8 (Wave-56): fb_power=2 SLPIN(0x10) fails after off_cmds(0x28) succeeds -> MUST still latch panel_off=true & wake cleanly! */
+    reset_hw();
+    panel_power_on = 2;
+    mock_fail_dma_pkt_idx = 4u; /* pkt 1..3 = fe/51/28 succeed; pkt 4 = slpin(0x10) times out */
+    assert(hakios_dada_panel_power(false));
+    assert(panel_off == true && panel_in_sleep == false && panel_off_cnt == 1u);
+    mock_fail_dma_pkt_idx = 0u;
+    assert(hakios_dada_panel_power(true));
+    assert(panel_off == false && panel_on_cnt == 1u);
+
+    printf("[PASS] Suite 29B DPU/DSI OLED host tests (8/8 cases, ASan+UBSan clean)\n");
     return 0;
 }
 '''

@@ -1139,13 +1139,15 @@ hakios_dada_panel_power(bool on)
 	if (!on) {
 		/* Pause INTF1 120 Hz autorefresh while screen is dark: eliminates DPU DRAM DMA & DSI HS bursts */
 		rc = panel_dcs_run(off_cmds, 3, true, true);
-		if (rc == 0 && panel_power_on >= 2u) {
-			rc = panel_dcs_run(slpin_cmd, 1, true, true);
-			if (rc == 0) {
-				panel_in_sleep = true;
-			}
-		}
 		if (rc == 0) {
+			if (panel_power_on >= 2u) {
+				int slp_rc = panel_dcs_run(slpin_cmd, 1, true, true);
+				if (slp_rc == 0) {
+					panel_in_sleep = true;
+				} else {
+					say("panel: slpin after display-off failed (%d); keeping panel_off=true\n", slp_rc);
+				}
+			}
 			panel_off = true;
 			panel_off_cnt++;
 #ifdef KERNEL
@@ -1392,9 +1394,12 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 	}
 	lck_mtx_lock(&panel_lock);
 	if (panel_off || hakios_dada_panel_is_shutting_down()) {
-		/* Ignore backboardd's late fade-out brightness updates while off so wake restores user brightness. */
+		/*
+		 * Ignore backboardd's late fade-out / pre-wake brightness updates while off so wake restores
+		 * user brightness, and return false so MiniAppleARMBacklight never poisons bl.applied_v.
+		 */
 		lck_mtx_unlock(&panel_lock);
-		return !hakios_dada_panel_is_shutting_down();
+		return false;
 	}
 	if (panel_bl == dbv && !panel_bl_blanked) {
 		panel_bl_skip++;

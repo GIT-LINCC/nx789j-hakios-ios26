@@ -189,6 +189,13 @@ def gate1_static() -> None:
             "/* ---- End pure Wave-1 scan-coalesce & DHCP/RA/handshake guard",
         )
     )
+    wlan_w56 = strip_c_comments(
+        between(
+            wlan_s,
+            "/* ---- Pure Wave-56 per-channel air-scan cooldown",
+            "/* ---- End pure Wave-56 per-channel air-scan cooldown",
+        )
+    )
     a8_w4 = strip_c_comments(
         between(
             a8_s,
@@ -236,6 +243,7 @@ def gate1_static() -> None:
         ("wlan_l2", wlan_l2),
         ("wlan_w2", wlan_w2),
         ("wlan_sc", wlan_sc),
+        ("wlan_w56", wlan_w56),
         ("a8_w4", a8_w4),
         ("a8_w5", a8_w5),
         ("a8_w6", a8_w6),
@@ -320,6 +328,10 @@ def gate1_static() -> None:
     assert "wlan_format_wifi_stats(" in wlan_s
     assert "wlan_scan_should_coalesce(" in wlan_s
     assert "wlan_scan_should_coalesce_ex(" in wlan_s
+    assert "wlan_air_scan_all_recent(" in wlan_s
+    assert "wlan_coalesced_pace_ms(" in wlan_s
+    assert "nw_wifi_scan_frequencies" in wlan_s
+    assert "sta_clear_scan_cache" in wlan_s
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in wlan_s
     assert "struct wlan_heard_scratch" in wlan_s
     assert "memset_s(pass, sizeof(pass), 0, sizeof(pass))" in wlan_s
@@ -431,6 +443,11 @@ def build_wifi_heap_pcie_harness(wifi_s: str, wlan_s: str, a8_s: str) -> str:
         "/* ---- Pure Wave-1 scan-coalesce & DHCP/RA/handshake guard",
         "/* ---- End pure Wave-1 scan-coalesce & DHCP/RA/handshake guard",
     )
+    wlan_w56_block = between(
+        wlan_s,
+        "/* ---- Pure Wave-56 per-channel air-scan cooldown",
+        "/* ---- End pure Wave-56 per-channel air-scan cooldown",
+    )
     net_w10_block = between(
         REDWOOD_NET_C.read_text(encoding="utf-8"),
         "/* ---- Pure redwood_net console noise filter",
@@ -496,6 +513,7 @@ enum {{ NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_
 {wlan_unjoined_block}
 {wlan_touch_block}
 {wlan_sc_block}
+{wlan_w56_block}
 {net_w10_block}
 
 static uint64_t rng = 0xd1b54a32d192ed03ULL;
@@ -1168,6 +1186,50 @@ static void test_pcie_dma_burst_helpers(void) {{
 	assert(wlan_scan_should_coalesce_ex(NW_STA_UP, 4, false, true, false, 180000u, false, true, true,  80000ULL, 10000ULL, 35000ULL, &sc_ms) == false); /* 45s weak active -> allowed */
 	assert(wlan_scan_should_coalesce_ex(NW_STA_UP, 4, true,  true, false, 180000u, false, true, true,  60000ULL, 10000ULL, 35000ULL, &sc_ms) == false); /* named probe -> allowed */
 
+	/* Wave-56: per-channel air-scan cooldown & coalesced pacing */
+	{{
+		struct wlan_air_scan_cache ac;
+		uint16_t ch5[2] = {{ 5180u, 5200u }};
+		uint16_t ch2[2] = {{ 2412u, 2437u }};
+		uint16_t ch_mix[2] = {{ 5180u, 2462u }};
+		wlan_air_scan_reset(&ac);
+		assert(!wlan_air_scan_all_recent(&ac, NULL, 0u, 10000ULL, 20000u));
+		assert(!wlan_air_scan_all_recent(&ac, ch5, 2u, 10000ULL, 20000u));
+		/* Mark 5 GHz subset -> 5 GHz recent for 20 s, 2.4 GHz NOT recent! */
+		wlan_air_scan_mark(&ac, ch5, 2u, 10000ULL);
+		assert(wlan_air_scan_all_recent(&ac, ch5, 2u, 25000ULL, 20000u));
+		assert(!wlan_air_scan_all_recent(&ac, ch2, 2u, 25000ULL, 20000u));
+		assert(!wlan_air_scan_all_recent(&ac, ch_mix, 2u, 25000ULL, 20000u));
+		assert(!wlan_air_scan_all_recent(&ac, NULL, 0u, 25000ULL, 20000u));
+		assert(!wlan_air_scan_all_recent(&ac, ch5, 2u, 30000ULL, 20000u)); /* expired at +20 s */
+		/* Full-band mark covers all channels + wildcard for 20 s */
+		wlan_air_scan_mark(&ac, NULL, 0u, 40000ULL);
+		assert(wlan_air_scan_all_recent(&ac, NULL, 0u, 59999ULL, 20000u));
+		assert(wlan_air_scan_all_recent(&ac, ch2, 2u, 59999ULL, 20000u));
+		assert(!wlan_air_scan_all_recent(&ac, NULL, 0u, 60000ULL, 20000u));
+		/* Reset clears all timestamps immediately */
+		wlan_air_scan_mark(&ac, NULL, 0u, 70000ULL);
+		wlan_air_scan_reset(&ac);
+		assert(!wlan_air_scan_all_recent(&ac, NULL, 0u, 70001ULL, 20000u));
+		/* Coalesced pacing: bright associated wildcard -> 1500 ms (eliminates Settings 40x/min spin), named/dark/unjoined -> base */
+		assert(wlan_coalesced_pace_ms(NW_STA_UP, false, false, 40u) == 1500u);
+		assert(wlan_coalesced_pace_ms(NW_STA_UP, false, true,  40u) == 40u);
+		assert(wlan_coalesced_pace_ms(NW_STA_UP, true,  false, 40u) == 40u);
+		assert(wlan_coalesced_pace_ms(NW_STA_IDLE, false, false, 40u) == 40u);
+		assert(wlan_coalesced_pace_ms(NW_STA_UP, false, false, 2000u) == 2000u);
+
+		/* Wave-56b: DHCPv4 ACK fast-settle (200 ms after DHCPACK) & 15 s fallback when no DHCPACK */
+		assert(!wlan_post_assoc_settled(10500ULL, 10000ULL, 0ULL));
+		assert(wlan_post_assoc_settled(25000ULL, 10000ULL, 0ULL));
+		assert(!wlan_post_assoc_settled(10299ULL, 10000ULL, 10100ULL));
+		assert(wlan_post_assoc_settled(10300ULL, 10000ULL, 10100ULL));
+		assert(!wlan_post_assoc_settled(10500ULL, 10000ULL, 9999ULL)); /* stale pre-assoc ACK ignored */
+		assert(!wlan_scan_should_coalesce_w56(NW_STA_UP, 0, false, true, false, 180000u, false, true, false, 2000ULL, 1000ULL, 1200ULL, 0ULL, &sc_ms));
+		assert(wlan_scan_should_coalesce_w56(NW_STA_UP, 0, false, true, false, 180000u, false, true, false, 1350ULL, 1000ULL, 1200ULL, 0ULL, &sc_ms));
+		assert(wlan_scan_should_coalesce_w56(NW_STA_UP, 4, false, true, false, 180000u, false, true, false, 2000ULL, 1000ULL, 1200ULL, 1900ULL, &sc_ms));
+		assert(!wlan_scan_should_coalesce_w56(NW_STA_UP, 4, false, true, false, 180000u, false, true, false, 25000ULL, 24000ULL, 24200ULL, 1000ULL, &sc_ms));
+	}}
+
 	/* 5e. Wave-7 PCIe hot-reset/link-up guard, effective-stage normalizer & hotspot-switch stage8 holdover */
 	assert(wifi_pcie_link_up_for_cfg(1u << 4) == true);
 	assert(wifi_pcie_link_up_for_cfg(0u) == false);
@@ -1429,7 +1491,12 @@ static inline void kfree_data(void *p, size_t sz) { (void)sz; free(p); }
 #ifndef _STUB_KERN_LOCKS_H_
 #define _STUB_KERN_LOCKS_H_
 #include <pthread.h>
+typedef int lck_grp_t;
 typedef pthread_mutex_t lck_mtx_t;
+#define LCK_GRP_DECLARE(var, name) lck_grp_t var __attribute__((unused)) = 0
+#define LCK_MTX_DECLARE(var, grp)  lck_mtx_t var = PTHREAD_MUTEX_INITIALIZER
+static inline void lck_mtx_lock(lck_mtx_t *m) { pthread_mutex_lock(m); }
+static inline void lck_mtx_unlock(lck_mtx_t *m) { pthread_mutex_unlock(m); }
 #endif
 """,
     "libkern/libkern.h": r"""
@@ -1592,6 +1659,8 @@ static volatile unsigned g_diag_logs = 0;
 static volatile unsigned g_frames_logs = 0;
 static volatile int g_scan_ret = 0;
 static volatile int g_bss_cnt = 0;
+static volatile uint32_t g_bss_age_ms = 0;
+static volatile unsigned g_bss_clear_calls = 0;
 static volatile uint32_t g_nw_state = 1; /* NW_STA_IDLE */
 static volatile uint32_t g_nw_freq = 5180;
 static volatile uint32_t g_nw_bssid_tail = 0x11;
@@ -1711,6 +1780,7 @@ int nw_wifi_scan(const uint8_t *ssid, size_t len) {
 	return 0;
 }
 int nw_wifi_bss_count(void) { return __atomic_load_n(&g_bss_cnt, __ATOMIC_ACQUIRE); }
+void nw_wifi_bss_clear(void) { __atomic_fetch_add(&g_bss_clear_calls, 1u, __ATOMIC_RELAXED); __atomic_store_n(&g_bss_cnt, 0, __ATOMIC_RELEASE); }
 int nw_wifi_bss_get(int i, struct nw_bss_info_s *o) {
 	memset(o, 0, sizeof(*o));
 	o->bssid[5] = (uint8_t)(i + 1);
@@ -1719,6 +1789,7 @@ int nw_wifi_bss_get(int i, struct nw_bss_info_s *o) {
 	o->ssid[4] = (uint8_t)('0' + (i % 10));
 	o->freq_mhz = 5180;
 	o->signal_dbm = -48;
+	o->age_ms = __atomic_load_n(&g_bss_age_ms, __ATOMIC_ACQUIRE);
 	o->ie_len = 16;
 	memset(o->ie, 0xaa, 16);
 	return 0;
@@ -1983,6 +2054,20 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	assert(g_sta_ops->scan(&sc) == 0);
 	assert(g_nw_scan_calls == 5);
 	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
+
+	/* Wave-56: bright settled associated scan (>15s post-join, >20s cooldown) runs on-air, then coalesces inside 20s,
+	 *          and clear_scan_cache() immediately invalidates cooldown so user pull-to-refresh scans right away! */
+	__atomic_store_n(&g_bss_cnt, 4, __ATOMIC_RELEASE);
+	stub_delay_ms(21000);
+	assert(g_sta_ops->scan(&sc) == 0);
+	assert(g_nw_scan_calls == 6);
+	assert(g_sta_ops->scan(&sc) == 0);
+	assert(g_nw_scan_calls == 6); /* coalesced inside 20 s cooldown */
+	assert(g_sta_ops->clear_scan_cache != NULL);
+	g_sta_ops->clear_scan_cache();
+	assert(g_sta_ops->scan(&sc) == 0);
+	assert(g_nw_scan_calls == 7); /* immediate fresh air scan after SCANCACHE_CLEAR */
+	__atomic_store_n(&g_bss_cnt, 0, __ATOMIC_RELEASE);
 
 	/* 3. Control frames (EAPOL/ARP/DHCPv4/ICMPv6-RA/DHCPv6/MLDv2-HBH/IGMP) flush RX immediately; bulk TCP stays batched;
 	 *    Wave-5: rx_batch_pending avoids redundant empty flushes; dark standby filters mDNS/SSDP/bcast chatter! */
@@ -2478,10 +2563,82 @@ static void test_mt_tsan_concurrency(void) {
 	assert(logs <= 400u);
 }
 
+static void test_wave56b_fast_toggle_and_partial_scan(void) {
+	struct redwood_sta_join jn;
+	struct redwood_sta_scan sc_full, sc_1ch, sc_2g;
+	uint8_t dhcp_ack[300];
+	unsigned calls0;
+
+	memset(&jn, 0, sizeof(jn));
+	jn.ssid_length = 4;
+	memcpy(jn.ssid, "NXAP", 4);
+	memset(&sc_full, 0, sizeof(sc_full));
+	memset(&sc_1ch, 0, sizeof(sc_1ch));
+	sc_1ch.frequency_count = 1;
+	sc_1ch.frequencies[0] = 5180u;
+	memset(&sc_2g, 0, sizeof(sc_2g));
+	sc_2g.frequency_count = 2;
+	sc_2g.frequencies[0] = 2412u;
+	sc_2g.frequencies[1] = 2437u;
+	make_dhcpv4(dhcp_ack);
+
+	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bss_age_ms, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bss_cnt, 4, __ATOMIC_RELEASE);
+
+	/* 1. Toggle OFF -> clears g_bss[] cleanly via nw_wifi_bss_clear() */
+	unsigned clr0 = __atomic_load_n(&g_bss_clear_calls, __ATOMIC_ACQUIRE);
+	assert(g_sta_ops->power(false) == 0);
+	assert(__atomic_load_n(&g_bss_clear_calls, __ATOMIC_ACQUIRE) == clr0 + 1u);
+	assert(__atomic_load_n(&g_bss_cnt, __ATOMIC_ACQUIRE) == 0);
+	assert(g_sta_ops->power(true) == 0);
+
+	/* 2. 1-ch connect scan + join + DHCPv4 ACK -> 200 ms later full-band & 2.4 GHz Settings scans MUST run immediately (NOT blocked 15 s or 20 s!) */
+	__atomic_store_n(&g_bss_cnt, 4, __ATOMIC_RELEASE);
+	calls0 = g_nw_scan_calls;
+	assert(g_sta_ops->scan(&sc_1ch) == 0);
+	assert(g_nw_scan_calls == calls0 + 1u);
+	assert(g_sta_ops->join(&jn) == 0);
+	g_ev->rx(dhcp_ack, sizeof(dhcp_ack));
+	/* At +100 ms (<200 ms post-DHCP) with existing neighbors (have=4): still protected */
+	stub_delay_ms(100);
+	calls0 = g_nw_scan_calls;
+	assert(g_sta_ops->scan(&sc_full) == 0);
+	assert(g_nw_scan_calls == calls0);
+	/* At +250 ms (>=200 ms post-DHCP): 1-ch scan MUST NOT poison 2.4 GHz or full-band scan! */
+	stub_delay_ms(150);
+	assert(g_sta_ops->scan(&sc_2g) == 0);
+	assert(g_nw_scan_calls == calls0 + 1u);
+	assert(g_sta_ops->scan(&sc_full) == 0);
+	assert(g_nw_scan_calls == calls0 + 2u);
+	/* Immediately after full-band scan, duplicate full-band scan coalesces cleanly within 20 s */
+	assert(g_sta_ops->scan(&sc_full) == 0);
+	assert(g_nw_scan_calls == calls0 + 2u);
+
+	/* 2b. Settings hard-toggle replay: have==0 neighbors right after DHCPACK (0 ms elapsed) -> waits <=200 ms and EXECUTES scan instead of dropping into 10 s Settings timer! */
+	assert(g_sta_ops->power(false) == 0);
+	assert(g_sta_ops->power(true) == 0);
+	assert(g_sta_ops->scan(&sc_1ch) == 0);
+	assert(g_sta_ops->join(&jn) == 0);
+	__atomic_store_n(&g_bss_cnt, 0, __ATOMIC_RELEASE);
+	g_ev->rx(dhcp_ack, sizeof(dhcp_ack));
+	calls0 = g_nw_scan_calls;
+	assert(g_sta_ops->scan(&sc_2g) == 0);
+	assert(g_nw_scan_calls == calls0 + 1u); /* waited 200 ms for settle and ran on-air! */
+
+	/* 3. Expired g_bss[] (age_ms > 120 s) MUST NOT fool wlan_fresh_bss_count() into coalescing! */
+	__atomic_store_n(&g_bss_cnt, 4, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bss_age_ms, 180000u, __ATOMIC_RELEASE);
+	assert(g_sta_ops->scan(&sc_full) == 0);
+	assert(g_nw_scan_calls == calls0 + 2u);
+	__atomic_store_n(&g_bss_age_ms, 0u, __ATOMIC_RELEASE);
+}
+
 int main(void) {
 	test_dark_deadzone_dhcp_ctrl_flush_and_guards();
+	test_wave56b_fast_toggle_and_partial_scan();
 	test_mt_tsan_concurrency();
-	printf("PASS wlan_hardening_mt (Wave1..9 dark-deadzone + MLD/IGMP/DHCP/RA/DNS-RX-clear + ARP-cap + hotspot-switch + stage-norm + 5-thread TSan)\n");
+	printf("PASS wlan_hardening_mt (Wave1..9+56b dark-deadzone + MLD/IGMP/DHCP/RA/DNS-RX-clear + fast-toggle/partial-scan + 5-thread TSan)\n");
 	return 0;
 }
 """

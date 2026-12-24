@@ -12,7 +12,12 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 ## 1. Status & Main Branch Progress (`main` & Latest Release: `v76`)
 
-`main` now includes verified GPU/thermal and stock Goodix THP touch upgrades ahead of the latest pre-built Release **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** (`2026-12-13`). Recent highlights:
+`main` now includes verified Wi-Fi/system-switch hardening, background CPUMON thermal guard, GPU/thermal and stock Goodix THP touch upgrades ahead of the latest pre-built Release **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** (`2026-12-13`). Recent highlights:
+
+- **Instant Wi-Fi Toggle/Scan, Full System-Switch Hardening & Background CPUMON Thermal Guard (`main`)**:
+  - Fixed the iOS 26.6.2 (`23G90`) `SCAN_TYPE_CACHED` async scan path that deadlocked `wifid` for 30 s, along with single-channel/directed scan cache poisoning, stale BSS ghosts after `POWER=0`, and the 10–15 s post-DHCP scan blind window; tuned `ath12k` (`dwell_time_active=30`, 11D stall disabled, `MAX_BSS=96`) and added `1.5 s` Settings-idle anti-spin pacing. Verified on device across repeated Control Center (`~2.9 s`) and Settings (`1.1–2.7 s`) hard toggles with immediate full neighbor lists.
+  - Hardened all remaining system switch paths (cellular IPA congestion reset + idempotent QMUX `STOP_NET` cleanup, GNSS demand-PID restart detection, torch/display/haptics guards, and atomic cooling-fan stall-latch reset + CC debounce) and live-verified all 8 switch families (Wi-Fi, Bluetooth, Airplane Mode, Cellular Data, Location, Torch, Cooling Fan, Brightness) after 7 hours of continuous uptime.
+  - Added a 2-strike fatal CPUMON thermal guard in XNU (`kern_minimac.c` + `cpumon-bg-fatal-w56.patch`, tightened `PRIV_PROC_CPUMON_OVERRIDE` entitlement check, `75% / 60 s` threshold) that terminates runaway background third-party apps while exempting foreground apps, realtime audio, and system daemons.
 
 - **SM8750 SE4 20 MHz GSI DMA + Stock Goodix GT9916 THP Stack & `gpu55-tu41` Thermal/Perf Upgrade (`main`)**:
   - Upgraded `hakios_nx789j_touch.c` with SM8750 QUPv3 SE4 + `gpi_dma1` 20 MHz single-burst full-duplex GSI/GPI DMA (`~0.84 ms` per 1,990 B frame, `errs=0`), `/dev/nx789j-thp` 20-slot ring bridge, stock `zte_tpd.ko` 2-byte suspend/resume events (`66 ms` wake, `0.0% CPU` asleep), and 125 Hz zero-boost stationary-hold HID keepalive (`redwood_touch_post_stationary`) fixing game hold-still frame drops.
@@ -44,7 +49,7 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 | Hardware Video Codec | Working | System-wide Iris VPU v3.5 `libredwood-vt.dylib` (H.264/HEVC 4K and 10-bit P010/HLG) |
 | CPU & Cooling Fan | Working | 3 Oryon profiles (`hw.nx789j_cpu_profile`), Geekbench 5 2071 / 7375, PWM fan thermal control |
 | 5G/LTE Baseband & Calls | Working | 5G/LTE data, VoLTE calls, SMS, earpiece + `AMIC3` voice mic; `LUN 5` permanently read-only |
-| Wi-Fi 7 & Bluetooth 5.4 | Working | WCN7860 80 MHz 2SS (L1.1 power saving + RDDM failover to 5G), QCC2072 BT & BT audio |
+| Wi-Fi 7 & Bluetooth 5.4 | Working | WCN7860 80 MHz 2SS (L1.1 power saving, instant toggle/scan & RDDM failover to 5G), QCC2072 BT & BT audio |
 | Storage & Persistence | Working | Read-only APFS `/` (7.72 GiB) + writable HFSX+Journal `/private/var` (5.5 GiB, FPFS `fsctl` & atomic `clonefile`) + full `/private/var/mobile` USB MTP + CJK font bundle |
 | Multi-Camera (4 Lenses) | Usable (Tuning) | Main / UW / 2x ISZ / Front UDC running stock MFNR/HDR libs; desk shots match stock closely, outdoor/night & `pLTMStats` still in progress |
 | Sensors, GNSS & NFC | Working | ADSP sensors, L1+L5 GNSS, ST21NFC, AW86927 linear haptics, mute slider HUD |
