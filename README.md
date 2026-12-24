@@ -10,16 +10,16 @@
 
 ---
 
-## 一、版本与主分支进展（`main` & 最新 Release: `v76`）
+## 一、版本与主分支进展（`main` & 最新 Release: `v77`）
 
-当前主分支（`main`）最新进展已领先最新正式预编译 Release **[`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)**（`2026-12-13`）。近期主要更新如下：
+最新正式预编译 Release 为 **[`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)**（`2026-12-24`，同步包含 `main` 全部最新已验证改动）。近期主要更新如下：
 
-- **Wi-Fi 秒级开关/扫描、全量系统开关加固与后台异常功耗治理（`main`）**：
+- **Wi-Fi 秒级开关/扫描、全量系统开关加固与后台异常功耗治理（`v77`）**：
   - 修复 iOS 26.6.2（`23G90`）`SCAN_TYPE_CACHED` 异步扫描路径导致 `wifid` 命令队列 30 s 死锁、单信道/定向扫描污染缓存、关 Wi-Fi 残留幽灵 BSS 与 DHCP 后 10–15 s 扫不到周边网络的问题；优化 `ath12k` 主动驻留（`dwell_time_active=30`）、移除 11D 阻塞并扩容 `MAX_BSS=96`，加入设置页空闲 `1.5 s` 防空转节流；真机实测控制中心（`~2.9 s`）与设置页（`1.1–2.7 s`）反复硬开关均可秒连且完整弹出周边网络列表；
   - 同步加固全量系统开关状态机（蜂窝 IPA 拥塞复位与 QMUX `STOP_NET` 幂等清理、定位 GNSS 进程重启探测、手电筒/显示背光/马达边界保护、散热风扇原子堵转锁存清除与 CC 并发防抖），连续运行 7 小时后真机逐项验证 Wi-Fi、蓝牙、飞行模式、蜂窝数据、定位、手电筒、散热风扇与亮度条全部正常响应；
   - 在 XNU 补齐后台失控第三方应用 2-strike CPUMON 熔断保护（收紧 `PRIV_PROC_CPUMON_OVERRIDE` 权限校验，后台超 `75% / 60 s` 触发终止并豁免前台应用、实时音频与系统守护进程），根治后台异常死循环导致的无故发热。
 
-- **SM8750 SE4 20 MHz GSI DMA + 原厂 Goodix GT9916 THP 触控闭环与 `gpu55-tu41` 性能温控升级（`main`）**：
+- **SM8750 SE4 20 MHz GSI DMA + 原厂 Goodix GT9916 THP 触控闭环与 `gpu55-tu41` 性能温控升级（`v77`）**：
   - 触控内核驱动（`hakios_nx789j_touch.c`）接通 SM8750 QUPv3 SE4 + `gpi_dma1` 20 MHz 单次突发全双工 GSI/GPI DMA（单帧 1,990 B 均值 `~0.84 ms`、`errs=0`），实现 `/dev/nx789j-thp` 20 槽环形桥接、原厂 `zte_tpd.ko` 挂起/唤醒两字节事件闭环（`last_wake_ms=66 ms`，息屏 `0.0% CPU`）与 125 Hz 静按零 boost 保活（`redwood_touch_post_stationary`），解决游戏静按掉帧问题；
   - 新增 `redwood_thpd`（`arm64` + `custom-x18-abi`）通过 Bionic ELF 加载器原生托管本机自备原厂 MR1 `libgdix_tsc.so`/`libgdix_tsa.so`/`libgdix_afeH018AM2900.so`（不入 Git，未部署时零报错自动回落内核协调模式），实测亮屏 `446–449 Hz` 稳态零错帧；
   - 搭配 `RedwoodMetal_gpu55` + `Turnip gpu41` 与干净 GPU 温控/LLCC 调度基线，真机无风扇实测 **Geekbench 5 Compute `20,326`**（全程 `1100 MHz`，电池峰值 `33°C`）、**Geekbench 7 GPU `18,977`**（达原厂安卓 Vulkan `19,221` 的 **`98.7%`**），`vkQuake` 稳帧且机身明显降温。
@@ -81,7 +81,7 @@
        ```bash
        adb shell "getprop ro.product.model; getprop ro.product.name; getprop ro.build.display.id; getprop ro.build.version.release; getprop ro.boot.hardware.revision; getprop ro.boot.slot_suffix; head -n 1 /proc/meminfo"
        ```
-    2. **刷入信息与现象**：使用的 Release 版本（如 `v76`）或源码 commit、是否用本机 `uefi` 重编过 `boot.img`，以及逐项说明哪些外设正常、哪些异常。
+    2. **刷入信息与现象**：使用的 Release 版本（如 `v77`）或源码 commit、是否用本机 `uefi` 重编过 `boot.img`，以及逐项说明哪些外设正常、哪些异常。
     3. **iOS 侧控制台串口开机日志（最关键）**：开机连电脑后捕获控制台 CDC 串口（Windows 中除 `hotd` 外的另一路 CDC 串口，如 `COM6`，`115200 8N1`）的完整开机输出，重点保留包含 `hakios:`、`nxtouch:`、`rm-fan:`、`bt:`、`wifi:`、`mem` 的日志；若已能连上 `hotd`，请一并附上：
        ```bash
        python scripts/host/hot.py sysctl hw.nx789j_touch_power
@@ -127,9 +127,9 @@
 本节所有刷机命令均为**单行跨平台命令**（Windows PowerShell / CMD、macOS 与 Linux 通用，**无任何本机盘符硬编码**），脚本自动探测唯一连接的 ADB 设备（多设备时附加 `--serial <设备序列号>` 或设置环境变量 `ADB_SERIAL`）。
 
 > **开始前请知悉分工**：
-> - **[GitHub 正式版 Release (`v76`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)** 为最新预编译启动/字体镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），免去从头编译 UEFI、XNU、GPU2、相机与基带栈的过程；历史版本可见 [`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53) / [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40) / [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34) / [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)；
+> - **[GitHub 正式版 Release (`v77`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)** 为最新预编译启动/字体镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），免去从头编译 UEFI、XNU、GPU2、相机与基带栈的过程；历史版本可见 [`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76) / [`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53) / [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40) / [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34) / [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)；
 > - **`7.72 GiB` 的 APFS 系统卷 `system-full-t119.apfs` 不随 Release 分发**，需使用合法自备的 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 在 Linux / WSL2 中按第六节组装生成（并放入 `./release/`），再通过本节脚本安全刷入。
-> - **老用户增量升级（从 `v58-wave53` / `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v76-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据、iCloud/APNs 凭证与越狱环境）。
+> - **老用户增量升级（从 `v76` / `v58-wave53` / `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v77-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据、iCloud/APNs 凭证与越狱环境）。
 
 ### 第 0 步：准备软硬件环境
 
@@ -148,20 +148,20 @@
 
 ### 第 1 步：下载 Release 启动/字体镜像，并准备 `system-full-t119.apfs`
 
-前往 **[Releases (`v76`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
+前往 **[Releases (`v77`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
 
 | Release 文件名 | 大小 | 用途 |
 | :--- | :---: | :--- |
-| `v76-boot-images.zip` | `51.40 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v76` 启动镜像，`22df2c5f...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `v77-boot-images.zip` | `51.49 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v77` 启动镜像，`7c86315f...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与旧版一致，升级无需重刷） |
 | `SHA256SUMS.txt` | `< 1 KiB` | 上述全部 Release 文件的 SHA-256 校验清单 |
 
-使用 GitHub CLI 拉取并解压启动镜像到 `./release/v76/`（或浏览器手动下载并解压）：
+使用 GitHub CLI 拉取并解压启动镜像到 `./release/v77/`（或浏览器手动下载并解压）：
 
 ```bash
 mkdir release
-gh release download v76 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/v76-boot-images.zip ./release/v76
+gh release download v77 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v77-boot-images.zip ./release/v77
 ```
 
 随后按第六节在 Linux / WSL2 中基于 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 构建出 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256`，一并放入 `./release/` 目录。
@@ -231,7 +231,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### 第 5 步：刷入 Slot A 启动镜像并单次试启进入 iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v76 --backup-dir ./work/backup --run-dir ./work/run-v76
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir ./work/backup --run-dir ./work/run-v77
 ```
 > 若之前在 Slot A 刷过其他测试版 `vendor_boot_a`，可追加 `--allow-any-prior-a`（仍会严格校验 Slot B 原厂黄金基线）。
 
@@ -267,7 +267,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v76 --backup-dir .
    - **开机失败 / 卡死**：强制长按电源键重启即会自动回退至原厂 **Android `_b`**。
    - **一键恢复原厂 Slot A**（在 Android `_b` 中执行）：
      ```bash
-     python scripts/host/run_stage1_trial.py --trial-dir ./release/v76 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
+     python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
      ```
    - **越狱插件引发桌面循环崩溃（Safe Mode）**：执行 `python scripts/host/hot.py run /var/jb/bin/sh -c "touch /var/jb/.tweaks_disabled"` 后 `python scripts/host/hot.py respring`，即可禁用全部第三方插件进入安全模式并在 Sileo 中卸载问题插件。
 
