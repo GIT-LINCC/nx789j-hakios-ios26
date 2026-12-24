@@ -15,7 +15,7 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 The latest pre-built Release is **[`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)** (`2026-12-24`), including all verified upgrades on `main`. Recent highlights:
 
 - **Stock iOS App Store Environment Parity (`v77`)**:
-  - Improved kernel-level stock iOS sandbox and runtime environment parity strictly for App Store–signed third-party apps, resolving false-positive environment warnings on security-sensitive commercial and financial apps; live-verified on mainstream banking apps such as Agricultural Bank of China (ABC) for normal launch and daily use (excluding hardware-SEP-only features like Apple Pay);
+  - Improved kernel-level stock iOS sandbox and runtime environment parity strictly for App Store–signed third-party apps, resolving false-positive environment warnings on security-sensitive commercial and financial apps; live-verified on mainstream banking apps (e.g., ABC banking app) for normal launch and daily use (excluding hardware-SEP-only features like Apple Pay);
   - Strictly zero dylib injection and zero modification to third-party app binaries, leaving system services, SSH/Sileo, and GPU/camera hardware acceleration unaffected.
 
 - **Instant Wi-Fi Toggle/Scan, Full System-Switch Hardening & Background CPUMON Thermal Guard (`v77`)**:
