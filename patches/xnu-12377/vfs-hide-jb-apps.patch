@@ -1,19 +1,92 @@
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -422,6 +422,16 @@
+@@ -422,6 +422,27 @@
  				memcpy(cnp->cn_pnbuf, redir, rlen);
  				ndp->ni_pathlen = (u_int)rlen;
  			}
 +		}
 +	}
 +
-+	/* hakios: hide rootless /var/jb from App Store third-party apps (stock iOS sandbox parity) */
-+	if (ndp->ni_pathlen >= 8 && cnp->cn_pnbuf[0] == '/' &&
-+	    (cnp->cn_pnbuf[1] == 'v' || cnp->cn_pnbuf[1] == 'p')) {
-+		extern bool rw_minimac_should_hide_jb_path(proc_t p, const char *path);
-+		if (rw_minimac_should_hide_jb_path(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf)) {
-+			error = ENOENT;
-+			goto error_out;
++	/* hakios: hide jailbreak/bootstrap paths from App Store third-party apps (stock iOS sandbox parity) */
++	if (ndp->ni_pathlen >= 3 && cnp->cn_pnbuf[0] == '/') {
++		extern bool rw_minimac_jb_diag_active(void);
++		char _jb_c1 = cnp->cn_pnbuf[1];
++		bool _jb_cand = (_jb_c1 == 'v' || _jb_c1 == 'p' || _jb_c1 == 'j' || _jb_c1 == 'A' ||
++		    _jb_c1 == 'L' || _jb_c1 == 'b' || _jb_c1 == 's' || _jb_c1 == 'e' || _jb_c1 == 'r' ||
++		    _jb_c1 == '.' || _jb_c1 == '/' ||
++		    (_jb_c1 == 'S' && ndp->ni_pathlen >= 42 && cnp->cn_pnbuf[16] == 'L'));
++		if (_jb_cand) {
++			extern bool rw_minimac_should_hide_jb_path(proc_t p, const char *path);
++			if (rw_minimac_should_hide_jb_path(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf)) {
++				if (rw_minimac_jb_diag_active()) {
++					extern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);
++					rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 1);
++				}
++				error = ENOENT;
++				goto error_out;
++			}
  		}
  	}
  
+@@ -784,6 +805,13 @@
+ 				volfs_vp = NULLVP;
+ 			}
+ 
++			if (cnp->cn_pnbuf != NULL && cnp->cn_pnbuf[0] == '/') {
++				extern bool rw_minimac_jb_diag_active(void);
++				if (rw_minimac_jb_diag_active()) {
++					extern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);
++					rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 2);
++				}
++			}
+ 			return 0;
+ 		}
+ 
+@@ -853,6 +881,13 @@
+ 		volfs_vp = NULLVP;
+ 	}
+ 
++	if (cnp->cn_pnbuf != NULL && cnp->cn_pnbuf[0] == '/') {
++		extern bool rw_minimac_jb_diag_active(void);
++		if (rw_minimac_jb_diag_active()) {
++			extern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);
++			rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 0);
++		}
++	}
+ 	if ((cnp->cn_flags & HASBUF)) {
+ 		cnp->cn_flags &= ~HASBUF;
+ 		namei_free(cnp->cn_pnbuf, cnp->cn_pnlen);
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3992,6 +3992,15 @@
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
++	/* hakios: hide /redwood and bindfs overlay mounts from App Store third-party apps */
++	{
++		extern bool rw_minimac_should_hide_mount(proc_t p, const char *mnton, const char *mntfrom, const char *fstype);
++		if (rw_minimac_should_hide_mount(vfs_context_proc(ctx),
++		    mp->mnt_vfsstat.f_mntonname, mp->mnt_vfsstat.f_mntfromname, mp->mnt_vfsstat.f_fstypename)) {
++			return VFS_RETURNED;
++		}
++	}
++
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4182,6 +4191,15 @@
+ 	struct statfs64 sfs;
+ 	int error;
+ 
++	/* hakios: hide /redwood and bindfs overlay mounts from App Store third-party apps (64-bit getfsstat64) */
++	{
++		extern bool rw_minimac_should_hide_mount(proc_t p, const char *mnton, const char *mntfrom, const char *fstype);
++		if (rw_minimac_should_hide_mount(vfs_context_proc(vfs_context_current()),
++		    mp->mnt_vfsstat.f_mntonname, mp->mnt_vfsstat.f_mntfromname, mp->mnt_vfsstat.f_fstypename)) {
++			return VFS_RETURNED;
++		}
++	}
++
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);

@@ -110,8 +110,20 @@ tsan_worker(void *arg)
 		assert(rw_msbx_extract_teamid_from_entitlements(st, "88L2Q4487U",
 		    "532LCLCWL8.com.tencent.xin", tidBuf, sizeof(tidBuf)));
 		assert(strcmp(tidBuf, "88L2Q4487U") == 0);
-		assert(rw_msbx_should_hide_jb_path(st, RW_MSBX_VALCAT_APP_STORE, "/var/jb/usr/bin/ssh", 1u));
-		assert(!rw_msbx_should_hide_jb_path(st, RW_MSBX_VALCAT_PLATFORM, "/var/jb/usr/bin/ssh", 1u));
+		/* Wave 57: Concurrent App Store stock sandbox parity checks */
+		assert(rw_msbx_should_hide_jb_path(st, RW_MSBX_VALCAT_APP_STORE, "/Applications/Sileo.app", 1u));
+		assert(rw_msbx_should_hide_jb_path(st, RW_MSBX_VALCAT_APP_STORE, "/jb/.procursus_strapped", 1u));
+		assert(rw_msbx_should_hide_jb_path(st, RW_MSBX_VALCAT_APP_STORE, "/bin/chmod", 1u));
+		assert(!rw_msbx_should_hide_jb_path(st, RW_MSBX_VALCAT_APP_STORE, "/redwood/lib/RedwoodMetal.bundle/RedwoodMetal", 1u));
+		assert(rw_msbx_should_deny_app_fork(st, RW_MSBX_VALCAT_APP_STORE, 1u));
+		assert(!rw_msbx_should_deny_app_fork(st, RW_MSBX_VALCAT_PLATFORM, 1u));
+		assert(rw_msbx_should_deny_app_write(st, RW_MSBX_VALCAT_APP_STORE, "/private/var/tmp/jb.txt", false, 1u));
+		assert(!rw_msbx_should_deny_app_write(st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Containers/Data/Application/U/tmp/a", false, 1u));
+		assert(rw_msbx_should_deny_app_connect(st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET, 22u, 0x7f000001u, NULL, 1u));
+		assert(!rw_msbx_should_deny_app_connect(st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET, 443u, 0x7f000001u, NULL, 1u));
+		assert(rw_msbx_should_deny_app_sysctl(st, RW_MSBX_VALCAT_APP_STORE, "kern.bootargs", false, 1u));
+		assert(rw_msbx_should_deny_app_readdir(st, RW_MSBX_VALCAT_APP_STORE, "/Applications", 1u));
+		assert(rw_msbx_should_hide_mount(st, RW_MSBX_VALCAT_APP_STORE, "/redwood", "root_device", "apfs", 1u));
 
 		/* Concurrent routine ok & fault sb ops */
 		bool logOk = rw_msbx_record_sb_op(st, (i & 1u) == 0u, 0, 0u);
@@ -275,7 +287,13 @@ main(void)
 		CHECK(st.appNoPlatformCount == 60000u, "T4.1c exact 60,000 atomic third-party app no-platform grants");
 		CHECK(st.appValCatCount == 60000u, "T4.1d exact 60,000 atomic third-party app validation category tags");
 		CHECK(st.teamidSynthCount == 60000u, "T4.1e exact 60,000 atomic TeamIdentifier fallback extractions");
-		CHECK(st.jbHideCount == 60000u, "T4.1f exact 60,000 atomic /var/jb hide interceptions");
+		CHECK(st.jbHideCount == 180000u, "T4.1f exact 180,000 atomic jb path hide interceptions");
+		CHECK(st.jbForkDenyCount == 60000u, "T4.1g exact 60,000 atomic fork denials");
+		CHECK(st.jbWriteDenyCount == 60000u, "T4.1h exact 60,000 atomic container-escape write denials");
+		CHECK(st.jbPortDenyCount == 60000u, "T4.1i exact 60,000 atomic loopback probe port denials");
+		CHECK(st.jbSysctlDenyCount == 60000u, "T4.1j exact 60,000 atomic app sysctl denials");
+		CHECK(st.jbReaddirDenyCount == 60000u, "T4.1k exact 60,000 atomic sensitive readdir denials");
+		CHECK(st.jbMountHideCount == 60000u, "T4.1l exact 60,000 atomic mount hide skips");
 		CHECK(st.sbIssueOk + st.sbConsumeOk == 60000u, "T4.2 exact 60,000 atomic sb ok ops");
 		CHECK(st.sbErrCount == 24u && totErrLog == 24u, "T4.3 exact 24 atomic error logs");
 		CHECK(totUnk == 5u, "T4.4 exact 5 distinct unknown syscalls logged once across 6 threads");
@@ -450,8 +468,14 @@ main(void)
 			"/private/var/hakios_fonts/PingFangUI.ttc",
 			"/var/containers/Bundle/Application/UUID/WeChat.app/WeChat",
 			"/var/mobile/Library/Preferences",
-			"/redwood/bin/hotd",
+			"/redwood/lib/RedwoodMetal.bundle/RedwoodMetal",
+			"/redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib",
+			"/redwood/videodecoders/H8.videodecoder",
+			"/redwood/hal/RedwoodAudio.driver",
 			"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+			"/Applications/AppStore.app",
+			"/etc/passwd",
+			"/private/etc/passwd",
 			"",
 			NULL,
 		};
@@ -461,6 +485,171 @@ main(void)
 			    "T8.8 non-jb path always visible to App Store app");
 		}
 		CHECK(st.jbHideCount == 8u, "T8.9 jbHideCount unchanged on visible paths");
+	}
+
+	/* T9: Wave 57 expanded App Store stock sandbox parity (paths, fork, write, port, readdir, sysctl, mount, sandbox_check) */
+	{
+		struct RwMiniSandboxState st;
+		rw_msbx_state_init(&st);
+
+		const char *w57Hidden[] = {
+			"/jb",
+			"/jb/.procursus_strapped",
+			"//jb/usr/bin/ldid",
+			"/Applications/Sileo.app",
+			"//Applications/Sileo.app/Info.plist",
+			"/Applications/RedwoodTriangle.app",
+			"/Applications/Cydia.app",
+			"/bin/chmod",
+			"/bin/cp",
+			"/bin/mv",
+			"/bin/rm",
+			"/bin/mkdir",
+			"/bin/ps",
+			"/bin/df",
+			"/bin/bash",
+			"/bin/sh",
+			"/etc/inject.conf",
+			"/private/etc/inject.conf",
+			"/redwood",
+			"/redwood/",
+			"/redwood/bin/hotd",
+			"/redwood/etc/inject.conf",
+			"/redwood/LaunchDaemons/com.redwood.anisetted.plist",
+			"/Library/LaunchDaemons",
+			"/Library/LaunchDaemons/com.apple.factory.NFQRCoded.plist",
+			"/System/Library/LaunchDaemons/com.redwood.sshd.plist",
+			"/System/Library/LaunchDaemons/com.redwood.jb.plist",
+			"/etc/master.passwd",
+			"/private/etc/master.passwd",
+			"/var/root",
+			"/private/var/root/.ssh",
+			"/sbin/launchd.ios",
+			"/sbin/mount",
+			"/sbin/ifconfig",
+			"/.b",
+			"/.procursus_strapped",
+			"/private/var/hakios/fairplay/a.cred",
+			"/var/hakios_sapd/anisette_url.txt",
+			"/private/var/hakios_clash/config.yaml",
+			"/private/var/anisetted.log",
+			"/private/var/sapd.log",
+		};
+		for (size_t i = 0; i < sizeof(w57Hidden) / sizeof(w57Hidden[0]); i++) {
+			CHECK(rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, w57Hidden[i], 1u),
+			    "T9.1 hidden from App Store app");
+			CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_PLATFORM, w57Hidden[i], 1u),
+			    "T9.2 visible to PLATFORM daemon");
+			CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, w57Hidden[i], 0u),
+			    "T9.3 kill-switch disables hiding");
+		}
+		CHECK(st.jbHideCount == sizeof(w57Hidden) / sizeof(w57Hidden[0]), "T9.4 exact jbHideCount");
+
+		/* Fork denial strictly for APP_STORE */
+		CHECK(rw_msbx_should_deny_app_fork(&st, RW_MSBX_VALCAT_APP_STORE, 1u), "T9.5 deny fork APP_STORE");
+		CHECK(!rw_msbx_should_deny_app_fork(&st, RW_MSBX_VALCAT_PLATFORM, 1u), "T9.6 allow fork PLATFORM");
+		CHECK(!rw_msbx_should_deny_app_fork(&st, RW_MSBX_VALCAT_INVALID, 1u), "T9.7 allow fork shell/jb");
+		CHECK(!rw_msbx_should_deny_app_fork(&st, RW_MSBX_VALCAT_APP_STORE, 0u), "T9.8 kill-switch allows fork");
+		CHECK(st.jbForkDenyCount == 1u, "T9.9 fork deny count == 1");
+
+		/* Container-escape write probes denied; legitimate containers & Media allowed */
+		CHECK(rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/tmp", true, 1u), "T9.10 create in /private/var/tmp denied");
+		CHECK(rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile", true, 1u), "T9.11 create directly in /private/var/mobile denied");
+		CHECK(rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Library", true, 1u), "T9.12 create directly in /private/var/mobile/Library denied");
+		CHECK(rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private", true, 1u), "T9.13 create in /private denied");
+		CHECK(rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/jailbreak.txt", false, 1u), "T9.14 write /private/jailbreak.txt denied");
+		CHECK(rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/tmp/sub/probe.txt", false, 1u), "T9.15 write under /private/var/tmp denied");
+		CHECK(rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/jb.txt", false, 1u), "T9.16 write direct child of /private/var/mobile denied");
+		CHECK(!rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Containers/Data/Application/UUID/tmp/x", false, 1u), "T9.17 app Data container write allowed");
+		CHECK(!rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Containers/Shared/AppGroup/UUID/db", false, 1u), "T9.18 AppGroup container write allowed");
+		CHECK(!rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Containers/Data/Application/UUID/Documents", true, 1u), "T9.19 create in app Documents allowed");
+		CHECK(!rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Media/DCIM/100APPLE/a.jpg", false, 1u), "T9.20 Media write allowed");
+		CHECK(!rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/folders/xx/yy/T/cache", false, 1u), "T9.21 /private/var/folders cache allowed");
+		CHECK(!rw_msbx_should_deny_app_write(&st, RW_MSBX_VALCAT_PLATFORM, "/private/var/tmp/cam3ad.log", false, 1u), "T9.22 PLATFORM write /private/var/tmp allowed");
+
+		/* Readdir denial strictly on sensitive dirs */
+		CHECK(rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_APP_STORE, "/", 1u), "T9.23 readdir / denied");
+		CHECK(rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_APP_STORE, "/Applications", 1u), "T9.24 readdir /Applications denied");
+		CHECK(rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var", 1u), "T9.25 readdir /private/var denied");
+		CHECK(rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_APP_STORE, "/redwood", 1u), "T9.26 readdir /redwood denied");
+		CHECK(!rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_APP_STORE, "/redwood/lib/RedwoodMetal.bundle", 1u), "T9.27 readdir Metal bundle allowed");
+		CHECK(!rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Containers/Data/Application/UUID", 1u), "T9.28 readdir app container allowed");
+		CHECK(!rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_PLATFORM, "/Applications", 1u), "T9.29 PLATFORM readdir /Applications allowed");
+
+		/* Loopback TCP probe port blocking (IPv4 + IPv6 + IPv4-mapped) */
+		const uint8_t ip6_lo[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+		const uint8_t ip6_v4lo[16] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff,127,0,0,1};
+		const uint8_t ip6_pub[16] = {0x24,0x08,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+		CHECK(rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET, 22u, 0x7f000001u, NULL, 1u), "T9.30 block 127.0.0.1:22");
+		CHECK(rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET, 6969u, 0x7f000001u, NULL, 1u), "T9.31 block 127.0.0.1:6969");
+		CHECK(rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET, 27042u, 0x7f000001u, NULL, 1u), "T9.32 block 127.0.0.1:27042");
+		CHECK(rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET6, 22u, 0u, ip6_lo, 1u), "T9.33 block [::1]:22");
+		CHECK(rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET6, 22u, 0u, ip6_v4lo, 1u), "T9.34 block [::ffff:127.0.0.1]:22");
+		CHECK(!rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET, 1080u, 0x7f000001u, NULL, 1u), "T9.35 allow 127.0.0.1:1080 proxy");
+		CHECK(!rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET, 443u, 0x01010101u, NULL, 1u), "T9.36 allow public :443");
+		CHECK(!rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET, 22u, 0x08080808u, NULL, 1u), "T9.37 allow remote :22");
+		CHECK(!rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_APP_STORE, RW_MSBX_AF_INET6, 22u, 0u, ip6_pub, 1u), "T9.38 allow remote IPv6 :22");
+		CHECK(!rw_msbx_should_deny_app_connect(&st, RW_MSBX_VALCAT_PLATFORM, RW_MSBX_AF_INET, 6969u, 0x7f000001u, NULL, 1u), "T9.39 allow PLATFORM :6969");
+
+		/* Sysctl & mount hiding & sandbox_check */
+		CHECK(rw_msbx_should_deny_app_sysctl(&st, RW_MSBX_VALCAT_APP_STORE, "kern.bootargs", false, 1u), "T9.40 deny kern.bootargs APP_STORE");
+		CHECK(rw_msbx_should_deny_app_sysctl(&st, RW_MSBX_VALCAT_APP_STORE, "kern.exec_inject", false, 1u), "T9.41 deny kern.exec_inject APP_STORE");
+		CHECK(rw_msbx_should_deny_app_sysctl(&st, RW_MSBX_VALCAT_APP_STORE, "kern.proc.all", false, 1u), "T9.41b deny kern.proc.all APP_STORE");
+		CHECK(rw_msbx_should_deny_app_sysctl(&st, RW_MSBX_VALCAT_APP_STORE, "kern.proc.uid.501", false, 1u), "T9.41c deny kern.proc.uid APP_STORE");
+		CHECK(!rw_msbx_should_deny_app_sysctl(&st, RW_MSBX_VALCAT_APP_STORE, "kern.proc.pid.340", false, 1u), "T9.41d allow kern.proc.pid self check");
+		CHECK(!rw_msbx_should_deny_app_sysctl(&st, RW_MSBX_VALCAT_PLATFORM, "kern.proc.all", false, 1u), "T9.41e allow kern.proc.all PLATFORM");
+		CHECK(!rw_msbx_should_deny_app_sysctl(&st, RW_MSBX_VALCAT_APP_STORE, "kern.osrelease", false, 1u), "T9.42 allow kern.osrelease APP_STORE");
+		CHECK(!rw_msbx_should_deny_app_sysctl(&st, RW_MSBX_VALCAT_PLATFORM, "kern.bootargs", false, 1u), "T9.43 allow kern.bootargs PLATFORM");
+		CHECK(rw_msbx_should_deny_app_global_proc_info(&st, RW_MSBX_VALCAT_APP_STORE, 1u), "T9.43b deny PRIV_GLOBAL_PROC_INFO APP_STORE");
+		CHECK(!rw_msbx_should_deny_app_global_proc_info(&st, RW_MSBX_VALCAT_PLATFORM, 1u), "T9.43c allow PRIV_GLOBAL_PROC_INFO PLATFORM");
+		CHECK(!rw_msbx_should_deny_app_global_proc_info(&st, RW_MSBX_VALCAT_APP_STORE, 0u), "T9.43d kill-switch allows PRIV_GLOBAL_PROC_INFO");
+		CHECK(rw_msbx_amfi_dyld_policy_flags(&st, RW_MSBX_VALCAT_APP_STORE, 1u) == 0x001ULL, "T9.43e AMFI 0x5a App Store => 0x001 only");
+		CHECK(rw_msbx_amfi_dyld_policy_flags(&st, RW_MSBX_VALCAT_PLATFORM, 1u) == 0x1ffULL, "T9.43f AMFI 0x5a PLATFORM => 0x1ff");
+		CHECK(rw_msbx_amfi_bootarg_state(&st, RW_MSBX_VALCAT_APP_STORE, 1u) == 0ULL, "T9.43g AMFI 0x60 App Store => 0");
+		CHECK(rw_msbx_amfi_bootarg_state(&st, RW_MSBX_VALCAT_PLATFORM, 1u) == 0x86ULL, "T9.43h AMFI 0x60 PLATFORM => 0x86");
+		CHECK(rw_msbx_should_hide_mount(&st, RW_MSBX_VALCAT_APP_STORE, "/redwood", "root_device", "apfs", 1u), "T9.44 hide /redwood mount");
+		CHECK(rw_msbx_should_hide_mount(&st, RW_MSBX_VALCAT_APP_STORE, "/System/Library/Audio/Plug-Ins/HAL", "/redwood/hal", "bindfs", 1u), "T9.45 hide bindfs mount");
+		CHECK(!rw_msbx_should_hide_mount(&st, RW_MSBX_VALCAT_APP_STORE, "/", "/dev/ufs_dsu", "apfs", 1u), "T9.46 keep / mount");
+		CHECK(!rw_msbx_should_hide_mount(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var", "/dev/ufs_var", "hfs", 1u), "T9.47 keep /private/var mount");
+		CHECK(!rw_msbx_should_hide_mount(&st, RW_MSBX_VALCAT_PLATFORM, "/redwood", "root_device", "apfs", 1u), "T9.48 keep /redwood for PLATFORM");
+		CHECK(rw_msbx_sandbox_check_should_deny(RW_MSBX_VALCAT_APP_STORE, NULL, true, 1u), "T9.49 sandbox_check NULL => confined");
+		CHECK(rw_msbx_sandbox_check_should_deny(RW_MSBX_VALCAT_APP_STORE, "process-fork", true, 1u), "T9.50 sandbox_check process-fork => denied");
+		CHECK(rw_msbx_sandbox_check_should_deny(RW_MSBX_VALCAT_APP_STORE, "mach-task-name", true, 1u), "T9.50b sandbox_check mach-task-name => denied");
+		CHECK(rw_msbx_sandbox_check_should_deny(RW_MSBX_VALCAT_APP_STORE, "process-info-pidinfo", false, 1u), "T9.50c sandbox_check process-info-pidinfo other => denied");
+		CHECK(!rw_msbx_sandbox_check_should_deny(RW_MSBX_VALCAT_APP_STORE, "process-info-pidinfo", true, 1u), "T9.50d sandbox_check process-info-pidinfo self => allowed");
+		CHECK(!rw_msbx_sandbox_check_should_deny(RW_MSBX_VALCAT_APP_STORE, "mach-lookup", true, 1u), "T9.51 sandbox_check mach-lookup => allowed");
+		CHECK(!rw_msbx_sandbox_check_should_deny(RW_MSBX_VALCAT_PLATFORM, NULL, true, 1u), "T9.52 PLATFORM sandbox_check NULL => 0");
+		CHECK(rw_msbx_should_deny_app_dir_read(&st, RW_MSBX_VALCAT_APP_STORE, "/Applications", 1u), "T9.52b deny open /Applications");
+		CHECK(rw_msbx_should_deny_app_dir_read(&st, RW_MSBX_VALCAT_APP_STORE, "/Library/Ringtones", 1u), "T9.52c deny open /Library/Ringtones");
+		CHECK(!rw_msbx_should_deny_app_dir_read(&st, RW_MSBX_VALCAT_APP_STORE, "/System/Library/Frameworks", 1u), "T9.52d allow open /System/Library/Frameworks");
+		CHECK(!rw_msbx_should_deny_app_dir_read(&st, RW_MSBX_VALCAT_PLATFORM, "/Applications", 1u), "T9.52e PLATFORM open /Applications allowed");
+		CHECK(rw_msbx_jb_diag_path_is_noise("/System/Library/Frameworks/UIKit.framework/UIKit"), "T9.53 diag path noise filtered");
+		CHECK(rw_msbx_jb_diag_path_is_noise("/System/Library/FeatureFlags/Global.plist"), "T9.53b diag FeatureFlags noise filtered");
+		CHECK(rw_msbx_jb_diag_path_is_noise("/Library/Preferences/FeatureFlags/Global.plist"), "T9.53c diag Prefs FeatureFlags noise filtered");
+		CHECK(!rw_msbx_jb_diag_path_is_noise("/Applications/Sileo.app"), "T9.54 diag path probe kept");
+		CHECK(rw_msbx_jb_diag_sysctl_is_noise("hw.optional.arm64"), "T9.55 diag sysctl cpu feature filtered");
+		CHECK(!rw_msbx_jb_diag_sysctl_is_noise("kern.secure_kernel"), "T9.56 diag sysctl kern.secure_kernel kept");
+		CHECK(rw_msbx_should_deny_iokit_prop(&st, RW_MSBX_VALCAT_APP_STORE, "debug-enabled", 1u), "T9.57 deny debug-enabled IOKit prop");
+		CHECK(rw_msbx_should_deny_iokit_prop(&st, RW_MSBX_VALCAT_APP_STORE, "IOKitBuildVersion", 1u), "T9.58 deny IOKitBuildVersion IOKit prop");
+		CHECK(rw_msbx_should_deny_iokit_prop(&st, RW_MSBX_VALCAT_APP_STORE, "hakios,psci-osi", 1u), "T9.59 deny hakios,* IOKit prop");
+		CHECK(!rw_msbx_should_deny_iokit_prop(&st, RW_MSBX_VALCAT_APP_STORE, "IOPlatformUUID", 1u), "T9.60 allow IOPlatformUUID IOKit prop");
+		CHECK(!rw_msbx_should_deny_iokit_prop(&st, RW_MSBX_VALCAT_PLATFORM, "debug-enabled", 1u), "T9.61 PLATFORM allow debug-enabled");
+		CHECK(!rw_msbx_should_deny_iokit_prop(&st, RW_MSBX_VALCAT_APP_STORE, "debug-enabled", 0u), "T9.62 kill-switch allow debug-enabled");
+		CHECK(rw_msbx_iokit_prop_is_diag_interesting("IOPlatformSerialNumber"), "T9.63 diag IOKit serial kept");
+		CHECK(!rw_msbx_iokit_prop_is_diag_interesting("IOSurfacePixelFormat"), "T9.64 diag IOKit noisy prop filtered");
+		/* Wave 57f: hide JB artifacts under /(private/)var/mobile/Library/ subdirs while preserving GPU caches */
+		CHECK(rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/var/mobile/Library/HTTPStorages/org.coolstar.SileoStore", 1u), "T9.65 hide HTTPStorages SileoStore");
+		CHECK(rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Library/Caches/org.coolstar.SileoStore", 1u), "T9.66 hide Caches SileoStore");
+		CHECK(rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/var/mobile/Library/Preferences/com.opa334.TrollStoreLite.plist", 1u), "T9.67 hide Preferences TrollStoreLite");
+		CHECK(rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/var/mobile/Library/Saved Application State/org.coolstar.SileoStore.savedState", 1u), "T9.68 hide SavedState SileoStore");
+		CHECK(rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Library/SplashBoard/Snapshots/org.coolstar.SileoStore", 1u), "T9.69 hide SplashBoard SileoStore");
+		CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Library/Caches/RedwoodMetal/cache.bin", 1u), "T9.70 preserve RedwoodMetal shader cache");
+		CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/var/mobile/Library/Caches/com.redwood.turnip-cache/vk.bin", 1u), "T9.71 preserve turnip shader cache");
+		CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/var/mobile/Library/Caches/org.unixnu.metal/m.bin", 1u), "T9.72 preserve unixnu metal cache");
+		CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, "/var/mobile/Library/Preferences/com.apple.UIKit.plist", 1u), "T9.73 preserve Apple prefs");
+		CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_PLATFORM, "/var/mobile/Library/HTTPStorages/org.coolstar.SileoStore", 1u), "T9.74 PLATFORM sees SileoStore");
+		CHECK(rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_APP_STORE, "/private/var/mobile/Library/HTTPStorages", 1u), "T9.75 deny readdir HTTPStorages");
+		CHECK(rw_msbx_should_deny_app_readdir(&st, RW_MSBX_VALCAT_APP_STORE, "/var/mobile/Library/Preferences", 1u), "T9.76 deny readdir mobile Preferences");
 	}
 
 	printf("SEC_MINIMAC_W6_HOST_SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
@@ -506,8 +695,19 @@ def gate1_static_audit() -> None:
     assert "app_valcat=%llu" in mm_s
     assert "teamid_synth=%llu" in mm_s
     assert "jb_hide=%llu" in mm_s
+    assert "jb_fork=%llu" in mm_s
+    assert "jb_wr=%llu" in mm_s
+    assert "jb_port=%llu" in mm_s
+    assert "jb_sysctl=%llu" in mm_s
+    assert "jb_rd=%llu" in mm_s
+    assert "jb_mnt=%llu" in mm_s
     assert ".mpo_system_check_sysctlbyname = minisandbox_system_check_sysctlbyname," in mm_s
+    assert ".mpo_proc_check_fork = minisandbox_proc_check_fork," in mm_s
+    assert ".mpo_socket_check_connect = minisandbox_socket_check_connect," in mm_s
     assert ".mpo_vnode_check_open = minisandbox_vnode_check_open," in mm_s
+    assert ".mpo_vnode_check_create = minisandbox_vnode_check_create," in mm_s
+    assert ".mpo_vnode_check_access = minisandbox_vnode_check_access," in mm_s
+    assert ".mpo_vnode_check_readdir = minisandbox_vnode_check_readdir," in mm_s
     assert "rw_msbx_should_deny_bootargs_sysctl(" in mm_s
     assert "rw_msbx_should_deny_console_open(" in mm_s
     assert "rw_msbx_record_sb_op(" in mm_s
@@ -516,7 +716,17 @@ def gate1_static_audit() -> None:
     assert "nx789j_minimac_stats" in mm_s and "CTLFLAG_RD" in mm_s
     assert "img4_ba_deny=%llu" in mm_s
     # Hot-path MAC hooks must NEVER allocate memory, take locks, or touch userspace/console
-    for fn_name in ("minisandbox_vnode_check_open(", "minisandbox_system_check_sysctlbyname("):
+    for fn_name in (
+        "minisandbox_vnode_check_open(",
+        "minisandbox_vnode_check_create(",
+        "minisandbox_vnode_check_access(",
+        "minisandbox_vnode_check_readdir(",
+        "minisandbox_proc_check_fork(",
+        "minisandbox_socket_check_connect(",
+        "minisandbox_system_check_sysctlbyname(",
+        "minisandbox_iokit_check_filter_properties(",
+        "minisandbox_iokit_check_get_property(",
+    ):
         fn_idx = mm_s.index(fn_name)
         fn_end = mm_s.index("\n}\n", fn_idx)
         fn_body = mm_s[fn_idx:fn_end]

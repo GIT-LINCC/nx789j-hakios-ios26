@@ -611,10 +611,131 @@ if ! grep -q "miniamfi_copy_teamid(" "$XNU/bsd/kern/kern_proc.c"; then
   patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/csops-teamid-entitlement-fallback.patch"
 fi
 
-# Idempotently hide /var/jb from App Store third-party apps in VFS namei()
-if ! grep -q "rw_minimac_should_hide_jb_path(" "$XNU/bsd/vfs/vfs_lookup.c"; then
-  echo "  Applying vfs-hide-jb-apps.patch (--fuzz=0) to bsd/vfs/vfs_lookup.c"
-  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/vfs-hide-jb-apps.patch"
+# Idempotently hide jailbreak/bootstrap paths & /redwood/bindfs mounts from App Store third-party apps
+if ! grep -q "rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 2)" "$XNU/bsd/vfs/vfs_lookup.c" || \
+   ! grep -q "64-bit getfsstat64" "$XNU/bsd/vfs/vfs_syscalls.c" || \
+   ! grep -q "hakios Wave 57e" "$XNU/bsd/vfs/vfs_syscalls.c"; then
+  if ! grep -q "rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 2)" "$XNU/bsd/vfs/vfs_lookup.c"; then
+    echo "  Refreshing bsd/vfs/vfs_lookup.c from RO git archive before applying updated vfs-hide-jb-apps.patch"
+    git --git-dir="$REF_GIT" show HEAD:bsd/vfs/vfs_lookup.c > "$XNU/bsd/vfs/vfs_lookup.c"
+    python3 - "$SRC" "$XNU" <<'PY'
+import subprocess, sys, tempfile
+from pathlib import Path
+src_dir, xnu = Path(sys.argv[1]), Path(sys.argv[2])
+for pname in ("cjk-fonts-vfs-redirect-t90.patch", "cjk-fonts-hvgl-realpath-v30.patch", "vfs-hide-jb-apps.patch"):
+    lines = (src_dir / pname).read_text(encoding="utf-8").splitlines(keepends=True)
+    out = []
+    keep = False
+    for ln in lines:
+        if ln.startswith("diff ") or (ln.startswith("--- a/") and (not out or not out[-1].startswith("diff "))):
+            keep = ("bsd/vfs/vfs_lookup.c" in ln)
+        if keep:
+            out.append(ln)
+    if out:
+        with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as tf:
+            tf.writelines(out)
+            tp = tf.name
+        subprocess.run(["patch", "-p1", "--fuzz=0", "-s", "-d", str(xnu), "-i", tp], check=True)
+        Path(tp).unlink()
+PY
+  fi
+  if ! grep -q "getfsstat64" "$XNU/bsd/vfs/vfs_syscalls.c" || ! grep -q "64-bit getfsstat64" "$XNU/bsd/vfs/vfs_syscalls.c" || ! grep -q "hakios Wave 57e" "$XNU/bsd/vfs/vfs_syscalls.c"; then
+    echo "  Refreshing bsd/vfs/vfs_syscalls.c from RO git archive before applying vfs-hide-jb-apps.patch & app-stock-parity-w57d.patch"
+    git --git-dir="$REF_GIT" show HEAD:bsd/vfs/vfs_syscalls.c > "$XNU/bsd/vfs/vfs_syscalls.c"
+    python3 - "$SRC" "$XNU" <<'PY'
+import subprocess, sys, tempfile
+from pathlib import Path
+src_dir, xnu = Path(sys.argv[1]), Path(sys.argv[2])
+for pname in ("xnu-12377-nx789j.patch", "native-union-root-checkdirs.patch", "vfs-hide-jb-apps.patch", "app-stock-parity-w57d.patch"):
+    lines = (src_dir / pname).read_text(encoding="utf-8").splitlines(keepends=True)
+    out = []
+    keep = False
+    for ln in lines:
+        if ln.startswith("diff ") or (ln.startswith("--- a/") and (not out or not out[-1].startswith("diff "))):
+            keep = ("bsd/vfs/vfs_syscalls.c" in ln)
+        if keep:
+            out.append(ln)
+    if out:
+        with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as tf:
+            tf.writelines(out)
+            tp = tf.name
+        subprocess.run(["patch", "-p1", "--fuzz=0", "-s", "-d", str(xnu), "-i", tp], check=True)
+        Path(tp).unlink()
+PY
+  fi
+fi
+
+# Idempotently apply Wave 57c/57d/57e stock iOS App Store kernel parity (secure_kernel, version/osrelease/osbuildconfig/osvariant_status, CS_OPS_STATUS)
+if ! grep -q "sysctl_kern_secure_kernel" "$XNU/bsd/vm/vm_unix.c" || \
+   ! grep -q "osvariant_status_parity_w57d" "$XNU/bsd/kern/kern_sysctl.c" || \
+   ! grep -q "CS_ENTITLEMENTS_VALIDATED" "$XNU/bsd/kern/kern_proc.c"; then
+  if grep -q "sysctl_kern_secure_kernel" "$XNU/bsd/vm/vm_unix.c"; then
+    git --git-dir="$REF_GIT" show HEAD:bsd/kern/kern_sysctl.c > "$XNU/bsd/kern/kern_sysctl.c"
+    git --git-dir="$REF_GIT" show HEAD:bsd/kern/kern_proc.c > "$XNU/bsd/kern/kern_proc.c"
+    python3 - "$SRC" "$XNU" <<'PY'
+import subprocess, sys, tempfile
+from pathlib import Path
+src_dir, xnu = Path(sys.argv[1]), Path(sys.argv[2])
+for target_file, patch_list in (
+    ("bsd/kern/kern_sysctl.c", ("arm64-perf-w51.patch", "app-stock-parity-w57c.patch")),
+    ("bsd/kern/kern_proc.c", ("csops-entitlements-blob-t59.patch", "csops-teamid-entitlement-fallback.patch", "app-stock-parity-w57c.patch")),
+):
+    for pname in patch_list:
+        lines = (src_dir / pname).read_text(encoding="utf-8").splitlines(keepends=True)
+        out = []
+        keep = False
+        for ln in lines:
+            if ln.startswith("diff ") or (ln.startswith("--- a/") and (not out or not out[-1].startswith("diff "))):
+                keep = (target_file in ln)
+            if keep:
+                out.append(ln)
+        if out:
+            with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as tf:
+                tf.writelines(out)
+                tp = tf.name
+            subprocess.run(["patch", "-p1", "--fuzz=0", "-s", "-d", str(xnu), "-i", tp], check=True)
+            Path(tp).unlink()
+PY
+  else
+    echo "  Applying app-stock-parity-w57c.patch (--fuzz=0) to vm_unix.c / kern_sysctl.c / kern_proc.c"
+    patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/app-stock-parity-w57c.patch"
+  fi
+fi
+
+# Idempotently apply Wave 57d/57e stock iOS parity (cpufamily, brand_string, safe writable-BSS runtime systrace)
+if ! grep -q "CPUFAMILY_ARM_TILOS" "$XNU/bsd/kern/kern_mib.c" || \
+   ! grep -q "stock_brand" "$XNU/bsd/dev/arm64/sysctl.c" || \
+   ! grep -q "systrace_path_is_noise" "$XNU/bsd/dev/arm/systemcalls.c" || \
+   ! grep -q "systrace_rt_level, __ATOMIC_RELAXED) != 0" "$XNU/bsd/dev/arm/systemcalls.c"; then
+  echo "  Refreshing kern_mib.c / arm64/sysctl.c / systemcalls.c before applying app-stock-parity-w57d.patch"
+  git --git-dir="$REF_GIT" show HEAD:bsd/kern/kern_mib.c > "$XNU/bsd/kern/kern_mib.c"
+  git --git-dir="$REF_GIT" show HEAD:bsd/dev/arm64/sysctl.c > "$XNU/bsd/dev/arm64/sysctl.c"
+  git --git-dir="$REF_GIT" show HEAD:bsd/dev/arm/systemcalls.c > "$XNU/bsd/dev/arm/systemcalls.c"
+  python3 - "$SRC" "$XNU" <<'PY'
+import subprocess, sys, tempfile
+from pathlib import Path
+src_dir, xnu = Path(sys.argv[1]), Path(sys.argv[2])
+for target_file, patch_list in (
+    ("bsd/kern/kern_mib.c", ("app-stock-parity-w57d.patch",)),
+    ("bsd/dev/arm64/sysctl.c", ("app-stock-parity-w57d.patch",)),
+    ("bsd/dev/arm/systemcalls.c", ("xnu-12377-nx789j.patch", "app-stock-parity-w57d.patch")),
+):
+    for pname in patch_list:
+        lines = (src_dir / pname).read_text(encoding="utf-8").splitlines(keepends=True)
+        out = []
+        keep = False
+        for ln in lines:
+            if ln.startswith("diff ") or (ln.startswith("--- a/") and (not out or not out[-1].startswith("diff "))):
+                keep = (target_file in ln)
+            if keep:
+                out.append(ln)
+        if out:
+            with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as tf:
+                tf.writelines(out)
+                tp = tf.name
+            subprocess.run(["patch", "-p1", "--fuzz=0", "-s", "-d", str(xnu), "-i", tp], check=True)
+            Path(tp).unlink()
+PY
 fi
 
 # Idempotently honor KERN_MEMORY_ERROR as fatal fault (SIGBUS) in apple_protect_pager_data_request

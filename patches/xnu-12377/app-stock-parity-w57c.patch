@@ -1,0 +1,113 @@
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1198,7 +1198,19 @@
+ static int kern_secure_kernel = 0;
+ #endif
+ 
+-SYSCTL_INT(_kern, OID_AUTO, secure_kernel, CTLFLAG_RD | CTLFLAG_LOCKED, &kern_secure_kernel, 0, "");
++static int
++sysctl_kern_secure_kernel SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	int val = kern_secure_kernel;
++	if (rw_minimac_is_app_store_hidden(req->p)) {
++		val = 1;
++	}
++	return sysctl_handle_int(oidp, &val, 0, req);
++}
++SYSCTL_PROC(_kern, OID_AUTO, secure_kernel,
++    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_kern_secure_kernel, "I", "");
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_trace_level, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_trace_level, 0, "");
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_version, CTLFLAG_RD | CTLFLAG_LOCKED,
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -1949,22 +1949,45 @@
+ SYSCTL_STRING(_kern, KERN_OSTYPE, ostype,
+     CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     ostype, 0, "");
+-SYSCTL_STRING(_kern, KERN_OSRELEASE, osrelease,
+-    CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+-    osrelease, 0, "");
++static int
++sysctl_kern_osrelease_parity SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	const char *s = rw_minimac_is_app_store_hidden(req->p) ? "25.6.0" : osrelease;
++	return sysctl_handle_string(oidp, (void *)(uintptr_t)s, 0, req);
++}
++SYSCTL_PROC(_kern, KERN_OSRELEASE, osrelease,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_kern_osrelease_parity, "A", "");
+ SYSCTL_INT(_kern, KERN_OSREV, osrevision,
+     CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     (int *)NULL, BSD, "");
+-SYSCTL_STRING(_kern, KERN_VERSION, version,
+-    CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+-    version, 0, "");
++static int
++sysctl_kern_version_parity SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	static const char stock_ver[] =
++	    "Darwin Kernel Version 25.6.0: Thu Jun 11 20:00:00 PDT 2026; root:xnu-12377.121.6~1/RELEASE_ARM64_T8150";
++	const char *s = rw_minimac_is_app_store_hidden(req->p) ? stock_ver : version;
++	return sysctl_handle_string(oidp, (void *)(uintptr_t)s, 0, req);
++}
++SYSCTL_PROC(_kern, KERN_VERSION, version,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_kern_version_parity, "A", "");
+ SYSCTL_STRING(_kern, OID_AUTO, uuid,
+     CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     &kernel_uuid_string[0], 0, "");
+ 
+-SYSCTL_STRING(_kern, OID_AUTO, osbuildconfig,
+-    CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+-    &osbuild_config[0], 0, "");
++static int
++sysctl_kern_osbuildconfig_parity SYSCTL_HANDLER_ARGS
++{
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	const char *s = rw_minimac_is_app_store_hidden(req->p) ? "release" : &osbuild_config[0];
++	return sysctl_handle_string(oidp, (void *)(uintptr_t)s, 0, req);
++}
++SYSCTL_PROC(_kern, OID_AUTO, osbuildconfig,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_MASKED,
++    NULL, 0, sysctl_kern_osbuildconfig_parity, "A", "");
+ 
+ #if DEBUG
+ #ifndef DKPR
+@@ -2255,6 +2278,12 @@
+ STATIC int
+ sysctl_osvariant_status(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
++	extern bool rw_minimac_is_app_store_hidden(proc_t p);
++	if (req->newptr == 0 && rw_minimac_is_app_store_hidden(req->p)) { /* osvariant_status_parity_w57d */
++		uint64_t val = *(uint64_t *)arg1;
++		val = (val & ~0xffULL) | 0xaaULL;
++		return sysctl_handle_quad(oidp, &val, 0, req);
++	}
+ 	if (req->newptr != 0) {
+ 		/*
+ 		 * Can only ever be set by launchd, and only once.
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3796,6 +3796,17 @@
+ 		}
+ 		proc_unlock(pt);
+ 
++		{
++			extern bool rw_minimac_is_app_store_hidden(proc_t p);
++			extern bool rw_minimac_jb_diag_active(void);
++			if (pt == current_proc() && rw_minimac_is_app_store_hidden(pt)) {
++				retflags |= (CS_HARD | CS_KILL | CS_RESTRICT | CS_ENFORCEMENT | CS_REQUIRE_LV | CS_ENTITLEMENTS_VALIDATED);
++			}
++			if (rw_minimac_jb_diag_active()) {
++				extern void rw_minimac_jb_diag_csops(proc_t p, uint32_t ops, uint32_t flags);
++				rw_minimac_jb_diag_csops(current_proc(), ops, retflags);
++			}
++		}
+ 		if (uaddr != USER_ADDR_NULL) {
+ 			error = copyout(&retflags, uaddr, sizeof(uint32_t));
+ 		}

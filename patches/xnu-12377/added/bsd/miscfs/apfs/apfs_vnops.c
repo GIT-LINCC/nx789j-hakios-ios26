@@ -364,10 +364,16 @@ apfs_vnop_getattr(struct vnop_getattr_args *ap)
 
 	ino = an->an_ino;
 	size = an->an_size;
+	uint32_t nlink;
+	if (vnode_isdir(vp)) {
+		nlink = (ino.nchildren > 0) ? ((uint32_t)ino.nchildren + 2u) : 2u;
+		size = (uint64_t)nlink * 32ULL;
+	} else {
+		nlink = (uint32_t)(ino.nchildren > 0 ? ino.nchildren : 1);
+	}
 
 	VATTR_RETURN(vap, va_rdev, (dev_t)ino.rdev);
-	VATTR_RETURN(vap, va_nlink, vnode_isdir(vp) ? 2 : (uint32_t)(ino.nchildren > 0
-	    ? ino.nchildren : 1));
+	VATTR_RETURN(vap, va_nlink, nlink);
 	VATTR_RETURN(vap, va_data_size, size);
 	VATTR_RETURN(vap, va_total_size, size);
 	VATTR_RETURN(vap, va_total_alloc, ino.alloced_size);
