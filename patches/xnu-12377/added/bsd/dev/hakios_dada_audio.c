@@ -149,6 +149,54 @@ struct redwood_aec_config {
 #define DEFAULT_NX_BELOW         48u            /* 6.000 dB under Android Music (-2.125 dB) */
 #define VOICE_SPK_BELOW_CAP      24u            /* 3.000 dB under Android Music during VoLTE speakerphone */
 
+/*
+ * Wave-63 NX789J Dual AW88261 (1115K) SmartPA Parity & Adaptive Low-Latency Game Audio:
+ *   - Low-latency gaming playback cuts kernel queue from 120 ms (IN_FLIGHT=4 + 40 ms prefill)
+ *     to 40-60 ms (IN_FLIGHT=2 + 20 ms prefill), auto-triggered by GAME preset or GPU >= 25%
+ *     with 5 s hold-off hysteresis and automatic 20 -> 30 ms anti-underrun jitter backoff.
+ *   - Stock-parity loudness & bass recovery uses -3.0 dB HW offset (-5.125 dB AW88261 reg 0x05),
+ *     +6.0 dB pre-guard iOS speaker mix makeup, 120 Hz 1115K excursion-safe Butterworth HPF,
+ *     symmetric 32768/32768 L/R trims, and -6.0 dBFS DRC threshold; VoLTE calls stay 100% untouched.
+ */
+#define LOWLAT_MODE_OFF                 0u
+#define LOWLAT_MODE_FORCE               1u
+#define LOWLAT_MODE_AUTO                2u
+#define LOWLAT_REASON_OFF               0u
+#define LOWLAT_REASON_MANUAL            1u
+#define LOWLAT_REASON_GAME_PRESET       2u
+#define LOWLAT_REASON_GPU_ACTIVE        3u
+#define LOWLAT_REASON_VOICE             4u
+#define LOWLAT_IN_FLIGHT                2u      /* 40 ms max / 20 ms steady DSP queue */
+#define LOWLAT_RING_PREFILL             960u    /* 20 ms (1 full 20 ms period) */
+#define LOWLAT_RING_BACKOFF_PREFILL     1440u   /* 30 ms adaptive jitter cushion on underrun burst */
+#define LOWLAT_RING_TRIM_MAX            3840u   /* 80 ms backlog cap (trims back to 1920 >= 2*PERIOD) */
+#define LOWLAT_PREFILL_FLUSH_MS         20u     /* 20 ms fast flush for game SFX & UI clicks */
+#define LOWLAT_GPU_BUSY_ENTER           25u     /* >= 25% GPU busy triggers auto low-latency */
+#define LOWLAT_GPU_HOLD_PERIODS         250u    /* 5 s hold-off hysteresis before leaving auto lowlat */
+#define LOWLAT_UNDERRUN_WIN_PERIODS     250u    /* 5 s sliding window for >= 2 underruns -> backoff */
+#define LOWLAT_BACKOFF_HOLD_PERIODS     750u    /* 15 s clean periods before relaxing 1440 -> 960 */
+
+#define NX_W63_LOUDNESS_LEGACY          0u      /* below=48 (-6 dB), pre_gain=0, hpf=200 Hz */
+#define NX_W63_LOUDNESS_STOCK_PARITY    1u      /* below=24 (-3 dB), pre_gain=48 (+6 dB), hpf=120 Hz */
+#define NX_W63_BELOW_PARITY             24u     /* -3.000 dB under Android Music (-5.125 dB total) */
+#define NX_W63_GAIN_PARITY              48u     /* +6.000 dB pre-guard iOS speaker mix makeup */
+#define NX_W63_HPF_PARITY_HZ            120u    /* 120 Hz 1115K excursion-safe Butterworth HPF */
+#define NX_W63_HPF_LEGACY_HZ            200u    /* 200 Hz legacy / VoLTE voice HPF */
+#define NX_W63_DRC_THRESH_PARITY        16423u  /* -6.0 dBFS dynamic headroom */
+
+struct hakios_dada_lowlat_state {
+	bool     active;
+	bool     backoff_active;
+	uint32_t reason;
+	uint32_t gpu_hold_rem;
+	uint32_t underrun_win_rem;
+	uint32_t underrun_win_cnt;
+	uint32_t backoff_hold_rem;
+	uint32_t backoff_count;
+	uint32_t entries;
+	uint32_t exits;
+};
+
 struct hakios_dada_voice_params {
 	uint32_t play_prefill_frames;
 	uint32_t play_in_flight;
@@ -1361,6 +1409,286 @@ hakios_dada_amp_watcher_sleep_ms_w23(bool amps_on, uint32_t vmode,
 	    depop_wait_ticks, local_amp_allowed, panel_off);
 }
 
+/* ---- Wave-63 Pure Fixed-Point (FP_ARITH=0) SmartPA Parity & Low-Latency Game Audio Engine ---- */
+
+void hakios_dada_lowlat_reset_w63(struct hakios_dada_lowlat_state *st);
+bool hakios_dada_lowlat_eval_w63(struct hakios_dada_lowlat_state *st, uint32_t mode, uint32_t vmode,
+    uint32_t dsp_preset, uint32_t gpu_busy_pct, bool period_underrun);
+void hakios_dada_play_params_w63(uint32_t vmode, bool lowlat_active, bool backoff_active,
+    struct hakios_dada_voice_params *out);
+uint32_t hakios_dada_play_ring_plan_w63(uint32_t vmode, bool lowlat_active, bool backoff_active,
+    uint32_t ring_head_val, uint32_t *ring_tail_p, bool *ring_primed_p,
+    uint32_t *empty_periods_p, uint32_t *trims_p,
+    uint64_t now_ticks, uint64_t last_write_ticks, uint64_t flush_ticks);
+void hakios_dada_guard_profile_w63(uint32_t loudness_mode, uint32_t vmode, bool earpiece_mono,
+    bool has_boot_below, uint32_t boot_below, bool has_boot_gain, uint32_t boot_gain,
+    uint32_t *below_out, uint32_t *gain_out, uint32_t *hpf_hz_out);
+void hakios_dada_apply_stereo_spin_w63(int16_t *pcm, uint32_t frames, uint32_t spin, bool earpiece_mono);
+void hakios_dada_dsp_nx_preset_w63(uint32_t preset, struct redwood_speaker_dsp_config *out);
+const char *hakios_dada_lowlat_reason_str_w63(uint32_t reason);
+
+const char *
+hakios_dada_lowlat_reason_str_w63(uint32_t reason)
+{
+	switch (reason) {
+	case LOWLAT_REASON_MANUAL:
+		return "manual";
+	case LOWLAT_REASON_GAME_PRESET:
+		return "game_preset";
+	case LOWLAT_REASON_GPU_ACTIVE:
+		return "gpu_active";
+	case LOWLAT_REASON_VOICE:
+		return "voice";
+	default:
+		return "off";
+	}
+}
+
+void
+hakios_dada_lowlat_reset_w63(struct hakios_dada_lowlat_state *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+}
+
+bool
+hakios_dada_lowlat_eval_w63(struct hakios_dada_lowlat_state *st, uint32_t mode, uint32_t vmode,
+    uint32_t dsp_preset, uint32_t gpu_busy_pct, bool period_underrun)
+{
+	bool want = false;
+	uint32_t reason = LOWLAT_REASON_OFF;
+
+	if (st == NULL) {
+		return false;
+	}
+	if (vmode != REDWOOD_AUDIO_VOICE_NORMAL) {
+		/* VoLTE voice path owns its own proven 100 ms full-duplex cadence */
+		if (st->active) {
+			st->active = false;
+			st->exits++;
+		}
+		st->reason = LOWLAT_REASON_VOICE;
+		st->gpu_hold_rem = 0u;
+		st->underrun_win_rem = 0u;
+		st->underrun_win_cnt = 0u;
+		st->backoff_active = false;
+		st->backoff_hold_rem = 0u;
+		return false;
+	}
+	if (mode == LOWLAT_MODE_FORCE) {
+		want = true;
+		reason = LOWLAT_REASON_MANUAL;
+		st->gpu_hold_rem = 0u;
+	} else if (mode == LOWLAT_MODE_AUTO) {
+		if (gpu_busy_pct >= LOWLAT_GPU_BUSY_ENTER) {
+			st->gpu_hold_rem = LOWLAT_GPU_HOLD_PERIODS;
+		} else if (st->gpu_hold_rem > 0u) {
+			st->gpu_hold_rem--;
+		}
+		if (dsp_preset == REDWOOD_DSP_PRESET_GAME) {
+			want = true;
+			reason = LOWLAT_REASON_GAME_PRESET;
+		} else if (st->gpu_hold_rem > 0u) {
+			want = true;
+			reason = LOWLAT_REASON_GPU_ACTIVE;
+		}
+	} else {
+		st->gpu_hold_rem = 0u;
+	}
+
+	if (want && !st->active) {
+		st->active = true;
+		st->entries++;
+		st->underrun_win_rem = 0u;
+		st->underrun_win_cnt = 0u;
+	} else if (!want && st->active) {
+		st->active = false;
+		st->exits++;
+		st->underrun_win_rem = 0u;
+		st->underrun_win_cnt = 0u;
+		st->backoff_active = false;
+		st->backoff_hold_rem = 0u;
+	}
+	st->reason = reason;
+
+	if (st->active) {
+		if (period_underrun) {
+			if (st->underrun_win_rem == 0u) {
+				st->underrun_win_rem = LOWLAT_UNDERRUN_WIN_PERIODS;
+				st->underrun_win_cnt = 1u;
+			} else {
+				st->underrun_win_cnt++;
+			}
+			if (st->backoff_active) {
+				st->backoff_hold_rem = LOWLAT_BACKOFF_HOLD_PERIODS;
+			} else if (st->underrun_win_cnt >= 2u) {
+				st->backoff_active = true;
+				st->backoff_hold_rem = LOWLAT_BACKOFF_HOLD_PERIODS;
+				st->backoff_count++;
+				st->underrun_win_cnt = 0u;
+				st->underrun_win_rem = 0u;
+			}
+		} else {
+			if (st->underrun_win_rem > 0u) {
+				st->underrun_win_rem--;
+				if (st->underrun_win_rem == 0u) {
+					st->underrun_win_cnt = 0u;
+				}
+			}
+			if (st->backoff_active) {
+				if (st->backoff_hold_rem > 0u) {
+					st->backoff_hold_rem--;
+				}
+				if (st->backoff_hold_rem == 0u) {
+					st->backoff_active = false;
+				}
+			}
+		}
+	}
+	return st->active;
+}
+
+void
+hakios_dada_play_params_w63(uint32_t vmode, bool lowlat_active, bool backoff_active,
+    struct hakios_dada_voice_params *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	hakios_dada_voice_params_for(vmode, out);
+	if (vmode == REDWOOD_AUDIO_VOICE_NORMAL && lowlat_active) {
+		out->play_in_flight = LOWLAT_IN_FLIGHT;
+		out->play_prefill_frames = backoff_active ? LOWLAT_RING_BACKOFF_PREFILL : LOWLAT_RING_PREFILL;
+		out->play_ring_trim_max = LOWLAT_RING_TRIM_MAX;
+		out->play_prefill_flush_ms = LOWLAT_PREFILL_FLUSH_MS;
+		out->loopback_budget_ms =
+		    ((out->play_prefill_frames + out->play_in_flight * PERIOD_FRAMES + out->mic_keep_frames) * 1000u) / RATE;
+	}
+}
+
+uint32_t
+hakios_dada_play_ring_plan_w63(uint32_t vmode, bool lowlat_active, bool backoff_active,
+    uint32_t ring_head_val, uint32_t *ring_tail_p, bool *ring_primed_p,
+    uint32_t *empty_periods_p, uint32_t *trims_p,
+    uint64_t now_ticks, uint64_t last_write_ticks, uint64_t flush_ticks)
+{
+	struct hakios_dada_voice_params vp;
+	uint32_t avail;
+
+	if (vmode != REDWOOD_AUDIO_VOICE_NORMAL || !lowlat_active) {
+		return hakios_dada_play_ring_plan(vmode, ring_head_val, ring_tail_p, ring_primed_p,
+		    empty_periods_p, trims_p, now_ticks, last_write_ticks, flush_ticks);
+	}
+	if (ring_tail_p == NULL || ring_primed_p == NULL || empty_periods_p == NULL) {
+		return 0u;
+	}
+	hakios_dada_play_params_w63(vmode, true, backoff_active, &vp);
+	avail = ring_head_val - *ring_tail_p;
+
+	/* Trim runaway pause/load backlog strictly to 2 * PERIOD_FRAMES (1920) so a trim NEVER self-underruns */
+	if (vp.play_ring_trim_max != 0u && avail > vp.play_ring_trim_max) {
+		uint32_t target = 2u * PERIOD_FRAMES;
+		uint32_t drop = avail - target;
+
+		*ring_tail_p += drop;
+		avail = target;
+		if (trims_p != NULL) {
+			(*trims_p)++;
+		}
+	}
+	if (!*ring_primed_p) {
+		if (avail >= vp.play_prefill_frames ||
+		    (avail > 0u && flush_ticks != 0u && now_ticks >= last_write_ticks &&
+		    (now_ticks - last_write_ticks) >= flush_ticks)) {
+			*ring_primed_p = true;
+			*empty_periods_p = 0u;
+		}
+	}
+	if (!*ring_primed_p) {
+		return 0u;
+	}
+	if (avail == 0u) {
+		(*empty_periods_p)++;
+		if (*empty_periods_p >= 2u) {
+			*ring_primed_p = false;
+		}
+		return 0u;
+	}
+	*empty_periods_p = 0u;
+	if (avail < PERIOD_FRAMES) {
+		*ring_primed_p = false;
+		return avail;
+	}
+	return PERIOD_FRAMES;
+}
+
+void
+hakios_dada_guard_profile_w63(uint32_t loudness_mode, uint32_t vmode, bool earpiece_mono,
+    bool has_boot_below, uint32_t boot_below, bool has_boot_gain, uint32_t boot_gain,
+    uint32_t *below_out, uint32_t *gain_out, uint32_t *hpf_hz_out)
+{
+	uint32_t below, gain, hpf_hz;
+
+	if (loudness_mode == NX_W63_LOUDNESS_STOCK_PARITY) {
+		below = has_boot_below ? boot_below : NX_W63_BELOW_PARITY;
+		gain = has_boot_gain ? boot_gain : NX_W63_GAIN_PARITY;
+		hpf_hz = NX_W63_HPF_PARITY_HZ;
+	} else {
+		below = has_boot_below ? boot_below : DEFAULT_NX_BELOW;
+		gain = has_boot_gain ? boot_gain : 0u;
+		hpf_hz = NX_W63_HPF_LEGACY_HZ;
+	}
+	if (vmode != REDWOOD_AUDIO_VOICE_NORMAL || earpiece_mono) {
+		/* VoLTE voice_dl already applies calibrated +6.0/+8.5 dB makeup; keep guard neutral & 200 Hz */
+		gain = 0u;
+		hpf_hz = NX_W63_HPF_LEGACY_HZ;
+	}
+	if (gain > 96u) {
+		gain = 96u;
+	}
+	if (below_out != NULL) {
+		*below_out = below;
+	}
+	if (gain_out != NULL) {
+		*gain_out = gain;
+	}
+	if (hpf_hz_out != NULL) {
+		*hpf_hz_out = hpf_hz;
+	}
+}
+
+void
+hakios_dada_apply_stereo_spin_w63(int16_t *pcm, uint32_t frames, uint32_t spin, bool earpiece_mono)
+{
+	if (pcm == NULL || frames == 0u || spin == 0u || earpiece_mono) {
+		return;
+	}
+	for (uint32_t i = 0u; i < frames; i++) {
+		int16_t tmp = pcm[2u * i];
+
+		pcm[2u * i] = pcm[2u * i + 1u];
+		pcm[2u * i + 1u] = tmp;
+	}
+}
+
+void
+hakios_dada_dsp_nx_preset_w63(uint32_t preset, struct redwood_speaker_dsp_config *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	redwood_speaker_dsp_default_config(preset, out);
+	/* NX789J dual symmetric 1115K speakers (0x34 Left=7.49 Ohm, 0x35 Right=7.20 Ohm):
+	 * remove legacy asymmetric L trim (-0.54 dB on top 0x34) and lift DRC knee -12 -> -6 dBFS. */
+	out->trim_l_q15 = REDWOOD_DSP_Q15_ONE;
+	out->trim_r_q15 = REDWOOD_DSP_Q15_ONE;
+	if (out->preset != REDWOOD_DSP_PRESET_BYPASS) {
+		out->drc_thresh = NX_W63_DRC_THRESH_PARITY;
+	}
+}
+
 #ifndef HAKIOS_DAUDIO_HOST_TEST
 
 /* ---- Pure v58-w7 NX789J audio cmdline-diet default helpers (host-testable, FP_ARITH=0) ------- */
@@ -1402,6 +1730,7 @@ extern void hakios_dada_amp_status(const char *when);
 extern const uint8_t *redwood_wifi_file(const char *name, uint64_t *size);
 extern void redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, uint32_t last_status, bool dsp_up, bool amps_on);
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+extern uint32_t hakios_dada_cpu_gpu_busy_pct(void) __attribute__((weak));
 void hakios_dada_audio_notify_volume(void);
 
 #define APPS_SMMU_PHYS          0x15000000UL
@@ -1453,8 +1782,24 @@ static volatile uint8_t *buffer;
 static uint32_t map_handle;
 static uint32_t token = 100;
 static bool nx_aw88261;                 /* SM8750 NX789J: Primary MI2S 32-bit SD1 + dual AW88261 + redwood_guard */
-static uint32_t nx_below = DEFAULT_NX_BELOW; /* default 6.0 dB under Android's -2.125 dB Music profile (override via sound_below=) */
-static uint32_t nx_gain = 0;            /* optional pre-guard gain in eighths of a dB (override via sound_gain=) */
+static uint32_t nx_below = DEFAULT_NX_BELOW; /* active HW offset (24=-3 dB parity / 48=-6 dB legacy; boot-arg sound_below=) */
+static uint32_t nx_gain = 0;            /* active pre-guard gain (48=+6 dB parity / 0 legacy; boot-arg sound_gain=) */
+static bool nx_has_boot_below;
+static uint32_t nx_boot_below;
+static bool nx_has_boot_gain;
+static uint32_t nx_boot_gain;
+static volatile uint32_t nx_loudness_mode = NX_W63_LOUDNESS_STOCK_PARITY; /* 0=legacy, 1=stock_parity */
+static volatile uint32_t nx_audio_spin;                                   /* 0=normal, 1=swap_lr */
+static volatile uint32_t nx_lowlat_mode = LOWLAT_MODE_AUTO;               /* 0=off, 1=force, 2=auto */
+static volatile uint32_t nx_lowlat_active_atomic;
+static volatile uint32_t nx_lowlat_backoff_atomic;
+static volatile uint32_t nx_lowlat_reason_atomic;
+static volatile uint32_t nx_lowlat_backoff_cnt_atomic;
+static volatile uint32_t nx_lowlat_entries_atomic;
+static volatile uint32_t nx_lowlat_exits_atomic;
+static volatile uint32_t nx_lowlat_trims;
+static struct hakios_dada_lowlat_state nx_lowlat_st;
+static uint64_t lowlat_prefill_flush_ticks;
 static uint32_t voice_dl_enable = 1u;   /* VoLTE downlink voice EQ + makeup + DRC (override via voice_dl_enable=0) */
 static uint32_t voice_dl_gain_rcv = REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT; /* +6.0 dB Receiver makeup (voice_dl_gain_rcv=) */
 static uint32_t voice_dl_gain_spk = REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT; /* +8.5 dB Speakerphone makeup (voice_dl_gain_spk=) */
@@ -2178,24 +2523,60 @@ static bool
 fill_period(uint32_t slot)
 {
 	static bool ring_had_underrun;
+	static bool prev_period_underrun;
 	static uint32_t idle_silent_periods;
 	static bool dsp_idle_bypassed;
+	static uint32_t applied_guard_gain = 0xffffffffu;
+	static uint32_t applied_guard_hpf = 0u;
 	volatile int16_t *out = (volatile int16_t *)(buffer + slot * PERIOD_BYTES);
 	uint32_t take = 0, trim_delta = 0;
 	bool loud = false;
+	bool cur_underrun = false;
 	uint64_t now = mach_absolute_time();
 	uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
 	uint32_t rmode = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+	uint32_t ll_mode = __atomic_load_n(&nx_lowlat_mode, __ATOMIC_ACQUIRE);
+	uint32_t gpu_pct = (hakios_dada_cpu_gpu_busy_pct != NULL) ? hakios_dada_cpu_gpu_busy_pct() : 0u;
 	struct hakios_dada_route_plan rp;
+	bool ll_active, ll_backoff;
 	uint64_t flush_ticks;
 
+	/* Apply any pending speaker DSP preset/config update BEFORE evaluating GAME low-latency trigger */
+	{
+		uint32_t dgen = __atomic_load_n(&spk_dsp_cfg_gen, __ATOMIC_ACQUIRE);
+
+		if (dgen != spk_dsp_applied_gen) {
+			struct redwood_speaker_dsp_config dcfg;
+
+			hakios_dada_audio_get_dsp_config(&dcfg);
+			redwood_speaker_dsp_set_config(&spk_dsp, &dcfg);
+			spk_dsp_applied_gen = dgen;
+		}
+	}
+
+	ll_active = hakios_dada_lowlat_eval_w63(&nx_lowlat_st, ll_mode, vmode, spk_dsp.cfg.preset,
+	    gpu_pct, prev_period_underrun);
+	prev_period_underrun = false;
+	ll_backoff = nx_lowlat_st.backoff_active;
+	__atomic_store_n(&nx_lowlat_active_atomic, ll_active ? 1u : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nx_lowlat_backoff_atomic, ll_backoff ? 1u : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nx_lowlat_reason_atomic, nx_lowlat_st.reason, __ATOMIC_RELEASE);
+	__atomic_store_n(&nx_lowlat_backoff_cnt_atomic, nx_lowlat_st.backoff_count, __ATOMIC_RELAXED);
+	__atomic_store_n(&nx_lowlat_entries_atomic, nx_lowlat_st.entries, __ATOMIC_RELAXED);
+	__atomic_store_n(&nx_lowlat_exits_atomic, nx_lowlat_st.exits, __ATOMIC_RELAXED);
+
 	hakios_dada_audio_plan_route(rmode, vmode, &rp);
-	flush_ticks = (vmode != REDWOOD_AUDIO_VOICE_NORMAL && voice_prefill_flush_ticks != 0) ?
-	    voice_prefill_flush_ticks : prefill_flush_ticks;
+	if (vmode != REDWOOD_AUDIO_VOICE_NORMAL && voice_prefill_flush_ticks != 0) {
+		flush_ticks = voice_prefill_flush_ticks;
+	} else if (ll_active && lowlat_prefill_flush_ticks != 0) {
+		flush_ticks = lowlat_prefill_flush_ticks;
+	} else {
+		flush_ticks = prefill_flush_ticks;
+	}
 
 	lck_spin_lock(&ring_lock);
-	take = hakios_dada_play_ring_plan(vmode, ring_head, &ring_tail, &ring_primed,
-	    &ring_empty_periods, &trim_delta, now, ring_last_write, flush_ticks);
+	take = hakios_dada_play_ring_plan_w63(vmode, ll_active, ll_backoff, ring_head, &ring_tail,
+	    &ring_primed, &ring_empty_periods, &trim_delta, now, ring_last_write, flush_ticks);
 	for (uint32_t i = 0; i < take; i++) {
 		uint32_t at = ring_tail % RING_FRAMES;
 
@@ -2205,7 +2586,11 @@ fill_period(uint32_t slot)
 	}
 	lck_spin_unlock(&ring_lock);
 	if (trim_delta != 0u) {
-		__atomic_add_fetch(&voice_ring_trims, trim_delta, __ATOMIC_RELAXED);
+		if (vmode != REDWOOD_AUDIO_VOICE_NORMAL) {
+			__atomic_add_fetch(&voice_ring_trims, trim_delta, __ATOMIC_RELAXED);
+		} else {
+			__atomic_add_fetch(&nx_lowlat_trims, trim_delta, __ATOMIC_RELAXED);
+		}
 	}
 	for (uint32_t i = 0; i < take; i++) {
 		int16_t l = period_pcm[2 * i], r = period_pcm[2 * i + 1];
@@ -2225,19 +2610,9 @@ fill_period(uint32_t slot)
 	if (take > 0 && take < PERIOD_FRAMES && loud) {
 		ring_underruns++;
 		ring_had_underrun = true;
+		cur_underrun = true;
 	}
-	/* Apply any pending speaker DSP preset/config update on the audio feeder thread */
-	{
-		uint32_t dgen = __atomic_load_n(&spk_dsp_cfg_gen, __ATOMIC_ACQUIRE);
-
-		if (dgen != spk_dsp_applied_gen) {
-			struct redwood_speaker_dsp_config dcfg;
-
-			hakios_dada_audio_get_dsp_config(&dcfg);
-			redwood_speaker_dsp_set_config(&spk_dsp, &dcfg);
-			spk_dsp_applied_gen = dgen;
-		}
-	}
+	prev_period_underrun = cur_underrun;
 	/* De-pop 10 ms crossfade state machine: fade out old route/DSP chain to exact zero and hold silent
 	 * until nx_amp_watcher_thread() commits the new AW88261 hardware route profile (and powers amps ON
 	 * during VoLTE DTX), clearing stale biquad/DRC/ref_ring/AEC history strictly at the zero crossing. */
@@ -2305,7 +2680,9 @@ fill_period(uint32_t slot)
 				redwood_voice_dl_process(&voice_dl, period_pcm, PERIOD_FRAMES,
 				    REDWOOD_AUDIO_VOICE_SPEAKER, voice_dl_gain_spk);
 			} else {
-				/* Dual AW88261 fixed-point 5-Band EQ + stereo field balance + soft-knee DRC limiter */
+				/* Landscape stereo spin + dual AW88261 5-Band EQ + stereo balance + soft-knee DRC */
+				hakios_dada_apply_stereo_spin_w63(period_pcm, PERIOD_FRAMES,
+				    __atomic_load_n(&nx_audio_spin, __ATOMIC_ACQUIRE), false);
 				redwood_speaker_dsp_process(&spk_dsp, period_pcm, PERIOD_FRAMES);
 			}
 		}
@@ -2322,9 +2699,27 @@ fill_period(uint32_t slot)
 		} else {
 			__atomic_store_n(&spk_depop_silent, 0u, __ATOMIC_RELEASE);
 		}
+		if (nx_aw88261) {
+			uint32_t want_gain = 0u, want_hpf = NX_W63_HPF_LEGACY_HZ;
+
+			hakios_dada_guard_profile_w63(
+			    __atomic_load_n(&nx_loudness_mode, __ATOMIC_ACQUIRE),
+			    active_vmode, active_rp.earpiece_mono_mix,
+			    nx_has_boot_below, nx_boot_below, nx_has_boot_gain, nx_boot_gain,
+			    NULL, &want_gain, &want_hpf);
+			if (want_gain != applied_guard_gain) {
+				redwood_guard_set_gain(want_gain);
+				nx_gain = want_gain;
+				applied_guard_gain = want_gain;
+			}
+			if (want_hpf != applied_guard_hpf) {
+				redwood_guard_set_hpf_hz(want_hpf);
+				applied_guard_hpf = want_hpf;
+			}
+		}
 	}
 	if (nx_aw88261) {
-		/* Always run redwood_guard (200 Hz HPF + 0.2s/3s/60s RMS + peak + monitor limiters) */
+		/* Always run redwood_guard (120/200 Hz HPF + 0.2s/3s/60s RMS + peak + monitor limiters) */
 		redwood_guard_process(period_pcm, PERIOD_FRAMES);
 		if (loud && redwood_audio_recording_fed()) {
 			redwood_audio_record_fed(period_pcm, PERIOD_FRAMES);
@@ -2445,7 +2840,12 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 		uint32_t eff_below;
 
 		bool vol_updated = false;
+		uint32_t base_below = nx_below;
 
+		hakios_dada_guard_profile_w63(__atomic_load_n(&nx_loudness_mode, __ATOMIC_ACQUIRE),
+		    vmode, false, nx_has_boot_below, nx_boot_below, nx_has_boot_gain, nx_boot_gain,
+		    &base_below, NULL, NULL);
+		__atomic_store_n(&nx_below, base_below, __ATOMIC_RELEASE);
 		hakios_dada_voice_params_for(vmode, &vp);
 		hakios_dada_audio_plan_route(rmode, vmode, &rp);
 		if (redwood_audio_volume(&ex_now, &mut_now, &gen_now) && gen_now != vol_gen) {
@@ -2453,7 +2853,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			extra = ex_now;
 			muted = mut_now;
 			vol_updated = true;
-			eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
+			eff_below = hakios_dada_effective_below(base_below, cur_route, vmode, extra);
 			if (hakios_dada_should_log_runtime_event_w22(vol_log_cnt, false)) {
 				say("sound: iOS volume update: %s%u.%03u dB below cap (eff %u.%03u dB under Android route=%u vmode=%u)\n",
 				    muted ? "muted; " : "", extra / 8, extra % 8 * 125, eff_below / 8,
@@ -2701,7 +3101,9 @@ feeder(void)
 			}
 		}
 
-		hakios_dada_voice_params_for(vmode, &vp);
+		hakios_dada_play_params_w63(vmode,
+		    __atomic_load_n(&nx_lowlat_active_atomic, __ATOMIC_ACQUIRE) != 0u,
+		    __atomic_load_n(&nx_lowlat_backoff_atomic, __ATOMIC_ACQUIRE) != 0u, &vp);
 		while (cur_sent - cur_done < vp.play_in_flight) {
 			bool loud = fill_period(next % SLOTS);
 
@@ -4100,7 +4502,11 @@ hakios_dada_audio_get_dsp_config(struct redwood_speaker_dsp_config *out)
 	}
 	lck_spin_lock(&cfg_lock);
 	if (!spk_dsp_cfg_inited) {
-		redwood_speaker_dsp_default_config(REDWOOD_DSP_PRESET_MUSIC, &spk_dsp_cfg);
+		if (nx_aw88261) {
+			hakios_dada_dsp_nx_preset_w63(REDWOOD_DSP_PRESET_MUSIC, &spk_dsp_cfg);
+		} else {
+			redwood_speaker_dsp_default_config(REDWOOD_DSP_PRESET_MUSIC, &spk_dsp_cfg);
+		}
 		spk_dsp_cfg_inited = true;
 	}
 	*out = spk_dsp_cfg;
@@ -5051,7 +5457,9 @@ sysctl_nx789j_voice_audio_stats(__unused struct sysctl_oid *oidp, __unused void 
 	int n;
 	size_t len;
 
-	hakios_dada_voice_params_for(vmode, &vp);
+	hakios_dada_play_params_w63(vmode,
+	    __atomic_load_n(&nx_lowlat_active_atomic, __ATOMIC_ACQUIRE) != 0u,
+	    __atomic_load_n(&nx_lowlat_backoff_atomic, __ATOMIC_ACQUIRE) != 0u, &vp);
 	n = snprintf(buf, sizeof(buf),
 	    "vmode=%u changes=%u spk_route=%u trims=%u earp_periods=%u dtx_amp=%u dtx_mic=%u "
 	    "play_inflight=%u play_prefill=%u mic_keep=%u parks=%u parked=%u eff_below=%u",
@@ -5145,8 +5553,15 @@ sysctl_nx789j_audio_dsp(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		if (val > REDWOOD_DSP_PRESET_MAX) {
 			return EINVAL;
 		}
-		redwood_speaker_dsp_default_config(val, &cfg);
+		if (nx_aw88261) {
+			hakios_dada_dsp_nx_preset_w63(val, &cfg);
+		} else {
+			redwood_speaker_dsp_default_config(val, &cfg);
+		}
 		error = hakios_dada_audio_set_dsp_config(&cfg);
+		if (error == 0) {
+			feeder_kick();
+		}
 	}
 	return error;
 }
@@ -5154,6 +5569,110 @@ sysctl_nx789j_audio_dsp(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_dsp,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_audio_dsp, "IU", "NX789J dual AW88261 DSP preset (0=bypass, 1=music, 2=voice, 3=game)");
+
+static int
+sysctl_nx789j_audio_lowlat(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = __atomic_load_n(&nx_lowlat_mode, __ATOMIC_ACQUIRE);
+	int error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val > LOWLAT_MODE_AUTO) {
+			return EINVAL;
+		}
+		__atomic_store_n(&nx_lowlat_mode, val, __ATOMIC_RELEASE);
+		feeder_kick();
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_lowlat,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_audio_lowlat, "IU", "NX789J low-latency game audio (0=off, 1=force, 2=auto)");
+
+static int
+sysctl_nx789j_audio_spin(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = __atomic_load_n(&nx_audio_spin, __ATOMIC_ACQUIRE);
+	int error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val > 1u) {
+			return EINVAL;
+		}
+		__atomic_store_n(&nx_audio_spin, val, __ATOMIC_RELEASE);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_spin,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_audio_spin, "IU", "NX789J stereo speaker channel spin (0=normal, 1=swap_lr)");
+
+static int
+sysctl_nx789j_audio_loudness(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = __atomic_load_n(&nx_loudness_mode, __ATOMIC_ACQUIRE);
+	int error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val > NX_W63_LOUDNESS_STOCK_PARITY) {
+			return EINVAL;
+		}
+		__atomic_store_n(&nx_loudness_mode, val, __ATOMIC_RELEASE);
+		amp_watcher_kick();
+		feeder_kick();
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_loudness,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_audio_loudness, "IU", "NX789J SmartPA loudness/bass parity (0=legacy, 1=stock_parity)");
+
+static int
+sysctl_nx789j_audio_w63_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char buf[448];
+	struct redwood_guard_report gr;
+	struct hakios_dada_voice_params vp;
+	uint32_t vmode = hakios_dada_audio_get_voice_mode();
+	uint32_t ll_mode = __atomic_load_n(&nx_lowlat_mode, __ATOMIC_ACQUIRE);
+	bool ll_act = __atomic_load_n(&nx_lowlat_active_atomic, __ATOMIC_ACQUIRE) != 0u;
+	bool ll_bo = __atomic_load_n(&nx_lowlat_backoff_atomic, __ATOMIC_ACQUIRE) != 0u;
+	uint32_t ll_rsn = __atomic_load_n(&nx_lowlat_reason_atomic, __ATOMIC_ACQUIRE);
+	uint32_t loud_m = __atomic_load_n(&nx_loudness_mode, __ATOMIC_ACQUIRE);
+	uint32_t spin_m = __atomic_load_n(&nx_audio_spin, __ATOMIC_ACQUIRE);
+	int n;
+	size_t len;
+
+	hakios_dada_play_params_w63(vmode, ll_act, ll_bo, &vp);
+	redwood_guard_peek_report(&gr);
+	n = snprintf(buf, sizeof(buf),
+	    "ll_mode=%u ll_act=%u ll_rsn=%s inflight=%u prefill=%u backoff=%u bo_cnt=%u "
+	    "ll_ent=%u ll_ext=%u ll_trims=%u underruns=%u spin=%u loud=%u "
+	    "hpf_hz=%u pre_gain=%u nx_below=%u eff_below=%u "
+	    "g_blk=%u g_pin=%u g_pout=%u g_lim=%u g_rms_db10=%d g_fast_db10=%d g_slow_db10=%d g_min_db10=%d",
+	    ll_mode, ll_act ? 1u : 0u, hakios_dada_lowlat_reason_str_w63(ll_rsn),
+	    vp.play_in_flight, vp.play_prefill_frames, ll_bo ? 1u : 0u,
+	    __atomic_load_n(&nx_lowlat_backoff_cnt_atomic, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_lowlat_entries_atomic, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_lowlat_exits_atomic, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_lowlat_trims, __ATOMIC_RELAXED),
+	    __atomic_load_n(&ring_underruns, __ATOMIC_RELAXED),
+	    spin_m, loud_m,
+	    redwood_guard_get_hpf_hz(), redwood_guard_get_gain_eighths(),
+	    __atomic_load_n(&nx_below, __ATOMIC_ACQUIRE), __atomic_load_n(&nx_last_eff_below, __ATOMIC_ACQUIRE),
+	    gr.blocks, gr.peak_in, gr.peak_out, gr.limited_frames,
+	    redwood_guard_decibels(gr.rms), redwood_guard_decibels(gr.fast),
+	    redwood_guard_decibels(gr.slow), redwood_guard_decibels(gr.least_gain));
+	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
+	return SYSCTL_OUT(req, buf, len + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_w63_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_audio_w63_stats, "A", "NX789J Wave-63 SmartPA acoustic parity & low-latency telemetry");
 
 static int
 sysctl_nx789j_audio_dsp_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -5206,12 +5725,18 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 	if (hakios_soc_is_sm8750()) {
 		acf = redwood_wifi_file("aw882xx_acf.bin", &acf_size);
 		if (acf != NULL && acf_size >= 0x50) {
+			uint32_t init_hpf = NX_W63_HPF_PARITY_HZ;
+
 			nx_aw88261 = true;
-			PE_parse_boot_argn("sound_below", &nx_below, sizeof(nx_below));
-			PE_parse_boot_argn("sound_gain", &nx_gain, sizeof(nx_gain));
+			nx_has_boot_below = PE_parse_boot_argn("sound_below", &nx_boot_below, sizeof(nx_boot_below));
+			nx_has_boot_gain = PE_parse_boot_argn("sound_gain", &nx_boot_gain, sizeof(nx_boot_gain));
 			PE_parse_boot_argn("voice_dl_enable", &voice_dl_enable, sizeof(voice_dl_enable));
 			PE_parse_boot_argn("voice_dl_gain_rcv", &voice_dl_gain_rcv, sizeof(voice_dl_gain_rcv));
 			PE_parse_boot_argn("voice_dl_gain_spk", &voice_dl_gain_spk, sizeof(voice_dl_gain_spk));
+			hakios_dada_guard_profile_w63(__atomic_load_n(&nx_loudness_mode, __ATOMIC_ACQUIRE),
+			    REDWOOD_AUDIO_VOICE_NORMAL, false,
+			    nx_has_boot_below, nx_boot_below, nx_has_boot_gain, nx_boot_gain,
+			    &nx_below, &nx_gain, &init_hpf);
 			if (nx_gain > REDWOOD_GUARD_MAX_GAIN) {
 				nx_gain = REDWOOD_GUARD_MAX_GAIN;
 			}
@@ -5221,8 +5746,8 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			if (voice_dl_gain_spk > REDWOOD_VOICE_DL_GAIN_MAX) {
 				voice_dl_gain_spk = REDWOOD_VOICE_DL_GAIN_MAX;
 			}
-			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD1 32-bit, below=%u.%03u dB, gain=%u.%03u dB, voice_dl=%u rcv=+%u.%03u spk=+%u.%03u dB)\n",
-			    acf_size, nx_below / 8, nx_below % 8 * 125, nx_gain / 8, nx_gain % 8 * 125,
+			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD1 32-bit, below=%u.%03u dB, gain=%u.%03u dB, hpf=%u Hz, voice_dl=%u rcv=+%u.%03u spk=+%u.%03u dB)\n",
+			    acf_size, nx_below / 8, nx_below % 8 * 125, nx_gain / 8, nx_gain % 8 * 125, init_hpf,
 			    voice_dl_enable, voice_dl_gain_rcv / 8, voice_dl_gain_rcv % 8 * 125,
 			    voice_dl_gain_spk / 8, voice_dl_gain_spk % 8 * 125);
 		}
@@ -5234,6 +5759,7 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			return;
 		}
 		redwood_guard_configure(true, nx_gain);
+		redwood_guard_set_hpf_hz(NX_W63_HPF_PARITY_HZ);
 		redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 	} else if (!hakios_dada_amp_setup()) {
 		say("no amplifier: no sound\n");
@@ -5359,7 +5885,9 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 	}
 	(void)PE_parse_boot_argn("dadaaudio_idle", &dadaaudio_idle_en, sizeof(dadaaudio_idle_en));
 	nanoseconds_to_absolutetime(40ull * NSEC_PER_MSEC, &prefill_flush_ticks);
+	nanoseconds_to_absolutetime((uint64_t)LOWLAT_PREFILL_FLUSH_MS * NSEC_PER_MSEC, &lowlat_prefill_flush_ticks);
 	nanoseconds_to_absolutetime((uint64_t)VOICE_PREFILL_FLUSH_MS * NSEC_PER_MSEC, &voice_prefill_flush_ticks);
+	hakios_dada_lowlat_reset_w63(&nx_lowlat_st);
 	hakios_dada_aec_reset(&aec_state);
 	{
 		struct redwood_speaker_dsp_config init_dsp;

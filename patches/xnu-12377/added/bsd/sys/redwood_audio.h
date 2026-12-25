@@ -270,11 +270,16 @@ struct redwood_guard_report {
 };
 #define REDWOOD_GUARD_MAX_GAIN  (12 * 8)        /* the most gain before the guard: 12 dB */
 void redwood_guard_configure(bool hpf, uint32_t gain);         /* the high-pass filter; `gain' before everything */
+void redwood_guard_set_hpf_hz(uint32_t hz);                    /* 120 Hz (NX789J 1115K parity) or 200 Hz (legacy/voice) */
+void redwood_guard_set_gain(uint32_t gain);                    /* runtime pre-guard gain in eighths of a dB (0..96) */
+uint32_t redwood_guard_get_hpf_hz(void);
+uint32_t redwood_guard_get_gain_eighths(void);
 void redwood_guard_attenuation(uint32_t below);                 /* the amplifiers' level under Android's (or REDWOOD_GUARD_SILENT):
                                                                  * what the limits are reckoned from */
 void redwood_guard_monitor(uint32_t below);                     /* a reduction asked for by redwood_speaker_monitor() */
 void redwood_guard_process(int16_t *frames, uint32_t count);    /* stereo frames, in place */
 void redwood_guard_take_report(struct redwood_guard_report *report);   /* what happened since the last call */
+void redwood_guard_peek_report(struct redwood_guard_report *report);   /* non-destructive lock-free snapshot */
 int redwood_guard_decibels(uint64_t ratio);                     /* 10 log10 of a Q30 ratio, in tenths of a dB */
 /* boot-arg rec_sound_fed=1: the recording (rec_sound=N) has what the guard let through instead of what iOS wrote */
 bool redwood_audio_recording_fed(void);
