@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * Stream frame rendering, metadata attachment, contrast autofocus state machine,
  * 3-slot still RAW ring pool + decoupled delivery queues, and /dev/redwood-camera worker thread

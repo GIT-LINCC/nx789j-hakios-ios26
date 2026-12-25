@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * cam3ad — Production arm64 Stock Qualcomm 3A + PDLib Daemon for NX789J iOS 26.6.2 (OV50E40 + DW9784).
  *

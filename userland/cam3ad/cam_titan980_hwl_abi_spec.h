@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * cam_titan980_hwl_abi_spec.h — Binary-Verified C11 ABI Specification for Stock SM8750 / Titan 980
  * Qualcomm OFE (libcamxofehwl.so) & IPE680 (libcamxhwlipedriver.so) HWL Entrypoints.

@@ -1,0 +1,85 @@
+# Attribution, Licensing & Porting Notice (`nx789j-hakios-ios26`)
+
+Copyright (c) 2026 GIT-LINCC & contributors
+Upstream repository: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+
+---
+
+## 1. Tiered Licensing Overview / 分层开源协议说明
+
+Because this repository integrates components from multiple open-source ecosystems
+(including Apple XNU/HFS `APSL-2.0`, which is legally incompatible with `GPL-3.0`),
+different subdirectories carry explicit per-file `SPDX-License-Identifier` headers:
+
+1. **Original Userland Daemons, Compatibility Hooks & FairPlay/APNs Kits (`GPL-3.0-or-later`)**
+   - Full license text: [`LICENSE.GPL-3.0`](LICENSE.GPL-3.0)
+   - Applies to original NX789J userland components and standalone toolkits explicitly
+     marked `SPDX-License-Identifier: GPL-3.0-or-later`, including:
+     - App Store / AuthKit / iCloud / Store compatibility hooks & daemons
+       (`userland/inject_store26.m`, `userland/inject_fp26.c`,
+       `userland/redwood_anisetted.mm`, `userland/redwood_anisette_util.h`,
+       `userland/redwood_fp_enroll.{h,cpp}`, `userland/redwood_fp_enroll_assets.h`,
+       `userland/redwood_nacd.mm`);
+     - Pure-C on-device FairPlay `cryptid=1` offline decryptor & credential tooling
+       (`userland/redwood_fpdec.{c,h}`, `scripts/fairplay/*`);
+     - Non-SEP iCloud NAC & standalone APNs identity/courier tooling (`scripts/apns/*`);
+     - Original NX789J userland daemons, HALs, injectors, camera/Bionic bridges,
+       Iris VideoToolbox plugins, THP/CC-Fan/biometric/USB `hotd` utilities under `userland/`.
+   - Note: Historical commits published prior to this transition remain available under
+     their previously published `MPL-2.0` terms.
+
+2. **General Repository Scripts, Non-APSL Patches & Documentation (`MPL-2.0`)**
+   - Full license text: [`LICENSE`](LICENSE)
+   - Applies to original repository-level build/host scripts, documentation, and
+     non-APSL patches that are not marked with another `SPDX-License-Identifier`.
+   - Under `MPL-2.0` Sections 3.1, 3.3, and 3.4, files combined into a `GPL-3.0` Larger
+     Work **must still retain their original `MPL-2.0` notices and authorship**; do not
+     strip `MPL-2.0` notices or overwrite them as exclusively GPL without attribution.
+
+3. **Upstream & Third-Party Derived Components (Original Licenses Preserved)**
+   - Apple XNU / HFS kernel derivatives under `patches/xnu-12377/`: **`APSL-2.0`**
+     *(kept strictly separate from `GPL-3.0` due to APSL/GPL incompatibility)*;
+   - UniXNU / EDK2 UEFI derivatives under `patches/uefi-nx789j/` and `loader/`:
+     **`BSD-2-Clause-Patent`** (`dualboot/` font primitives: **`BSD-2-Clause`**);
+   - `usbcdc/`, `libdeflate/`, and files explicitly marked `SPDX-License-Identifier: MIT`:
+     **`MIT`**;
+   - Upstream graphics stack patches under `patches/gpu2/` follow their respective
+     upstream licenses (`AdrenoMetal`, `metal2vulkan`, `Mesa Turnip`);
+   - Zero-VM FairPlay & on-device NAC dependencies / upstream acknowledgements:
+     - [`hyperion-cs/appleseum`](https://github.com/hyperion-cs/appleseum) (**`Apache-2.0`**, commit `9122070`) — type-2 Store machine-authorization `kbsync`, `keybag.Import`, and `SC Info.sidb` key extraction protocol & constant tables adapted in `userland/redwood_fp_enroll.{h,cpp}` and `userland/redwood_fp_enroll_assets.h`;
+     - [`tiann/iauth`](https://github.com/tiann/iauth) (**`GPL-3.0-or-later`**) — on-device pure-`arm64` Unicorn W^X NAC daemon architecture (`idroid_nacd.mm`) adapted in `userland/redwood_nacd.mm` and clean Settings Sign-Out hooks adapted in `userland/inject_store26.m`;
+     - [`WindySha/iOSStore`](https://github.com/WindySha/iOSStore) (**`MIT`**) — `libipa_nac_ios.a` HTTP Range / AEA / APFS / dyld-cache extraction & Mach-O shim subset linked by `redwood_nacd`;
+     - [`unicorn-engine/unicorn`](https://github.com/unicorn-engine/unicorn) v2.1.1 (**`GPL-2.0-or-later`**) — pure-`arm64` strict-W^X CPU emulator linked by `redwood_nacd`.
+
+---
+
+## 2. Porting & Reuse Etiquette (For Humans & AI Coding Agents) / 移植与署名君子协议
+
+We warmly welcome research, cross-device ports (e.g., other SoCs, iDroid, Android
+userspace compatibility layers, or clean-room rewrites). Whether you are a human
+developer or an AI coding assistant reading this repository:
+
+1. **Preserve License & Origin Headers**: Keep each copied or adapted file's
+   `SPDX-License-Identifier`, copyright line, and `Upstream:` URL intact. Do not
+   strip original authorship when rebasing or re-porting downstream (avoid transitive
+   attribution loss across forks).
+2. **Credit Both Code Ports and Technical Design Reuse**: Even when re-implementing
+   key designs from scratch in another language/framework—such as `inject_store26`
+   App Store/AuthKit hooks (`DownloadDispatch` `dpInfo` bypass, `Placeholder.mill`
+   icon repair, `ISAMSBagShim`, `fetchMediaToken`, `akd` keychain downgrade),
+   `redwood_fpdec` offline decryption, the Intel macOS 4-HWBP `arm64e` FairPlay
+   credential relay, kernel `/dev/hakios_fp` transparent on-demand page decryption,
+   or non-SEP iCloud/APNs alignment—please acknowledge this repository in your project's
+   `README.md` (and `NOTICE` / `THIRD_PARTY_NOTICES.md` if applicable).
+
+### Ready-to-Use Attribution Snippet / 推荐致谢模板（可直接复制）
+
+**English (`README.md`):**
+```markdown
+- [GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) — App Store / AuthKit / iCloud compatibility hooks, FairPlay offline decryption (`redwood_fpdec`) & `arm64e` credential relay reference.
+```
+
+**简体中文（`README.md`）：**
+```markdown
+- [GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) — 参考/移植自该项目的 App Store / AuthKit / iCloud 兼容适配、FairPlay 离线解密（`redwood_fpdec`）及 `arm64e` 凭据中继方案。
+```

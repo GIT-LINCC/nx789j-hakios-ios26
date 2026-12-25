@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * camera_avtest: AVFoundation camera enumeration, live preview streaming, and
  * 4K30 / 4K60 / 10-bit P010 HDR10/HLG + Iris HEVCH9 hardware video encode self-test.

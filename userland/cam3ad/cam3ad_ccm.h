@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * Stock Qualcomm Chromatix V5.0.7.3 `cc14_ipe_v2` 2D (LuxIndex x CCT) 3x3 CCM parser & evaluator.
  * Reads directly from stock `com.zte.tuned.zte_ov50e40_aston.bin` without external dependencies.

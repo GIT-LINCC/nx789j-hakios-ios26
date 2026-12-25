@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * NX789J (SM8750 / RedMagic 10 Pro) iOS 26.6.2 Camera Phase M3 — Stock Multi-Cam & Pro Photo Modules:
  *   1. ZSL (Zero-Shutter-Lag) 8-frame NV12 + metadata ring buffer & Burst capture selector

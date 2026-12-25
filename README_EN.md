@@ -336,14 +336,18 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
 
 ---
 
-## 8. License
+## 8. License & Attribution
 
-- Original code, patches, scripts, and documentation in this repository are licensed under **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**.
-- Third-party and upstream-derived components keep their original licenses:
-  - Apple XNU / HFS derivatives under `patches/xnu-12377/`: **`APSL-2.0`**;
+Because this repository spans multiple open-source ecosystems (including Apple XNU/HFS `APSL-2.0`, which is incompatible with GPL), files are licensed on a **per-file `SPDX-License-Identifier` tiered basis** (see [NOTICE](NOTICE)):
+
+- **Original userland components & FairPlay / APNs toolkits**: Licensed under **[GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE.GPL-3.0)**, covering original NX789J daemons, compatibility hooks, and utilities marked `SPDX-License-Identifier: GPL-3.0-or-later` under `userland/` (including `inject_store26`, `inject_fp26`, `redwood_anisetted`, `redwood_fpdec`, `hotd`, `cam3ad`, `redwood_thpd`, `cc_fan`, Iris VT, etc.) as well as `scripts/fairplay/` and `scripts/apns/`. *(Commits previously published under `MPL-2.0` remain available under their published terms.)*
+- **Other original build/host scripts, non-APSL patches, and documentation**: Licensed under **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**.
+- **Third-party and upstream-derived components keep their original licenses**:
+  - Apple XNU / HFS derivatives under `patches/xnu-12377/`: **`APSL-2.0`** *(strictly separate from GPL)*;
   - UniXNU / EDK2 UEFI derivatives under `patches/uefi-nx789j/` & `loader/`: **`BSD-2-Clause-Patent`** (`dualboot/` font primitives: **`BSD-2-Clause`**);
   - `usbcdc/`, `libdeflate/`, and files marked `SPDX-License-Identifier: MIT`: **`MIT`**;
   - Upstream graphics stack patches under `patches/gpu2/` follow their respective upstream licenses.
+- **Reuse, porting & attribution (including AI-assisted ports)**: Ports and adaptations are welcome. Please keep per-file `SPDX-License-Identifier`, copyright, and upstream URL headers intact (per GPL-3.0 §4/§5/§7(b) and MPL-2.0 §3.1/§3.4) and credit [`GIT-LINCC/nx789j-hakios-ios26`](https://github.com/GIT-LINCC/nx789j-hakios-ios26) in your derivative project's `README.md` (copy-paste snippets are available in [NOTICE](NOTICE) and [AGENTS.md](AGENTS.md)).
 
 ---
 

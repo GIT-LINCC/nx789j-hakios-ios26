@@ -343,14 +343,18 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir .
 
 ---
 
-## 八、开源协议
+## 八、开源协议与移植署名规范
 
-- 本仓原创代码、补丁、脚本与文档采用 **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**。
-- 上游与第三方衍生部分保留各自原协议：
-  - `patches/xnu-12377/` 中源自 Apple XNU / HFS 的代码：**`APSL-2.0`**；
+本仓库涉及多类上游开源生态（含与 GPL 不兼容的 Apple XNU `APSL-2.0`），因此采用**按文件 `SPDX-License-Identifier` 分层许可**（详见 [NOTICE](NOTICE)）：
+
+- **本仓原创用户态组件及 FairPlay / APNs 工具链**：采用 **[GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE.GPL-3.0)**，覆盖 `userland/` 下标注 `SPDX-License-Identifier: GPL-3.0-or-later` 的自研守护进程、注入库与工具（含 `inject_store26`、`inject_fp26`、`redwood_anisetted`、`redwood_fpdec`、`hotd`、`cam3ad`、`redwood_thpd`、`cc_fan`、Iris VT 等）以及 `scripts/fairplay/`、`scripts/apns/`。*(历史已按 `MPL-2.0` 发布的旧提交仍按其发布时协议有效。)*
+- **其余本仓原创脚本、非 APSL 补丁与文档**：继续采用 **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**。
+- **上游与第三方衍生部分保留各自原协议**：
+  - `patches/xnu-12377/` 中源自 Apple XNU / HFS 的代码：**`APSL-2.0`**（严格不采用 GPL）；
   - `patches/uefi-nx789j/`、`loader/` 等 UniXNU / EDK2 衍生代码：**`BSD-2-Clause-Patent`**（`dualboot/` 字体原语为 **`BSD-2-Clause`**）；
   - `usbcdc/`、`libdeflate/` 及标注 `SPDX-License-Identifier: MIT` 的文件：**`MIT`**；
   - `patches/gpu2/` 对应图形栈补丁遵循各自上游仓库协议。
+- **复用、移植与署名约定（含 AI 辅助移植）**：欢迎学习、跨机型移植与二次开发；请保留文件顶部 `SPDX-License-Identifier`、版权与原始仓库链接（遵循 GPL-3.0 §4/§5/§7(b) 及 MPL-2.0 §3.1/§3.4，请勿抹除原协议与原始出处），并在衍生仓库的 `README.md` 致谢段注明来源 [`GIT-LINCC/nx789j-hakios-ios26`](https://github.com/GIT-LINCC/nx789j-hakios-ios26)（可直接复用 [NOTICE](NOTICE) 与 [AGENTS.md](AGENTS.md) 中的致谢模板）。
 
 ---
 

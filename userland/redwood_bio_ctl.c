@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * redwood_bio_ctl.c -- NX789J pure-C on-device biometric controller:
  *   - Direct /dev/redwood-camera (sensor=2 Front OV16A1Q) MIPI RAW10 capture -> 8-bit luma ->

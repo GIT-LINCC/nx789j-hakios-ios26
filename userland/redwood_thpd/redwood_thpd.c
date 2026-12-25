@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * redwood_thpd: Native arm64e iOS 26 daemon hosting stock Goodix GT9916 THP libraries
  * (libgdix_tsc.so, libgdix_tsa.so, libgdix_afeH018AM2900.so) via Bionic ELF loader,

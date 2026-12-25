@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * btaudio_indoor_selftest.c -- NX789J (SM8750) iOS 26 indoor one-shot Audio + Bluetooth + VoLTE
  * audio-bridge verification utility (zero PrivateFrameworks, pure POSIX + libSystem).

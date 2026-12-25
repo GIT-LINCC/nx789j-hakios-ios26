@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GIT-LINCC & contributors
+# Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+# Notice: Keep this header and license intact; if porting or re-implementing
+# this module's design, please credit the upstream repository in your README.
+
 """Build high-load 3D GPU benchmarks for NX789J (SM8750 / Adreno 830 / iOS 26) on xiaoxin.
 
 Outputs (strictly isolated to /root/hakios-nx789j-gpu/out/):

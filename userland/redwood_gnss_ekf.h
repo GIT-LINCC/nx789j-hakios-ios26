@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * redwood_gnss_ekf.h -- NX789J (SM8750) Wave-2 L1+L5 dual-frequency multi-constellation GNSS
  * tracker (GPS L1/L5 + BeiDou B1I/B1C/B2a + Galileo E1/E5a + GLONASS G1/G2 + QZSS L1/L5)

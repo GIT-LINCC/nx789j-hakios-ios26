@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GIT-LINCC & contributors
+# Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+# Notice: Keep this header and license intact; if porting or re-implementing
+# this module's design, please credit the upstream repository in your README.
+
 """Intel macOS VM LLDB 4-HWBP relay for one-time FairPlay kbsync/keybag capture.
 
 Runs on an Intel x86_64 macOS Sequoia (15.8.3) VM with SIP temporarily disabled

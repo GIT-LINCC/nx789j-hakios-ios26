@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * redwood_bio_cam.h -- Shared pure-C /dev/redwood-camera (sensor=2 Front OV16A1Q)
  * capture + mobile(uid=501) isolated store helpers for redwood_bio_ctl and libredwood26_bio.dylib.

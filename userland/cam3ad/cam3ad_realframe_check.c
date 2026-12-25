@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * Real-frame cross-check on live NX789J iOS 26.6.2 silicon:
  *   Feeds a real 64x48 14-bit AWBBG stats grid computed from captured OV50E40 r0_1f_raw10.bin

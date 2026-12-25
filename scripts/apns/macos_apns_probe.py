@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GIT-LINCC & contributors
+# Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+# Notice: Keep this header and license intact; if porting or re-implementing
+# this module's design, please credit the upstream repository in your README.
+
 """Read-only macOS APNs identity/token probe and optional safe exporter.
 
 Run on a macOS VM, Hackintosh, or physical Mac that can sign in to iCloud to:

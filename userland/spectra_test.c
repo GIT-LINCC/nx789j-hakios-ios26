@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * Userspace hardware verifier & Phase 2 OFE+IPE680 frame runner for /dev/redwood-spectra
  * (SM8750 Qualcomm Spectra Titan 980 dual-ICP on NX789J).

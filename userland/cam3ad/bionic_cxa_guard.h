@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * Thread-safe Linux AArch64 TID & Itanium/ARM64 C++ ABI __cxa_guard_* implementation.
  * Shared verbatim between production arm64 cam3ad (bionic_shims.c) and host ASan+UBSan tests.

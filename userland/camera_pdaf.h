@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * Hardware 2PD (Dual-Photodiode) PDAF phase-shift & defocus solver for NX789J OV50E40 (4096x768 RAW10).
  * Consumes synchronized CSID-Lite0 RDI1 + VFE-Lite0 WM1 buffers and real OV50E40 EEPROM GainMap (17x13) + DCC (8x6).
