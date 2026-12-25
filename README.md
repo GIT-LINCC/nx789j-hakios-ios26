@@ -12,7 +12,13 @@
 
 ## 一、版本与主分支进展（`main` & 最新 Release: `v77`）
 
-最新正式预编译 Release 为 **[`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)**（`2026-12-24`，同步包含 `main` 全部最新已验证改动）。近期主要更新如下：
+最新正式预编译 Release 为 **[`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)**（`2026-12-24`）。`main` 分支最新进展与近期主要更新如下：
+
+- **零虚拟机 Apple ID / iCloud + 全自动 App Store FairPlay 凭证生成与设置页干净退登里程碑（`main`）**：
+  - **阶段 A（纯机内零虚拟机 FairPlay 凭证自生成）**：在 `redwood_anisetted` 中内置纯 C++20 机器授权与密钥解包引擎（`userland/redwood_fp_enroll.{h,cpp}` + `userland/redwood_fp_enroll_assets.h`，仅 3,377 B 常量表 + MbedTLS，零苹果私有二进制、零 CPU 模拟；协议与常量参考 [hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum) Apache-2.0）。首次在 App Store 下载应用时，`appstored` 自动后台调用 `POST /v1/fairplay/auto_enroll` 向苹果完成 `commerce/machine/authorize` 并解包 `keybag` / `SC Info.sidb` 写入 `/private/var/hakios/fairplay/<user8>_<key8>.cred`（内置 5 台授权上限硬保护），随即自动注册至 XNU `/dev/hakios_fp` 按页透明解密（**零改盘、保留原版 `cryptid=1` 与苹果官方 CMS 签名**）；真机实测新生成凭证与原 Intel macOS 虚拟机 4-HWBP 提取件 **SHA-256 100% 逐字节一致**（`reg=109` 切片、`dec=5,756` 页、`err=0`）；
+  - **阶段 B（纯 `arm64` 零虚拟机端侧 NAC 守护进程 + 设置页干净退登）**：新增独立 `arm64`（非 PAC）守护进程 `userland/redwood_nacd.mm` + `com.redwood.nacd.plist`（借鉴 [tiann/iauth](https://github.com/tiann/iauth) GPL-3.0-or-later，链接 [WindySha/iOSStore](https://github.com/WindySha/iOSStore) MIT 与 Unicorn 2.1.1 严格 W^X GPL-2.0-or-later，仓库零苹果二进制），按需通过 Apple 官方 CDN HTTP Range 抽取并 SHA-256 校验 `AppleAccount_26A434`（缓存一次永久复用），自动以 `0644 root:wheel` 托管 `nac_signer.conf`，空闲 180 秒自动释放 Unicorn 32 MiB JIT 内存；配合 `inject_store26.m` 补齐 `AppleAccountUI`/`IDS` 延迟加载白名单、设置页退登与 `accountsd` `ACDAccountNotifier` 插件放行（不触碰 `bird` FPFS 云盘），**真机零虚拟机完成「设置页退登 (`ok=1`) → 重新登录 (`signin/v2/login HTTP 200` / `nas=1`) → iCloud 存储空间/CloudKit 同步」全链路闭环**；
+  - **阶段 C（独立零虚拟机 APNs 开发中）**：当前原生独立 APNs 推送仍需在阶段 3 借 macOS 虚拟机/旧 Mac 一次性签发 1 年期专属 `apns_identity.p12`（签完即可永久关闭虚拟机）；**彻底脱离 macOS 虚拟机的纯机内独立 APNs 签发方案正在开发中**；
+  - 完整教程、架构图与跨项目避坑清单见 **[docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)** 与 **[docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)**，可复现依赖构建脚本见 [`scripts/userland/build_nacd_deps.sh`](scripts/userland/build_nacd_deps.sh)。
 
 - **第三方 App Store 应用原厂运行环境对齐（`v77`）**：
   - 在内核层针对 App Store 签名第三方应用补齐原厂 iOS 沙盒与系统环境一致性，显著改善金融/商业等对运行环境敏感类应用的兼容性与误报抑制；已实测农行 App 等主流银行应用可正常启动与日常使用（不含 Apple Pay 等硬件 SEP 强依赖项）；
@@ -57,7 +63,7 @@
 | 存储与持久化 | 正常 | 只读 APFS 系统卷（7.72 GiB）+ 可写 HFSX+Journal `/private/var`（5.5 GiB，支持 FPFS `fsctl` 与原子 `clonefile`）+ 完整 `/private/var/mobile` USB MTP + CJK 字体包 |
 | 相机（四摄） | 可用（持续调优） | 主摄 / 超广角 / 2x ISZ / 前置 UDC 接入原厂多帧与 HDR 库；暗室场景较接近原厂，户外逆光/夜景及 `pLTMStats` 仍在完善 |
 | 传感器、GNSS 与 NFC | 正常 | ADSP 传感器、L1+L5 GNSS、ST21NFC、AW86927 线性马达与物理静音滑块 |
-| Apple ID、App Store 与 iCloud | 正常（非 ADP） | 本地 `redwood_anisetted` + GSA/`*.icloud.com`/`cloudd` 全链路身份对齐 + HFSX FPFS（`bird`/`fileproviderd`）+ 内核透明 FairPlay 解密；支持脱离虚拟机的 iCloud 存储空间、备忘录/云盘基础能力与独立 APNs 推送 |
+| Apple ID、App Store 与 iCloud | 正常（非 ADP，零虚拟机） | 本地 `redwood_anisetted`（内置纯 C++20 零虚拟机 FairPlay 机器授权自动提取 `credential.bin`）+ `redwood_nacd`（纯 `arm64` Unicorn W^X 端侧 NAC 签名，180s 空闲释放）+ GSA/`*.icloud.com`/`cloudd` 全链路身份对齐与设置页干净退登 + 内核 `/dev/hakios_fp` 按页透明解密 + HFSX FPFS；全程无需 Mac / 虚拟机即可登录 Apple ID、使用 iCloud 存储空间/备忘录/云盘与下载安装原版 App Store 应用（含微信、农行 App 等）；独立 APNs 当前支持一次性签发 `apns_identity.p12` 后脱离虚拟机长连，**独立零虚拟机 APNs 正在开发中** |
 | 越狱与 USB 调试 | 正常 | `/var/jb` 无根越狱（Procursus / Sileo / OpenSSH），Dual-CDC 串口 + `hotd` 高速 USB 通道与 SSH 隧道 |
 | 受限项 | 受限 | 不支持 Face ID / Touch ID、iCloud 高级数据保护（缺 SEP）、Apple Intelligence（无 ANE）、肩键与 RGB 灯效 |
 
@@ -104,7 +110,7 @@
 | :--- | :--- |
 | **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)**（本仓） | iOS 26.6.2 移植源码、UEFI Loader（14 GiB 硬件写锁）、UEFI 驱动提取脚本、XNU `12377` 补丁与驱动、`usbcdc/`、GPU2 补丁、刷机工具及 Release 启动/字体镜像 |
 | **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)**（Recovery） | 适配红魔 10 Pro（`NX789J`）的 Rust Android Recovery，用于划分 `32 GiB unixnu` 分区或救砖 |
-| 上游开源基线 | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng)（`66421cb`）、[apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu)（`12377.121.6`）、[apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs)（`715.120.4`）、[UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`a4f768f6`）、[UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan)（`87a869f7`）、[Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa)（`85fda3b`）、[superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)、[iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) |
+| 上游开源基线 | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng)（`66421cb`）、[apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu)（`12377.121.6`）、[apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs)（`715.120.4`）、[UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`a4f768f6`）、[UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan)（`87a869f7`）、[Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa)（`85fda3b`）、[superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)、[iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel)、[hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum)（Apache-2.0）、[tiann/iauth](https://github.com/tiann/iauth)（GPL-3.0-or-later）、[WindySha/iOSStore](https://github.com/WindySha/iOSStore)（MIT）、[Unicorn Engine](https://github.com/unicorn-engine/unicorn)（GPL-2.0-or-later） |
 
 > 注：本仓不分发厂商闭源 UEFI 驱动；直接用 Release 启动镜像无需重编 UEFI。若从源码编译 UEFI，请用 [scripts/uefi/extract-uefi-drivers.py](scripts/uefi/extract-uefi-drivers.py) 从本机原厂 `uefi` 固件提取所需 `.efi` 文件（清单见 [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)）。
 

@@ -67,9 +67,11 @@ python3 scripts/apns/apns_courier_bridge.py listen \
 
 ---
 
-## 四、虚拟机 macOS / 老 Intel Mac 实战步骤
+## 四、虚拟机 macOS / 老 Intel Mac 实战步骤（仅 Stage 3 独立 APNs 签发可选）
 
-如果您有一台已正常登录 iCloud 的虚拟机 macOS（VMware / QEMU / 黑苹果）或老款 Intel Mac，可同时利用它完成 **APNs Token 探测/导出** 与 **一次性 `AAAbsintheSigner` NAC 登录签名协助**（登录成功落盘 `accountsd` 后即可断开 macOS）。
+> **重要更新（`v59` 阶段 B 零虚拟机里程碑 & 独立零虚拟机 APNs 开发中）**：从 `t155-v59-zero-vm-ab-r3` 起，**「设置 → 登录 / 退出 Apple 账户」与 iCloud 同步已完全脱离 macOS 虚拟机**——由机内按需唤醒的纯 `arm64` 守护进程 `com.redwood.nacd`（`userland/redwood_nacd.mm`，闲置 180 s 自动释放 32 MiB Unicorn JIT 并自动维护 `0644 root:wheel` `nac_signer.conf`）独立完成全部 NAC 签名。因此本节中的 macOS 虚拟机**仅在您需要一次性签发 Stage 3 原生独立 APNs 证书（`apns_identity.p12`）时才为可选项**（**完全脱离 macOS 虚拟机的独立零虚拟机 APNs 签发方案正在开发中**）；下文 4.2 节的 `macos_nac_relay` 仅保留作手动回退/跨机对照方案（详见 [docs/icloud_apns_guide.md](../../docs/icloud_apns_guide.md)）。
+
+如果您有一台已正常登录 iCloud 的虚拟机 macOS（VMware / QEMU / 黑苹果）或老款 Intel Mac，可利用它完成 **Stage 3 一次性 APNs 身份签发 / Token 探测**（以及在手动回退场景下充当 4.2 节 `AAAbsintheSigner` 中继；完成后即可永久关闭 macOS）。
 
 ### 4.1 探测并安全导出 macOS APNs 证书或活跃 Token
 
@@ -102,9 +104,9 @@ sudo python3 macos_apns_probe.py
 - **二期实时推送转发（不导出 `apsd.keychain` 私钥）**：
   若后续需要持续接收实时推送，可在 macOS 侧运行轻量 `APSConnection` 客户端订阅目标 topic，经 `hot.py tunnel` 转发推送载荷至 NX789J，既遵守 macOS 钥匙串隔离边界又无需提取私钥。
 
-### 4.2 编译并运行 macOS `AAAbsintheSigner` 签名中继（Stage 1B）
+### 4.2 编译并运行 macOS `AAAbsintheSigner` 签名中继（历史手动回退方案）
 
-当 NX789J 真机在「设置 → 登录 Apple 账户」实测 SRP (`ec=0`) 后被 `setup.icloud.com` 要求合法 NAC 签名时，可在 macOS 侧启动 `macos_nac_relay` 协助完成一次性登录签名：
+> **提示**：`v59+` 镜像已默认内置机内零虚拟机 `com.redwood.nacd` 守护进程，日常登录/续签无需执行本节。仅当您在旧版本或调试对照中需要人工外挂 macOS 签名中继时，才按以下步骤启动 `macos_nac_relay`（并记得先停用机内 `com.redwood.nacd` 以免覆盖 `nac_signer.conf`）。
 
 1. **在 macOS 上编译并自检**（支持 `x86_64` 与 `arm64`，可选 `--universal`）：
    ```bash

@@ -994,6 +994,11 @@ for req in \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
   "$SYNC/scripts/userland/gen_vision_mrc_model.py" \
   "$SYNC/scripts/userland/build_inject26_t112.py" \
+  "$SYNC/userland/redwood_fp_enroll.h" \
+  "$SYNC/userland/redwood_fp_enroll.cpp" \
+  "$SYNC/userland/redwood_fp_enroll_assets.h" \
+  "$SYNC/userland/redwood_nacd.mm" \
+  "$SYNC/userland/com.redwood.nacd.plist" \
   "$SYNC/scripts/userland/build_sensors_bridge_t114.py" \
   "$SYNC/scripts/userland/build_settings_fix_t113.py" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
@@ -1512,11 +1517,12 @@ if [ ! -s "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a" ] || [ ! -s "$ANI_DEPS/a
 fi
 xnu-clang++ -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
-  -I"$ANI_DEPS/apple-auth/include" -I"$ANI_DEPS/arm64e/aa_inc" -I"$ANI_DEPS/mbedtls/include" \
+  -I"$USR" -I"$ANI_DEPS/apple-auth/include" -I"$ANI_DEPS/arm64e/aa_inc" -I"$ANI_DEPS/mbedtls/include" \
   "$USR/redwood_anisetted.mm" \
   "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a" \
   "$ANI_DEPS/arm64e/libmbedcrypto_arm64e.a" \
   -framework Foundation -framework Security \
+  "$USR/redwood_fp_enroll.cpp" \
   -o "$BIN_OUT/redwood_anisetted"
 "$CODESIGN" -f -s - "$BIN_OUT/redwood_anisetted"
 "$CODESIGN" -v "$BIN_OUT/redwood_anisetted"
@@ -1527,8 +1533,40 @@ grep -qa "kbsync" "$BIN_OUT/redwood_anisetted"
 grep -qa "/v1/fairplay/status" "$BIN_OUT/redwood_anisetted"
 grep -qa "/v1/fairplay/scan" "$BIN_OUT/redwood_anisetted"
 ! grep -qia "annibale" "$BIN_OUT/redwood_anisetted"
-echo "  [10h/18] redwood_anisetted (arm64e PAC00 clean-room MIT apple-auth loopback daemon + kqueue fpdec) OK ($(stat -c%s "$BIN_OUT/redwood_anisetted") B)"
+echo "  [10h/18] redwood_anisetted (arm64e PAC00 clean-room MIT apple-auth + zero-VM fp_enroll + kqueue fpdec) OK ($(stat -c%s "$BIN_OUT/redwood_anisetted") B)"
 
+# 2.10h2 arm64 (non-PAC) redwood_nacd (v59: zero-VM on-device Unicorn W^X Absinthe/NAC daemon on 127.0.0.1:19836)
+NAC_DEPS="${{NAC_DEPS:-$ANI_DEPS/arm64}}"
+NAC_IOSSTORE_CPP="${{NAC_IOSSTORE_CPP:-$NAC_DEPS/iOSStore/app/src/main/cpp}}"
+if [ ! -d "$NAC_IOSSTORE_CPP" ] && [ -d "$RO_BASE/deps/ab_stage/iOSStore/app/src/main/cpp" ]; then
+  NAC_IOSSTORE_CPP="$RO_BASE/deps/ab_stage/iOSStore/app/src/main/cpp"
+fi
+if [ ! -s "$NAC_DEPS/lib/libipa_nac_ios.a" ] || [ ! -s "$NAC_DEPS/lib/libunicorn_arm64.a" ] || [ ! -d "$NAC_IOSSTORE_CPP" ]; then
+  echo "MISSING_NAC_DEPS: expected $NAC_DEPS/lib/{{libipa_nac_ios.a,libunicorn_arm64.a}} and iOSStore headers (run scripts/userland/build_nacd_deps.sh)" >&2
+  exit 1
+fi
+/opt/unixnu-linux/llvm/bin/clang++ \
+  -target arm64-apple-ios26.0 -isysroot "$IOS_SDK" \
+  --ld-path=/opt/unixnu-linux/CommandLineTools/usr/bin/ld \
+  -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations \
+  -I"$NAC_IOSSTORE_CPP" -isystem "$NAC_DEPS/include" \
+  "$USR/redwood_nacd.mm" \
+  "$NAC_DEPS/lib/libipa_nac_ios.a" \
+  "$NAC_DEPS/lib/libunicorn_arm64.a" \
+  -framework Foundation -framework Security -lz -lpthread \
+  -o "$BIN_OUT/redwood_nacd"
+"$CODESIGN" -f -s - "$BIN_OUT/redwood_nacd"
+"$CODESIGN" -v "$BIN_OUT/redwood_nacd"
+file "$BIN_OUT/redwood_nacd" | grep -q "arm64 executable"
+! file "$BIN_OUT/redwood_nacd" | grep -q "arm64e"
+! "$OTOOL_BIN" -L "$BIN_OUT/redwood_nacd" | grep -q "PrivateFrameworks"
+grep -qa "qualify/session" "$BIN_OUT/redwood_nacd"
+grep -qa "nac-sign" "$BIN_OUT/redwood_nacd"
+! grep -qia "annibale" "$BIN_OUT/redwood_nacd"
+echo "  [10h2/20] redwood_nacd (arm64 non-PAC Unicorn W^X zero-VM NAC daemon, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_nacd") B)"
+
+grep -qa "/v1/fairplay/auto_enroll" "$BIN_OUT/redwood_anisetted"
+grep -qa "/v1/fairplay/enroll_status" "$BIN_OUT/redwood_anisetted"
 # 2.10i arm64e redwood_fpdec (v58-wave14: pure-C FairPlay cryptid=1 offline decryptor, CommonCrypto/libSystem only, 0 PrivateFrameworks)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -Wall -Wextra -Werror \
@@ -1758,6 +1796,8 @@ install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
 # 3a-1b. Stage & audit 6 stock 23G90 Baseband LaunchDaemons (468 -> 474, 0 MachServices collisions, 0 BasebandVoice)
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist" "$RO_BASE/repo/userland/apfs-work/apfs-tool" <<'PYBB'
+install -m 0755 "$BIN_OUT/redwood_nacd" "$STAGE/bin/redwood_nacd"
+"$CODESIGN" -v "$STAGE/bin/redwood_nacd"
 import os, plistlib, shutil, subprocess, sys
 from pathlib import Path
 
@@ -1771,6 +1811,7 @@ la_dir = stage / "LaunchAngels"
 # 1. CommCenter plist (inline /redwood/bin/CommCenter)
 cc_obj = plistlib.loads((ro_bb_re / "extracted/com.apple.CommCenter.plist").read_bytes())
 cc_obj["ProgramArguments"] = ["/redwood/bin/CommCenter"]
+install -m 0644 "$USR/com.redwood.nacd.plist" "$STAGE/LaunchDaemons/com.redwood.nacd.plist"
 cc_obj.pop("Program", None)
 assert cc_obj.get("Label") == "com.apple.CommCenter"
 assert cc_obj.get("_LimitLoadToDeviceTree") == "baseband"
@@ -2482,13 +2523,15 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.apple.passd.plist" "$STAGE/LaunchDaemons/com.redwood.hotd.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.apple.passd.plist" "$STAGE/LaunchDaemons/com.redwood.hotd.plist" "$STAGE/LaunchDaemons/com.redwood.nacd.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ActiveSoftMemoryLimit"] == 256
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["InactiveHardMemoryLimit"] == 256
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ThreadLimit"] == 64
+"$CODESIGN" -v "$STAGE/bin/redwood_nacd"
+test -s "$STAGE/LaunchDaemons/com.redwood.nacd.plist"
 assert v53["Daemon"]["Override"]["com.redwood.anisetted"]["ActiveSoftMemoryLimit"] == 48
 assert v53["Daemon"]["Override"]["com.redwood.anisetted"]["InactiveHardMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.redwood.clashmgr"]["ActiveSoftMemoryLimit"] == 128
@@ -2517,6 +2560,9 @@ assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["ActiveSoftMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["JetsamPriority"] == 140
 assert v53["Daemon"]["Override"]["com.apple.nehelper"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.liveactivitiesd"]["ActiveSoftMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.redwood.nacd"]["ActiveSoftMemoryLimit"] == 192
+assert v53["Daemon"]["Override"]["com.redwood.nacd"]["InactiveHardMemoryLimit"] == 128
+assert v53["Daemon"]["Override"]["com.redwood.nacd"]["ThreadLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["InactiveHardMemoryLimit"] == 24
 assert v53["Daemon"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
@@ -2528,6 +2574,10 @@ assert v53["Daemon"]["Override"]["com.apple.sharingd"]["ActiveSoftMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"] == 64
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["ActiveSoftMemoryLimit"] == 48
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["InactiveHardMemoryLimit"] == 32
+nac_pl = plistlib.loads(Path(sys.argv[11]).read_bytes())
+assert nac_pl["Label"] == "com.redwood.nacd"
+assert nac_pl["RunAtLoad"] is False and nac_pl["EnablePressuredExit"] is False
+assert nac_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"] == 64
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"] == 48
 assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
@@ -2807,6 +2857,8 @@ meta = {{
     "gpu_tier": "{gpu_tier}",
     "turnip_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"),
     "turnip_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib").stat().st_size,
+    "nacd_sha": sha(stage / "bin/redwood_nacd"),
+    "nacd_bytes": (stage / "bin/redwood_nacd").stat().st_size,
     "metal_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/RedwoodMetal"),
     "metal_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/RedwoodMetal").stat().st_size,
     "ramdisk_sha": sha(pack / "root-t155-fp.apfs"),
@@ -3090,6 +3142,8 @@ def main(argv: list[str] | None = None) -> int:
         "gpu_tier": rmeta["gpu_tier"],
         "turnip_gpu4_sha": rmeta["turnip_gpu4_sha"],
         "turnip_gpu4_bytes": rmeta["turnip_gpu4_bytes"],
+        "nacd_sha": rmeta.get("nacd_sha", ""),
+        "nacd_bytes": rmeta.get("nacd_bytes", 0),
         "metal_gpu4_sha": rmeta["metal_gpu4_sha"],
         "metal_gpu4_bytes": rmeta["metal_gpu4_bytes"],
         "ramdisk_sha": rmeta["ramdisk_sha"],

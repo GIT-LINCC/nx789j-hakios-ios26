@@ -158,6 +158,10 @@ def gate1_static_and_lf() -> None:
     assert "signaturePromiseFromRequest:type:bag:" in mtxt and "rw_dd_build_cloned_body" in mtxt
     assert "g_dd_win_buy_body" in mtxt and "g_dd_win_buy_bag" in mtxt and "g_dd_win_buy_all_hdrs" in mtxt
     assert "stage6a(deep)" in mtxt and "stage6b(native)" in mtxt and "stage6c(fin)" in mtxt
+    assert "rw_dd_should_run_stage6" in mtxt and "rw_dd_ios_buy_kbsync_as_data" in mtxt
+    assert "rw_dd_ios_buy_include_mac_serial" in mtxt and "rw_dd_combined_dp_len" in mtxt
+    assert "rw_dd_should_overwrite_buy_cookie" in mtxt and "rw_dd_post_plist_via_ams_encoder" in mtxt
+    assert "lastBagNoAsyncBlocking" in mtxt and "userAgentForProcessInfo:" in mtxt
     assert "AMSPurchaseRequestEncoder stripped thinning headers" in mtxt
     # Wave 13 (#1305): appstored COM7 log tee (primary + sandbox cache fallback) & realistic 1.5x disk_usage estimator
     assert "rw_dd_compute_disk_usage_ex" in mtxt and "rw_store_log_should_tee" in mtxt
@@ -1218,6 +1222,15 @@ int main(void) {
     assert(rw_dd_is_buy_product_path("/WebObjects/MZFinance.woa/wa/buyProduct") == true);
     assert(rw_dd_is_buy_product_path("/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct") == false);
     assert(rw_dd_is_buy_product_path(NULL) == false);
+    assert(rw_dd_is_download_capture_path("/WebObjects/MZBuy.woa/wa/buyProduct") == true);
+    assert(rw_dd_is_download_capture_path("/WebObjects/MZFinance.woa/wa/redownloadProduct") == true);
+    assert(rw_dd_is_download_capture_path("/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct") == true);
+    assert(rw_dd_is_download_capture_path("/WebObjects/DownloadDispatch.woa/wa/ent/download") == true);
+    assert(rw_dd_is_download_capture_path("/contentRestore") == true);
+    assert(rw_dd_is_download_capture_path("/r/redownload") == true);
+    assert(rw_dd_is_download_capture_path("/up/updateProduct") == true);
+    assert(rw_dd_is_download_capture_path("/bag") == false);
+    assert(rw_dd_is_download_capture_path(NULL) == false);
 
     char rhost_ent[128] = "";
     assert(rw_dd_redirect_url_allowed("https://downloaddispatch.itunes.apple.com/ent/download?guid=7C0109E720E5",
@@ -1264,6 +1277,21 @@ int main(void) {
     assert(rw_dd_is_thinning_header("X-Token") == false);
     assert(rw_dd_is_thinning_header(NULL) == false);
 
+    assert(rw_dd_is_thinning_param_key("variant-id") == true);
+    assert(rw_dd_is_thinning_param_key("variantId") == true);
+    assert(rw_dd_is_thinning_param_key("thinning-variant") == true);
+    assert(rw_dd_is_thinning_param_key("device-variant") == true);
+    assert(rw_dd_is_thinning_param_key("hasAppThinning") == true);
+    assert(rw_dd_is_thinning_param_key("salableAdamId") == false);
+    assert(rw_dd_is_thinning_param_key("kbsync") == false);
+    assert(rw_dd_is_thinning_param_key(NULL) == false);
+
+    assert(strcmp(rw_dd_choose_effective_guid("AABBCCDDEEFF", "00008140-001C123456789012", true), "AABBCCDDEEFF") == 0);
+    assert(strcmp(rw_dd_choose_effective_guid("AABBCCDDEEFF", "00008140-001C123456789012", false), "00008140-001C123456789012") == 0);
+    assert(strcmp(rw_dd_choose_effective_guid("", "00008140-001C123456789012", true), "00008140-001C123456789012") == 0);
+    assert(strcmp(rw_dd_choose_effective_guid("AABBCCDDEEFF", NULL, false), "AABBCCDDEEFF") == 0);
+    assert(strcmp(rw_dd_choose_effective_guid(NULL, NULL, true), "") == 0);
+
     assert(rw_dd_is_cloneable_buy_header("Accept-Language") == true);
     assert(rw_dd_is_cloneable_buy_header("X-Apple-Store-Front") == true);
     assert(rw_dd_is_cloneable_buy_header("X-Apple-Tz") == true);
@@ -1293,6 +1321,26 @@ int main(void) {
     assert(rw_dd_select_sign_mode(true, 2) == RW_DD_SIGN_NONE);
     assert(rw_dd_select_sign_mode(false, 0) == RW_DD_SIGN_SHA1_20);
     assert(rw_dd_select_sign_mode(false, 1) == RW_DD_SIGN_NONE);
+
+    /* w58l: Cold-restart & /contentRestore Stage 6 recovery invariants */
+    assert(rw_dd_should_run_stage6(false, false, false, false) == false);
+    assert(rw_dd_should_run_stage6(true, false, false, false) == true);
+    assert(rw_dd_should_run_stage6(false, true, false, false) == true);
+    assert(rw_dd_should_run_stage6(false, false, true, false) == true);
+    assert(rw_dd_should_run_stage6(false, false, false, true) == true);
+    assert(rw_dd_ios_buy_kbsync_as_data(true) == false);
+    assert(rw_dd_ios_buy_kbsync_as_data(false) == true);
+    assert(rw_dd_ios_buy_include_mac_serial(true) == false);
+    assert(rw_dd_ios_buy_include_mac_serial(false) == true);
+    assert(rw_dd_combined_dp_len(0u, 0u) == 0u);
+    assert(rw_dd_combined_dp_len(0u, 112u) == 112u);
+    assert(rw_dd_combined_dp_len(64u, 112u) == 64u);
+    assert(rw_dd_validate_asset("https://iosapps.itunes.apple.com/a.ipa", rw_dd_combined_dp_len(0u, 112u), 1000ULL) == false);
+    assert(rw_dd_validate_asset("https://iosapps.itunes.apple.com/a.ipa", rw_dd_combined_dp_len(0u, 0u), 1000ULL) == true);
+    assert(rw_dd_should_overwrite_buy_cookie(true, true) == true);
+    assert(rw_dd_should_overwrite_buy_cookie(true, false) == true);
+    assert(rw_dd_should_overwrite_buy_cookie(false, false) == true);
+    assert(rw_dd_should_overwrite_buy_cookie(false, true) == false);
 
     /* RFC 3174 NIST SHA-1 exact vectors */
     uint8_t sha[20];
@@ -1914,6 +1962,36 @@ int main(void) {
     assert(rw_anisette_reprov_cooldown_allow(500LL, 1000LL, 15000LL) == true);
     assert(rw_anisette_reprov_cooldown_allow(1001LL, 1000LL, 0LL) == true);
 
+    /* Phase B: Settings Sign-Out hooks strictly scoped to Preferences / appleaccountd */
+    assert(rw_proc_wants_signout_hooks("Preferences") == true);
+    assert(rw_proc_wants_signout_hooks("appleaccountd") == true);
+    assert(rw_proc_wants_signout_hooks("accountsd") == false);
+    assert(rw_proc_wants_signout_hooks("appstored") == false);
+    assert(rw_proc_wants_signout_hooks("akd") == false);
+    assert(rw_proc_wants_signout_hooks("SpringBoard") == false);
+    assert(rw_proc_wants_signout_hooks("") == false);
+    assert(rw_proc_wants_signout_hooks(NULL) == false);
+    assert(rw_image_base_wants_rehook(false, true, "AppleAccountUI") == true);
+    assert(rw_image_base_wants_rehook(false, true, "IDS") == true);
+    assert(rw_image_base_wants_rehook(false, false, "AppleAccountUI") == true);
+    assert(rw_acd_should_allow_remove_override("com.apple.account.AppleAccount", "com.apple.accounts", 17L) == true);
+    assert(rw_acd_should_allow_remove_override("com.apple.account.AppleAccount", "com.apple.accounts", 7L) == false);
+    assert(rw_acd_should_allow_remove_override("com.apple.account.iTunesStore", "com.apple.accounts", 17L) == false);
+    assert(rw_acd_should_allow_remove_override(NULL, "com.apple.accounts", 17L) == false);
+
+    /* Phase A: Zero-VM FairPlay auto-enroll trigger gating (appstored + loopback + unarmed + 120s dedupe) */
+    assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 0ULL, 10000LL, 0LL) == true);
+    assert(rw_fp_should_auto_enroll(false, true, false, 12345ULL, true, 0ULL, 0ULL, 10000LL, 0LL) == false);
+    assert(rw_fp_should_auto_enroll(true, false, false, 12345ULL, true, 0ULL, 0ULL, 10000LL, 0LL) == false);
+    assert(rw_fp_should_auto_enroll(true, true, true, 12345ULL, true, 0ULL, 0ULL, 10000LL, 0LL) == false);
+    assert(rw_fp_should_auto_enroll(true, true, false, 0ULL, true, 0ULL, 0ULL, 10000LL, 0LL) == false);
+    assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, false, 0ULL, 0ULL, 10000LL, 0LL) == false);
+    assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 12345ULL, 0ULL, 10000LL, 0LL) == false);
+    assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 99999ULL, 0ULL, 10000LL, 0LL) == true);
+    assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 12345ULL, 129999LL, 10000LL) == false);
+    assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 12345ULL, 130000LL, 10000LL) == true);
+    assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 99999ULL, 20000LL, 10000LL) == true);
+
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
 }
@@ -2334,6 +2412,11 @@ def gate2d_asan_anisetted_http(cc: str) -> None:
     i0 = amtxt.index(start_tag)
     i1 = amtxt.index(end_tag, i0) + len(end_tag)
     logic_c = amtxt[i0:i1]
+    fp_start = "/* BEGIN RW_V59_FP_ENROLL_LOGIC */"
+    fp_end = "/* END RW_V59_FP_ENROLL_LOGIC */"
+    fi0 = amtxt.index(fp_start)
+    fi1 = amtxt.index(fp_end, fi0) + len(fp_end)
+    fp_logic_c = amtxt[fi0:fi1]
     c_code = (
         "#include <assert.h>\n"
         "#include <stdbool.h>\n"
@@ -2342,6 +2425,8 @@ def gate2d_asan_anisetted_http(cc: str) -> None:
         "#include <stdio.h>\n"
         "#include <string.h>\n\n"
         + logic_c
+        + "\n\n"
+        + fp_logic_c
         + r"""
 
 int main(void) {
@@ -2475,6 +2560,48 @@ int main(void) {
     const uint8_t dn_ok[] = { 1, 'a', 0 };
     size_t dn_next = 0u;
     assert(rw_ani_skip_dns_name(dn_ok, sizeof(dn_ok), 0u, &dn_next) && dn_next == 3u);
+
+    /* Phase A (v59): FairPlay auto-enroll 5-computer limit, auth-expired, pod URL & gate checks */
+    assert(rw_fp_enroll_is_limit_failure("2015", NULL) == true);
+    assert(rw_fp_enroll_is_limit_failure("3005", "") == true);
+    assert(rw_fp_enroll_is_limit_failure("5002", "") == true);
+    assert(rw_fp_enroll_is_limit_failure("", "You have authorized 5 computers") == true);
+    assert(rw_fp_enroll_is_limit_failure(NULL, "Please deauthorize one machine") == true);
+    assert(rw_fp_enroll_is_limit_failure("2042", "Sign in required") == false);
+
+    assert(rw_fp_enroll_is_auth_expired(401L, "") == true);
+    assert(rw_fp_enroll_is_auth_expired(403L, NULL) == true);
+    assert(rw_fp_enroll_is_auth_expired(200L, "2002") == true);
+    assert(rw_fp_enroll_is_auth_expired(200L, "2034") == true);
+    assert(rw_fp_enroll_is_auth_expired(200L, "2042") == true);
+    assert(rw_fp_enroll_is_auth_expired(200L, "5000") == true);
+    assert(rw_fp_enroll_is_auth_expired(200L, "2015") == false);
+
+    char pod_url[128] = "";
+    assert(rw_fp_enroll_build_pod_url("39", pod_url, sizeof(pod_url)) == true);
+    assert(strcmp(pod_url, "https://p39-buy.itunes.apple.com/commerce/machine/authorize") == 0);
+    assert(rw_fp_enroll_build_pod_url("p71", pod_url, sizeof(pod_url)) == true);
+    assert(strcmp(pod_url, "https://p71-buy.itunes.apple.com/commerce/machine/authorize") == 0);
+    assert(rw_fp_enroll_build_pod_url("0", pod_url, sizeof(pod_url)) == false);
+    assert(rw_fp_enroll_build_pod_url("1000", pod_url, sizeof(pod_url)) == false);
+    assert(rw_fp_enroll_build_pod_url("39/evil", pod_url, sizeof(pod_url)) == false);
+
+    assert(rw_fp_enroll_valid_apple_url("https://p39-buy.itunes.apple.com/commerce/machine/authorize") == true);
+    assert(rw_fp_enroll_valid_apple_url("http://p39-buy.itunes.apple.com/commerce/machine/authorize") == false);
+    assert(rw_fp_enroll_valid_apple_url("https://evilapple.com/commerce/machine/authorize") == false);
+    assert(rw_fp_enroll_valid_apple_url("https://p39-buy.itunes.apple.com/bad\r\n") == false);
+
+    char cfn[32] = "";
+    assert(rw_fp_enroll_format_cred_name(0x12345678u, 0x000bdbb3u, cfn) == true);
+    assert(strcmp(cfn, "12345678_000bdbb3.cred") == 0);
+    assert(rw_fp_enroll_format_cred_name(0u, 1u, cfn) == false);
+    assert(rw_fp_enroll_format_cred_name(1u, 0u, cfn) == false);
+
+    assert(rw_fp_enroll_decide_gate(0u, false, true, false) == RW_FP_ENROLL_SKIP_LIMIT);
+    assert(rw_fp_enroll_decide_gate(1u, false, false, false) == RW_FP_ENROLL_SKIP_EXISTS);
+    assert(rw_fp_enroll_decide_gate(0u, false, false, true) == RW_FP_ENROLL_SKIP_BACKOFF);
+    assert(rw_fp_enroll_decide_gate(0u, false, false, false) == RW_FP_ENROLL_RUN);
+    assert(rw_fp_enroll_decide_gate(1u, true, true, true) == RW_FP_ENROLL_RUN);
 
     puts("ASAN_ANISETTED_HTTP_OK");
     return 0;
@@ -3741,6 +3868,10 @@ def gate3_pack_ast_check() -> None:
     assert "com.redwood.anisetted" in srp.JETSAM_DAEMON_UPDATES
     assert srp.JETSAM_DAEMON_UPDATES["com.redwood.anisetted"]["EnablePressuredExit"] is False
     assert srp.JETSAM_DAEMON_UPDATES["com.redwood.anisetted"]["JetsamPriority"] == 100
+    assert "com.redwood.nacd" in srp.JETSAM_DAEMON_UPDATES
+    assert srp.JETSAM_DAEMON_UPDATES["com.redwood.nacd"]["ActiveSoftMemoryLimit"] == 192
+    assert srp.JETSAM_DAEMON_UPDATES["com.redwood.nacd"]["InactiveHardMemoryLimit"] == 128
+    assert srp.JETSAM_DAEMON_UPDATES["com.redwood.nacd"]["EnablePressuredExit"] is False
     assert "com.redwood.clashmgr" in srp.JETSAM_DAEMON_UPDATES
     sbd_raw = plistlib.dumps({
         "Label": "com.apple.SecureBackupDaemon",

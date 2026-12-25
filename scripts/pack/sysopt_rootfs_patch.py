@@ -475,6 +475,15 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "JetsamPriority": 100,
         "EnablePressuredExit": False,
     },
+    # v59: opt-in on-device pure-arm64 Unicorn W^X Absinthe/NAC daemon (127.0.0.1:19836)
+    # Peak ~90 MiB during one-time Apple CDN AppleAccount extraction, drops to <5 MiB RSS after 180s idle teardown.
+    "com.redwood.nacd": {
+        "ActiveSoftMemoryLimit": 192,
+        "InactiveHardMemoryLimit": 128,
+        "JetsamPriority": 100,
+        "ThreadLimit": 32,
+        "EnablePressuredExit": False,
+    },
     # v54: opt-in PathState-gated loopback Clash/Mihomo manager (127.0.0.1:9091, 0 procs if not installed)
     "com.redwood.clashmgr": {
         "ActiveSoftMemoryLimit": 128,

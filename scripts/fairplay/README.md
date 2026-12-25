@@ -1,5 +1,7 @@
 # NX789J 跨机 FairPlay 个人凭证提取脚本集（`scripts/fairplay/`）
 
+> **重要更新（`v59` 阶段 A 零虚拟机里程碑）**：从 `t155-v59-zero-vm-ab-r3` 起，NX789J 已在机内 `redwood_anisetted` 集成纯 C++20 `redwood_fp_enroll`（借鉴 [hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum)，Apache-2.0，零苹果专有二进制、零额外依赖）。**在 App Store 首次下载应用时会自动触发 `POST /v1/fairplay/auto_enroll` 并在约 0.5 s 内离线生成 16 字节 `.cred`（与本目录 VM 4-HWBP 方案实测 SHA-256 100% 字节一致），日常使用不再需要 Intel macOS 虚拟机、Music 授权中继或 `unfairplay`。** 请优先阅读新版主指南 **[docs/fairplay_appstore_guide.md](../../docs/fairplay_appstore_guide.md)**；本目录脚本仅作为历史对照验证与手动回退方案保留。
+
 本目录包含用于在**用户自己的 NX789J + Intel x86_64 macOS 虚拟机**之间一次性完成 `arm64e SC Info.sidb` 恢复与 16 字节 `credential.bin` 解码的脱敏脚本。**本目录不含任何苹果专有二进制、私有账号信息或硬件序列号。**
 
 ## 脚本清单

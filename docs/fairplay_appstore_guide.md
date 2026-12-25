@@ -1,8 +1,12 @@
 # 红魔 10 Pro (`NX789J`) 原生 iOS 26 + App Store 内核按页透明解密完整指南（GitHub 发布版方法论 & 脚本手册）
 
-> 本文档面向 [GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) 整理，涵盖**同机型用户的完整复现流程与全脚本用法**：从零刷入双系统 → 开启端侧 Anisette 登录 Apple ID → 配合 Intel macOS 虚拟机一次性提取个人 `credential.bin` → App Store 下载安装**保留 100% 原版密文与苹果官方签名**并通过 XNU 内核 `/dev/hakios_fp`（`apple_protect_pager`）按 4 KB 页实时透明解密秒开使用。
+> 本文档面向 [GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) 整理，涵盖**同机型用户的完整复现流程与全脚本用法**：从零刷入双系统 → 开启端侧 Anisette 与零虚拟机 NAC 守护进程登录 Apple ID → **纯机内全自动生成个人 `credential.bin`（`v59+` 阶段 A 免虚拟机，零 Mac / 零 VM）** → App Store 下载安装**保留 100% 原版密文与苹果官方签名**并通过 XNU 内核 `/dev/hakios_fp`（`apple_protect_pager`）按 4 KB 页实时透明解密秒开使用。
 >
 > 如需进一步配置完整免 SEP iCloud 同步与原生独立 APNs 推送，请继续参阅 [docs/icloud_apns_guide.md](icloud_apns_guide.md)。
+
+> **v59+ 零虚拟机自动授权更新（推荐默认路径）**：
+> - `redwood_anisetted` 内置纯 C++20 机器授权与密钥解包引擎（`userland/redwood_fp_enroll.{h,cpp}`，算法参考 [hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum)，Apache-2.0），仅使用 3,377 字节协议常量表与 MbedTLS（零苹果私有二进制、零 CPU 模拟）。
+> - 当用户首次在 App Store 登录或点击下载任意应用时，若尚未生成凭证，`inject_store26` 会在后台自动向 `http://127.0.0.1:6969/v1/fairplay/auto_enroll` 发起一次机器授权请求，自动调用 `commerce/machine/authorize`、解包 `keybag` → `SC Info.sidb` → 写入 `/private/var/hakios/fairplay/<user8>_<key8>.cred`（`0600`）并立即触发 `redwood_fpdec` 注册到 `/dev/hakios_fp`；内置 5 台授权电脑上限保护（`failureType 2015/3005/5002`）与持久化 `store_guid`，**彻底告别 Intel macOS 虚拟机与 `Music.app` 4-HWBP 手动提取**（原 `scripts/fairplay/` VM 提取套件仍保留作为手工备份/调试工具）。
 
 ---
 
@@ -15,14 +19,14 @@
    - **当前默认架构（Wave 43+ / `v76+` 真原版内核按页透明解密）**：XNU 内核集成 `HakiosFairPlayCore` + `apple_protect_pager` 驱动（`/dev/hakios_fp`，纯整数 `FP_ARITH=0` 零分配热路径）。安装结束前由 `redwood_fpdec` 仅将密钥与 SUPF 页表经 `HAKIOS_FP_IOC_REGISTER` 注册到内核内存，**对磁盘零写入、零 `ldid` 重签**——磁盘上 100% 保留苹果原厂 `cryptid=1` 密文、CMS 证书链、`CodeDirectory`、`TeamIdentifier` 与 `entitlements`，App 运行缺页读入内存时由内核实时按 4 KB 页透明解密（与真 iPhone 机制一致）。
 3. **运行期身份与风控隔离（Wave 42+）**：内核 MiniMAC 为 `/private/var/containers/Bundle/Application/` 下的 App Store 应用取消误标 `CS_PLATFORM_BINARY`（`miniamfi_app_no_platform=1`），正确赋予 `CS_VALIDATION_CATEGORY_APP_STORE (4)` 与 `CS_OPS_TEAMID`，并在 VFS `namei()` 层仅对 `APP_STORE` 类别应用隐身 `/var/jb` 与 `/private/var/jb`（`hakios_hide_jb_apps=1`，不影响 root/SSH/系统进程），配合完整苹果官方 CMS 签名可稳定通过微信登录与短信切后台验证等强校验场景。
 
-本项目通过以下**闭环架构**解决上述全部问题（提取完 16 字节凭证后即可永久关闭虚拟机，日常完全机内闭环）：
+本项目通过以下**全机内零虚拟机闭环架构**解决上述全部问题（从登录 Apple ID 到生成 `credential.bin` 再到安装运行真原版 App，全程无需 Mac 或虚拟机）：
 
 ```mermaid
 flowchart TD
-    A["1. 设备准备与系统刷入 (Android Slot B -> Slot A 单次试跑)"] --> B["2. 端侧 Anisette 与 Apple ID 登录 (127.0.0.1:6969)"]
-    B --> C["3. 一次性跨机凭证提取 (NX789J arm64e kbsync <-> Intel macOS VM Music.app 4-HWBP 中继)"]
-    C --> D["4. 导入个人 credential.bin 至 /private/var/hakios/fairplay/ (0600)"]
-    D --> E["5. App Store 点击获取/下载 (可选 store-compat on 放行高规格游戏)"]
+    A["1. 设备准备与系统刷入 (Android Slot B -> Slot A 单次试跑)"] --> B["2. 开启端侧 Anisette + 零虚拟机 NAC (127.0.0.1:6969 + :19836)"]
+    B --> C["3. 手机设置/App Store 直接登录 Apple ID (零 Mac / 零 VM)"]
+    C --> D["4. App Store 点击获取/下载 (可选 store-compat on 放行高规格游戏)"]
+    D --> E["首次无凭证时: appstored 后台异步触发 POST /v1/fairplay/auto_enroll\nredwood_anisetted 纯 C++20 调 commerce/machine/authorize -> 解包 keybag/SIDB -> 写入 0600 .cred"]
     E --> F["inject_store26: AppInstallDownloadTask 改写 Variant B IPA + SINF 缓存 -> AppInstallInstallTask 同步注入 SINF"]
     F --> G["inject_fp26: installd finalizeInstallationWithError (80% 进度动画保持旋转)"]
     G --> H["redwood_anisetted + redwood_fpdec 自动探测 /dev/hakios_fp -> 注册密钥页表 (零改盘/零重签, 保留原版 cryptid=1 与 CMS 签名)"]
@@ -41,7 +45,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | [scripts/userland/build_jb_t114.py](../scripts/userland/build_jb_t114.py) | 普通用户构建 `/var/jb` 无根越狱树（Procursus + Sileo + ElleKit + OpenSSH + `ldid` + `libredwood-tweaks.dylib`）；当前默认内核按页解密不依赖 `ldid`，仅在 `--offline-decrypt` 兜底回退时使用 | `--cache-dir <dir>` `--stage-dir <dir>` `--offline` `--dylib-only` |
 | [scripts/userland/build_system_full_t119.py](../scripts/userland/build_system_full_t119.py) | **所有新用户必跑**：基于自备 `iPhone18,1_26.6.2_23G90_Restore.ipsw` 本地组装 `7.72 GiB` 的只读系统卷 `system-full-t119.apfs` | 修改文件顶部 `BASE`/`IPSW`/`OUT_DIR` 后执行：`--local --workers 6`（或 `--dry-run` 仅离线核验清单） |
-| [scripts/fairplay/](../scripts/fairplay/README.md) | **一次性个人凭证提取套件**：含 `prepare_arm64e_relay.py`、`vm_catch_swap.py`、`probe_export.go` + `probe_arm64e_main.go`（零硬编码/零专有二进制） | 配合自备 Intel macOS Sequoia VM 与 `DrWhax/unfairplay` 恢复个人 16 字节 `credential.bin` |
+| [scripts/fairplay/](../scripts/fairplay/README.md) | **历史/备选跨机凭证提取套件**（`v59+` 日常已由机内全自动 `redwood_fp_enroll` 替代，仅作手工调试或无网备份参考） | 配合自备 Intel macOS Sequoia VM 与 `DrWhax/unfairplay` 手工恢复 16 字节 `credential.bin` |
+| [scripts/kernel/test_fp_enroll_host.py](../scripts/kernel/test_fp_enroll_host.py) | **阶段 A 纯 C++20 零虚拟机授权引擎主机回归套件**（ASan+UBSan，7/7 黄金向量与端到端合成 `SIDB+keybag` 验证） | `python3 scripts/kernel/test_fp_enroll_host.py --mbedtls-dir <mbedtls_src>` |
 | [scripts/uefi/extract-uefi-drivers.py](../scripts/uefi/extract-uefi-drivers.py) | 开发者重编 UEFI 时，从自己设备原厂固件提取闭源 `.efi` 驱动 | 参照 [scripts/uefi/build_uefi_nx789j.sh](../scripts/uefi/build_uefi_nx789j.sh) |
 | [scripts/pack/pack_t155_full_platform.py](../scripts/pack/pack_t155_full_platform.py) | 开发者全平台离线打包 XNU、UEFI Loader、全部用户态 daemon/dylib（含 `inject_store26`/`inject_fp26`/`redwood_anisetted`/`redwood_fpdec`）与 `vendor_boot.img` | `--out-dir <DIR>` `--gpu-tier <TAG>` `--turnip-remote-path <PATH> --turnip-sha <SHA>` `--metal-remote-path <PATH> --metal-sha <SHA>` `--add-boot-arg <K=V>` `--drop-boot-arg <K=V>` `--reuse-remote-rootfs` |
 | [dualboot/scripts/build_dualboot_boot_img.py](../dualboot/scripts/build_dualboot_boot_img.py) | **可选**：基于用户自己备份的 Android `boot_b.img` 编译/打包 120 Hz 触控开机双系统选择菜单 | `--stock-boot <boot_b.img>` `--uefi-dir <dir> --mu-dir <dir>`（或 `--uefi-fd <SILICIUM_UEFI_DUALBOOT.fd>`）`--save-fd <fd>` `--out <dualboot_boot.img>` |
@@ -63,7 +68,7 @@ flowchart TD
 | 组件 / 二进制 | 安装位置 / 注入目标 | 关键命令与接口 |
 | :--- | :--- | :--- |
 | `redwood_bio_ctl`（[userland/redwood_bio_ctl.c](../userland/redwood_bio_ctl.c)） | 随镜像内置 `/redwood/bin/redwood_bio_ctl` | `anisette local`（写入 `/private/var/hakios_sapd/anisette_url.txt` 并拉起 `com.redwood.anisetted`）、`anisette`、`anisette off`、`test-anisette`、`store-compat <on\|off\|status>`（按需开关 App Store 高规格能力上报 `ChipID=0x8150`） |
-| `redwood_anisetted`（[userland/redwood_anisetted.mm](../userland/redwood_anisetted.mm)） | `/redwood/bin/redwood_anisetted`（监听严格绑定 `127.0.0.1:6969`，`EnablePressuredExit=false` / `JetsamPriority=100` 防被杀） | HTTP：`GET /health`、`GET /v1/fairplay/status`、`POST /v1/fairplay/scan`、`POST /v1/fairplay/decrypt`；自动维护 `/private/var/containers/Bundle/Application/.rw_fpdec_armed`（`0644`），开机自动执行 `--scan-installed` 恢复 `/dev/hakios_fp` 注册，并通过 `kqueue` 零防抖处理 `.rw_fpdec_req_*` 与兜底热扫 |
+| `redwood_anisetted`（[userland/redwood_anisetted.mm](../userland/redwood_anisetted.mm) + [userland/redwood_fp_enroll.cpp](../userland/redwood_fp_enroll.cpp)） | `/redwood/bin/redwood_anisetted`（监听严格绑定 `127.0.0.1:6969`，`EnablePressuredExit=false` / `JetsamPriority=100` 防被杀） | HTTP：`GET /health`、`GET /v1/fairplay/status`、`GET /v1/fairplay/enroll_status`、`POST /v1/fairplay/auto_enroll`（v59 零虚拟机机器授权与 `.cred` 提取）、`POST /v1/fairplay/scan`、`POST /v1/fairplay/decrypt`；自动维护 `/private/var/containers/Bundle/Application/.rw_fpdec_armed`（`0644`），开机自动执行 `--scan-installed` 恢复 `/dev/hakios_fp` 注册 |
 | `redwood_fpdec`（[userland/redwood_fpdec.c](../userland/redwood_fpdec.c)） | `/redwood/bin/redwood_fpdec`（纯 C FairPlay 引擎，默认 `RW_FPDEC_BACKEND_AUTO`：优先 `/dev/hakios_fp` 内核按页注册零改盘，无驱动时回退离线解密 + `ldid` 重签；默认凭据目录 `/private/var/hakios/fairplay`） | `--import <cred_or_fpsenr2> [--dir <dir>] [--selector <8hex_user:8hex_key>] [--json]`<br>`--inspect <bundle_or_macho> [--cred <file> \| --cred-dir <dir>] [--json]`<br>`--bundle <App.app> [--cred <file> \| --cred-dir <dir>] [--kernel-register \| --offline-decrypt] [--resign <ldid> \| --no-resign] [--dry-run] [--json]`<br>`--scan-installed [--apps-root <dir>] [--cred-dir <dir>] [--kernel-register \| --offline-decrypt] [--resign <ldid> \| --no-resign] [--dry-run] [--json]`<br>`--kernel-status [--json]`、`--kernel-flush [--json]`、`--stamp-teamid <teamid> <macho_file>` |
 | `/dev/hakios_fp`（[HakiosFairPlayCore.h](../patches/xnu-12377/added/bsd/dev/HakiosFairPlayCore.h) / [hakios_fairplay.c](../patches/xnu-12377/added/bsd/dev/hakios_fairplay.c)） | XNU 内核 `apple_protect_pager` 透明解密器（Wave 43+，仅 root 可打开） | 控制面：`HAKIOS_FP_IOC_REGISTER` / `UNREGISTER` / `FLUSH_ALL` / `GET_STATS`；只读统计：`sysctl hw.nx789j_fp_stats`；引导参数 kill-switch：`hakios_fp_pager=0` |
 | 内核 MiniMAC & VFS 隔离（[kern_minimac.c](../patches/xnu-12377/added/bsd/kern/kern_minimac.c) / [vfs-hide-jb-apps.patch](../patches/xnu-12377/vfs-hide-jb-apps.patch)） | XNU 内核代码签名与 VFS `namei()`（Wave 42+） | 为 App Store 应用设置 `CS_VALIDATION_CATEGORY_APP_STORE (4)`、取消 `CS_PLATFORM_BINARY`（`miniamfi_app_no_platform=1`）、支持 `CS_OPS_TEAMID` 回退，并仅对 `APP_STORE` 类别隐藏 `/var/jb` 与 `/private/var/jb`（`hakios_hide_jb_apps=1`） |
@@ -96,11 +101,7 @@ flowchart TD
    mkdir -p release work/backup
    ```
 3. **一次性组装 `system-full-t119.apfs` 的 Linux / WSL2 环境**：Ubuntu 24.04（`>= 16 GB` 内存、`>= 60 GB` 可用空间），自备合法的 `iPhone18,1_26.6.2_23G90_Restore.ipsw`。
-4. **一次性提取个人 `credential.bin` 的 Intel `x86_64` macOS Sequoia 虚拟机**：
-   - 使用 VMware / QEMU + OpenCore 安装 **Intel macOS Sequoia（如 `15.8.3`）**；
-   - 确保 VM 与手机**使用同一个你的个人 Apple ID** 完成 `Music.app` 与系统账户登录；
-   - VM 需已安装 Xcode Command Line Tools（含 `/usr/bin/lldb`、`/usr/bin/python3`），记录 VM `en0` 网卡 MAC 地址（在 VM 终端执行 `ifconfig en0 | awk '/ether/{gsub(":",""); print $2}'` 记作 `<VM_EN0_MAC_HEX>`，12 位小写十六进制）。
-   - 提取完 16 字节 `credential.bin` 后，该虚拟机即可永久关闭，后续日常 App Store 下载不再需要开虚拟机。
+4. **无需任何 Mac 或 macOS 虚拟机！** 自 `v59`（`main` 阶段 A+B）起，Apple ID/iCloud 登录的 NAC 签名由机内 `redwood_nacd` 完成，App Store 的 16 字节个人 `credential.bin` 由机内 `redwood_anisetted`（`redwood_fp_enroll`）自动完成机器授权并解包生成。（仅需独立 APNs 推送证书签发或手工调试时才可选用到 macOS，详见 [docs/icloud_apns_guide.md](icloud_apns_guide.md) 与下文附录。）
 
 ---
 
@@ -158,95 +159,64 @@ flowchart TD
 
 ---
 
-### 阶段 2：在 NX789J 端开启本地 Anisette 并登录个人 Apple ID
+### 阶段 2：在 NX789J 端开启本地 Anisette + 零虚拟机 NAC 并登录个人 Apple ID
 
-在电脑连接开启后的 NX789J（iOS 26 桌面），通过 `hot.py` 激活并验证内置纯软件 Anisette 守护进程（注意真机未预装 `curl`，请使用内置 `redwood_bio_ctl` 或通过 `hot.py tunnel` 在电脑端查询）：
+在电脑连接开启后的 NX789J（iOS 26 桌面），通过 `hot.py` 激活内置纯软件 Anisette 与零虚拟机 NAC 守护进程（两者共享 `/private/var/hakios_sapd/anisette_url.txt` `PathState` 门控；注意真机未预装 `curl`，请使用内置 `redwood_bio_ctl` 或通过 `hot.py tunnel` 在电脑端查询）：
 
 ```bash
-# 1. 写入 /private/var/hakios_sapd/anisette_url.txt，触发 launchd 按需拉起 redwood_anisetted
+# 1. 写入 /private/var/hakios_sapd/anisette_url.txt，触发 launchd 自动拉起 redwood_anisetted (:6969) 与 redwood_nacd (:19836)
 python scripts/host/hot.py run /redwood/bin/redwood_bio_ctl anisette local
 
 # 2. 验证 Anisette、Store AMD 与 kbsync 服务健康状态（首次请求会完成惰性配网）
 python scripts/host/hot.py run /redwood/bin/redwood_bio_ctl test-anisette
 ```
 
-随后在手机端 **设置 → 登录 Apple 账户**（或直接在 App Store）登录你自己的 Apple ID：
-- 登录成功后，尝试点击下载一个小体积免费 App（例如 TestFlight，作为后续密码学校验的 `.sinf` 样本），此时系统能完成账号鉴权与 Variant B IPA 下载，但因尚未导入个人 `credential.bin`，先不要期望它直接免解密运行。
+随后直接在手机端 **设置 → 登录 Apple 账户**（或直接在 App Store）登录你的个人 Apple ID——全程由机内 `redwood_nacd` 自动完成 `X-MMe-Nas-Qualify` 签名，**无需任何 Mac 或虚拟机**。
 
 ---
 
-### 阶段 3：一次性提取个人 `credential.bin`（Intel macOS VM + NX789J 跨机 `kbsync` 中继）
+### 阶段 3（默认，零虚拟机）：全自动机内生成个人 `credential.bin` 并秒开真原版 App
 
-> **为什么需要跨机中继而不是直接跑原版 `unfairplay`？**
-> 在 Intel `x86_64` macOS VM 上，`fairplayd` 是精简薄代理且 `CoreFP` 使用专属白盒封装；经 128-bit 跨机验证确认：**Intel VM 本地生成的 `SC Info.sidb` 无法用 `accountClassKey(en0)` 解出 `type=110` 的 `modelKey`**。而 Intel macOS 安装盘/虚拟机内部自带 Universal Fat 格式的 **`CoreFP` 与 `fairplayd` 等组件的真 `arm64e` 切片**，放在同为 `arm64e Darwin` 的 NX789J 上运行即可产出标准 `accountClassKey(en0)` 封装的 `arm64e SC Info.sidb`，整个过程仅向 Intel VM 的 `Music.app` 借用一次 HTTPS 传输通道（**全程跳过对 VM 本地 `SC Info.sidb` 的覆盖**）。
+> **原理解析（为什么彻底告别了虚拟机和 4-HWBP 调试？）**
+> 本项目基于 [hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum)（Apache-2.0，commit `9122070`）的协议研究，将完整算法以纯 C++20 重写并集成到 `redwood_anisetted`（[userland/redwood_fp_enroll.{h,cpp}](../userland/redwood_fp_enroll.cpp) + [userland/redwood_fp_enroll_assets.h](../userland/redwood_fp_enroll_assets.h)），**仅需 3,377 字节协议常量表与 MbedTLS（零苹果私有二进制、零 CoreFP、零 CPU 模拟）**：
+> 1. 使用设备持久化的 6 字节 `store_guid` 与用户 DSID 生成 212 B type-2 Store 机器授权 `kbsync` 与 52 B 随机会话载荷；
+> 2. 携带 `appstored` 实时的 `X-Token`、GSA `X-Apple-I-MD*` 与 Store `X-Apple-AMD*`，直接向苹果 `https://p<pod>-buy.itunes.apple.com/commerce/machine/authorize` 发起 1 次标准机器授权请求（`needDiv="1"`、`reason="refetchApps"`）；
+> 3. 在内存中用 MbedTLS 解密并 HMAC-SHA1 验签返回的 `keybag`，得到 `0x0007000b SC Info.sidb` 容器，运行 167 轮外层状态机 + 节点树解析 + Galois `ClassKey` 解密，提取所有 `type=110` 的 `(user_id, key_id, model_key[16])`；
+> 4. 按 NX789J `/dev/hakios_fp` 规范转换 `credential[i] = model_key[i] ^ 0x30`，以 `0600` 原子写入 `/private/var/hakios/fairplay/<user8>_<key8>.cred`，擦除全部内存敏感缓冲，并立即触发 `redwood_fpdec` 注册到 XNU 内核 `/dev/hakios_fp`！
+> 5. **5 台授权电脑槽位硬保护**：复用持久化 `store_guid`（对同一 `guid` 重复授权不额外消耗槽位）；检测到已有有效 `.cred` 时默认直接返回 `already_enrolled` 零联网；若苹果返回 5 台上限错误码（`failureType` `2015`/`3005`/`5002`）则持久化记录 DSID 并立即停止重试。
 
-按以下步骤执行（完整命令与脚本已收编在 [scripts/fairplay/README.md](../scripts/fairplay/README.md)，**每个 Apple ID 仅需做一次**，得到的 `credential.bin` 永久有效）：
+#### 全自动操作流程（零手工命令）
+1. 登录 Apple ID 后，直接打开手机 **App Store**，点击下载任意一个免费或已购应用；
+2. `appstored` 检测到尚无 `.rw_fpdec_armed` 标记且捕获到有效 Store 令牌时，自动在后台异步调用 `POST http://127.0.0.1:6969/v1/fairplay/auto_enroll`；
+3. 数百毫秒内，`redwood_anisetted` 自动向苹果拿到 `keybag` → 解包生成 `/private/var/hakios/fairplay/<user8>_<key8>.cred` → 自动置位 `.rw_fpdec_armed` → 在安装动画 80% 阶段由 `redwood_fpdec` 完成 XNU `/dev/hakios_fp` 按页透明解密注册；
+4. 安装动画结束即可直接点击秒开**保留 100% 苹果原版 `cryptid=1` 密文与官方 CMS 签名**的 App（后续重启开机自动秒级恢复注册，且同一账号无需再次授权）。
 
-#### 3.1 虚拟机一次性准备（操作完建议恢复）
-1. 在 OpenCore `config.plist` 中临时关闭 VM 的 SIP（设置 `csr-active-config` 为 `0x087f`，即 Base64 `fwgAAA==`），以便 `lldb` 附加 `/System/Applications/Music.app`（**务必保留原始 `opencore.iso` 备份**）。
-2. 启动 Intel macOS VM，确认网络连通 Apple 认证域（若 NAT 默认 DNS 异常，可改为公共 DNS 如 `223.5.5.5` / `1.1.1.1`），并在 VM 的 `Music.app` 登录与手机相同的个人 Apple ID。
-3. 在 VM 中用 `lipo -thin arm64e` 提取自备 `arm64e` 切片与资源至 `/tmp/vm_slices/`：
-   - `CoreFP_arm64e.bin` ← `/System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/CoreFP`
-   - `fairplayd_arm64e.bin` ← `/System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/fairplayd`
-   - `storedownloadd_arm64e` ← `/System/Library/PrivateFrameworks/CommerceKit.framework/Versions/A/Resources/storedownloadd`
-   - `AMPLibraryAgent_arm64e` ← `/System/Library/PrivateFrameworks/AMPLibrary.framework/Versions/A/Support/AMPLibraryAgent`
-   - `CoreFP.icxs` ← `/System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/Resources/CoreFP.icxs`
-
-#### 3.2 准备 NX789J 侧一次性中继程序（支持 macOS 原生或 Linux / WSL2 交叉编译）
-使用仓库内置脚本 [scripts/fairplay/prepare_arm64e_relay.py](../scripts/fairplay/prepare_arm64e_relay.py) 一键完成所有 `arm64e` 切片重定位、调用桩生成、`libinproc_fpd.dylib` 与 `e2e_arm64e_wait` 编译签名：
+#### 实测核验命令（可选）
 ```bash
-# 方式 A（推荐，直接在装有 Xcode / iPhoneOS SDK 的 macOS 本机或 VM 执行，自动探测 xcrun clang 与 codesign）：
-python3 scripts/fairplay/prepare_arm64e_relay.py --slices-dir /tmp/vm_slices --out-dir /tmp/fp_out
+# 1. 检查机内是否已自动生成 16 字节 0600 凭证与 .rw_fpdec_armed 激活标记
+python scripts/host/hot.py run /jb/bin/sh -c \
+  "export PATH=/jb/usr/bin:/jb/bin; ls -la /private/var/hakios/fairplay/ /private/var/containers/Bundle/Application/.rw_fpdec_armed; cat /private/var/hakios_sapd/adi/fp_enroll_state.json"
 
-# 方式 B（Linux / WSL2 交叉编译：xnu-clang 与 codesign 来自 superboyyy/hakios-arm64e-dada 的 base/xnu-deps/host/bin/，
-# 也可使用 --cc / --codesign / --sdk 或环境变量 IOS_SDK / XNU_CLANG / CODESIGN 单独指定）：
-python3 scripts/fairplay/prepare_arm64e_relay.py \
-  --slices-dir /tmp/vm_slices \
-  --out-dir /tmp/fp_out \
-  --extra-path "$WORKDIR/hakios-arm64e-dada/base/xnu-deps/host/bin" \
-  --sdk /path/to/iPhoneOS.sdk
+# 2. 通过端口转发查看零虚拟机授权状态接口（GET /v1/fairplay/enroll_status）
+# 终端 1：python scripts/host/hot.py tunnel 16969 127.0.0.1:6969
+# 终端 2：curl -fsS http://127.0.0.1:16969/v1/fairplay/enroll_status
+
+# 3. 核查 XNU /dev/hakios_fp 实时内核按页透明解密统计
+python scripts/host/hot.py sysctl hw.nx789j_fp_stats
 ```
-通过 `hot.py push` 将产物推送至手机 `/tmp/fp_test/`（`CoreFP_ios.dylib` 放到 `/tmp/fp_test/CoreFP.framework/Versions/A/CoreFP`，`CoreFP.icxs` 放到 `/tmp/fp_test/CoreFP.framework/Versions/A/Resources/CoreFP.icxs`）。
 
-#### 3.3 双端握手：一次授权换取 `arm64e SC Info.sidb`
-1. **在 NX789J 后台启动保活等待会话**（传入你自己的 64 位 Apple DSID 与 `<VM_EN0_MAC_HEX>`）：
-   ```bash
-   python scripts/host/hot.py run /var/jb/usr/bin/sh -c "export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin; mkdir -p '/tmp/fp_test/arm64e_enroll/SC Info'; DYLD_INSERT_LIBRARIES=/tmp/fp_test/libinproc_fpd.dylib FP_FPSD_ROOT=/tmp/fp_test/arm64e_enroll FP_MAC_HEX=<VM_EN0_MAC_HEX> FP_DSID=<YOUR_DSID> /tmp/fp_test/e2e_arm64e_wait > /tmp/fp_test/wait.log 2>&1 &"
-   ```
-   `e2e_arm64e_wait` 在同进程内启动 `fairplayd_ios_bypass` 的 Mach `com.apple.fpsd` 服务，仅生成 **1 次 `tx=2` 的 212 B `arm64e kbsync`**（`kb_tx2.bin`）后保持进程存活以锁住本次一次性会话密钥。用 `hot.py pull` 拉出 `kb_tx2.bin` 并传给 VM（`/tmp/fpd_test/nx_kb_tx2.bin`）。
-2. **在 Intel macOS VM 上挂载纯 4-HWBP（硬断点）脚本 [scripts/fairplay/vm_catch_swap.py](../scripts/fairplay/vm_catch_swap.py)**：
-   - 先将本仓库的 `scripts/fairplay/vm_catch_swap.py` 拷贝到 Intel macOS VM（例如 `/tmp/fpd_test/vm_catch_swap.py`）；
-   - 切勿对 `CoreFP` 入口或自校验区设软断点（`0xCC` 会触发反调试 `-42408` 或崩溃），脚本内置 `SetAsync(True)` + **`breakpoint set -H`** 仅设 4 个硬件断点；
-   - 在 `Music` 调用 `FPGenerateKBSync` 返回点替换为 `nx_kb_tx2.bin` 并**立即删除该断点**，同时截获苹果服务器返回的 `904 B` `arm64e keybag` 与 `diversity-bag`（约 `200 KB`）落盘，并跳过 VM 写盘以保持 VM 自身 `SC Info.{sidb,sidd}` 原封不动：
-     ```bash
-     sudo /usr/bin/python3 /tmp/fpd_test/vm_catch_swap.py $(pgrep -x Music | head -n 1) --kbsync /tmp/fpd_test/nx_kb_tx2.bin --out-dir /tmp/fpd_test/captured_swap
-     ```
-3. **在 VM 的 `Music.app` 界面手动点击一次授权**：
-   点击菜单栏 **`帐户` → `授权` → `授权这台电脑...`**。
-4. **回灌 NX789J 写出原生 `arm64e SC Info.sidb`**：
-   从 VM 拉回捕获到的 `swap_divbag_*.bin` 与 `swap_keybag_*.bin`，趁手机端 `e2e_arm64e_wait` 仍在保活期，通过 `hot.py push` 推入 `/tmp/fp_test/arm64e_enroll/{server_div.bin,server_kb.bin}` 并写入 `go.flag` 唤醒它执行 `FPImportDiversityBag`（`rc=0`）与 `FPImportKeybag`（`rc=0`），随即在手机 `/tmp/fp_test/arm64e_enroll/SC Info/SC Info.sidb` 生成 `864 B` 的真 `arm64e` 凭据库，拉回电脑即可。
-
-#### 3.4 离线解码生成 16 字节 `credential.bin` 并清理 VM
-1. 克隆开源 [DrWhax/unfairplay](https://github.com/DrWhax/unfairplay)（需 `Go >= 1.26.0`），创建 `cmd/probe_arm64e/` 目录并将本仓 [probe_export.go](../scripts/fairplay/probe_export.go) 与 [probe_arm64e_main.go](../scripts/fairplay/probe_arm64e_main.go) 复制到位后运行：
-   ```bash
-   git clone https://github.com/DrWhax/unfairplay.git
-   mkdir -p unfairplay/cmd/probe_arm64e
-   cp scripts/fairplay/probe_export.go unfairplay/internal/recovery/probe_export.go
-   cp scripts/fairplay/probe_arm64e_main.go unfairplay/cmd/probe_arm64e/main.go
-   cd unfairplay
-   go run ./cmd/probe_arm64e --sinf <阶段2下载App的.sinf> --sidb <SC Info.sidb> --mac <VM_EN0_MAC_HEX> --out credential.bin
-   ```
-   解码器自动枚举 `key_id ∈ {1, 2}` 与 `accountClassDigest` / `legacyAccountDigest`、`valu` 窗口并验证 SINF，命中后以 **`0600` 权限写出 16 字节个人 `credential.bin`**，同时打印你的账号选择器 `<8hex_user>:<8hex_key>`（`8hex_user` 为 64 位 Apple DSID 的低 32 位十六进制，`8hex_key` 通常为 `00000002`）。
-2. **清理与收尾**：
-   - 删除手机 `/tmp/fp_test/` 临时目录；
-   - 删除 VM `/tmp/fpd_test/` 临时目录，并**务必还原 VM 原版 `opencore.iso`（重新开启 SIP）与原 DNS 设置**；
-   - **安全保管好本地 `credential.bin`**（不要上传到网络或与他人共享，同一份可反复重刷复用）。
+> **NX789J 真机零虚拟机实测基准（`t155-v59-zero-vm-ab`）**：
+> - 清空 `/private/var/hakios/fairplay/` 后点击 App Store 下载免费应用，`appstored` 自动触发 `zero-VM fp auto_enroll (pod=p26 -> HTTP 200)`；
+> - 纯机内生成的 16 字节 `<user8>_<key8>.cred` 与先前用 Intel macOS 15.8.3 虚拟机 + `Music.app` 4-HWBP 提取的原版凭证 **SHA-256 100% 逐字节完全一致**；
+> - `hw.nx789j_fp_stats` 实测 `reg=109` 切片、`603,100` 页、运行期 `dec=5,756` 页按页透明解密、`miss=0`、`err=0`。
 
 ---
 
-### 阶段 4：导入 `credential.bin` 并享受真原版 App Store 内核按页透明解密安装
+### 阶段 4：日常 App Store 下载、高规格能力开关与手动导入/补扫
 
-1. **推送并持久化导入个人凭据（自动启用 `0600` 保护与触发器）**：
+> **提示**：完成阶段 3 全自动生成后，你**无需**手动导入凭证，可直接跳到下方第 2 步了解下载链路或第 3 步开启高规格游戏兼容开关；如果你之前已备份过自己的 `credential.bin` 想直接导入，可使用第 1 步。
+
+1. **（可选）手动导入已备份的 `credential.bin`（`0600` 保护与自动激活）**：
    ```bash
    # 将个人 16 字节 credential.bin 推送至手机临时位置
    python scripts/host/hot.py push ./credential.bin /private/var/tmp/my_cred.bin --mode 0600
@@ -331,5 +301,13 @@ python scripts/host/hot.py run /var/jb/usr/bin/tail -n 30 /private/var/log/redwo
 | App Store 提示“此 App 与此设备不兼容”或灰显无法下载 | 默认设备树能力上报不包含高阶芯片/光追特性 | 执行 `redwood_bio_ctl store-compat on`，等待 3 秒后杀掉重开 App Store 即可。 |
 | 新装 App 日志未出现 `installd_http` / `installd_req` | `.rw_fpdec_armed` 未生成或镜像尚无该挂钩 | 1. 确认 `vendor_boot_a` 包含最新 `inject_fp26.c`（`wave30-fpinstall` 及之后版本）；<br>2. 确认 `/private/var/containers/Bundle/Application/.rw_fpdec_armed` 存在且 `/redwood/bin/redwood_anisetted` 存活。 |
 | `PRE_DEC` 页面校验全 0 匹配或 `sig_binding_mismatch` | `AppInstallInstallTask` 读取了 Variant A 的旧 `.sinf` | 检查 `/private/var/tmp/store_console.log` 是否出现 `AppInstallInstallTask injected rewritten SINF (... src=mem_item|disk_tmp)`（需使用修复后的 `inject_store26.m` 版本）。 |
+| 下载中途中断、重启或点击桌面 `☁` 失败图标报“无法安装” / `AMSErrorDomain Code=505` | `appstored` 冷重启缓存为空跳过 Stage 6，或 `/contentRestore` 合成请求触发 `Error 1004` | 升级至包含 `w58l` 修复的 `libredwood26_store.dylib`（支持 `BagService`/`AMSUserAgent` 冷自举与原生 `AMSURLRequestEncoder` `AMSEncodedBuy` 改写，详见 [docs/appstore_505_recovery_w58l.md](appstore_505_recovery_w58l.md)）；检查 `/private/var/tmp/store_console.log` 是否出现 `plaintext IPA rewrite OK (src=AMSEncodedBuy ...)`。 |
 | `Anisette` 服务掉线或无法连接认证服务器 | `anisette_url.txt` 缺失、网络 DNS 异常或需刷新凭证 | 重新执行 `redwood_bio_ctl anisette local` 与 `redwood_bio_ctl test-anisette`；若为 iCloud 登录/储存空间相关异常请参照 [docs/icloud_apns_guide.md](icloud_apns_guide.md)。 |
+| 零虚拟机 `auto_enroll` 未生成 `.cred` 或报 `limit_reached`（HTTP 409） | 账号已授权满 5 台电脑（`failureType 2015/3005/5002`）或当前 `X-Token` 已过期（HTTP 401） | 1. 检查 `/private/var/hakios_sapd/adi/fp_enroll_state.json` 或 `GET /v1/fairplay/enroll_status` 中的 `last_status` 与 `last_error`；<br>2. 若提示 `limit_reached`，请到 Mac/iTunes 账户设置取消一台旧电脑授权后清理 `fp_enroll_state.json` 重试；<br>3. 若 `session_expired`，在 App Store 重新登录一次账号再点任意免费应用下载即可自动重新触发。 |
 | 开机失败或升级 `vendor_boot_a` 后卡死 | 单次试跑触发保护机制 | 强制长按电源键重启即自动回落至原厂无损 **Android Slot `_b`**；在 Android `_b` 执行 `run_stage1_trial.py ... --collect-only --restore-a` 即可恢复原厂 Slot A。 |
+
+---
+
+## 附录：历史方案（Intel macOS VM + NX789J 4-HWBP 跨机中继）
+
+> **仅作历史归档与手工调试参考**：自 `v59` 起上述阶段 3 的纯 C++20 机内全自动 `redwood_fp_enroll` 已完全取代该方案。如果你需要在离线环境手动验证或研究 `CoreFP` `arm64e` 切片跨机中继，仓库内仍完整保留 [scripts/fairplay/README.md](../scripts/fairplay/README.md)（`prepare_arm64e_relay.py`、`vm_catch_swap.py`、`probe_export.go`、`probe_arm64e_main.go`），可按该目录说明配合自备 Intel macOS Sequoia VM 与 `DrWhax/unfairplay` 手工提取。
