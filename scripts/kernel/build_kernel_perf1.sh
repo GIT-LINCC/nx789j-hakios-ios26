@@ -184,6 +184,7 @@ HOST_SUITES=(
   scripts/kernel/test_timebase_compat_host.py
   scripts/kernel/test_wifi_datapath_w60_host.py
   scripts/kernel/test_ufs_native_jetsam_w61_host.py
+  scripts/kernel/test_battery_bypass_w62_host.py
 )
 
 copy_missing_tree() {

@@ -282,6 +282,320 @@ redwood_adsp_battmgr_should_log_w22(unsigned round, bool good, bool state_change
 	return round == 0u;
 }
 
+/*
+ * Wave-62 NX789J stock PD/PPS thermal FCC, RedMagic bypass charging & charge-limit policy
+ * (pure integer, FP_ARITH=0, host-testable under clang/gcc ASan+UBSan+TSan).
+ *
+ * Protocol facts verified against stock NX789J qti_battery_charger.ko & nx789j-stock.dts:
+ *   - BATTMGR_BATTERY_SET (0x31) strict property whitelist:
+ *       10 (0x0a) BATT_CHG_CTRL_LIM      : thermal FCC cap in uA
+ *       24 (0x18) BATT_CHARGE_CONTROL_EN : charge SOC health cap enable (0/1)
+ *       30 (0x1e) BATT_CHARGING_ENABLED  : 0 = RedMagic bypass (FCC=0, VSYS from VBUS),
+ *                                          0xffffffff = normal charging restored
+ *       37 (0x25) BATT_SCREEN_IS_ON      : 0 = dark, 1 = bright (syncs ADSP PPS thermal profile)
+ *   - BATTMGR_CHARGE_CTRL_SET (0x48): 24 B req {owner, type, 0x48, enable, target_soc, delta_soc},
+ *     16 B resp {owner, type, 0x48, result}.
+ *   - Stock nx789j-stock.dts qcom,thermal-mitigation for battery_type=2 (2S 7050 mAh pack):
+ *       dark[10]   = { 10000, 8000, 6000, 4000, 3000, 2000, 1500, 1000, 500, 300 } mA
+ *       bright[10] = {  8000, 6000, 5000, 1000, 1000, 1000,  800,  500, 500, 300 } mA
+ */
+#define W62_BATT_PROP_CHG_CTRL_LIM      10u
+#define W62_BATT_PROP_CHG_CTRL_LIM_MAX  11u
+#define W62_BATT_PROP_CHARGE_CTRL_EN    24u
+#define W62_BATT_PROP_BATTERY_TYPE      29u
+#define W62_BATT_PROP_CHARGING_ENABLED  30u
+#define W62_BATT_PROP_SMB139X_STATE     33u
+#define W62_BATT_PROP_CHARGE_MODE       36u
+#define W62_BATT_PROP_SCREEN_IS_ON      37u
+
+#define W62_BYPASS_MODE_OFF             0u
+#define W62_BYPASS_MODE_MANUAL          1u
+#define W62_BYPASS_MODE_AUTO_GAME       2u
+
+#define W62_BYPASS_RSN_NONE             0u
+#define W62_BYPASS_RSN_MANUAL           1u
+#define W62_BYPASS_RSN_AUTO_GAME        2u
+#define W62_BYPASS_RSN_LOW_SOC          3u
+#define W62_BYPASS_RSN_UNPLUGGED        4u
+#define W62_BYPASS_RSN_DARK             5u
+#define W62_BYPASS_RSN_LOW_PWR          6u
+#define W62_BYPASS_RSN_IDLE             7u
+
+#define W62_BYPASS_FLOOR_MIN            15u
+#define W62_BYPASS_FLOOR_MAX            95u
+#define W62_BYPASS_FLOOR_DEFAULT        20u
+#define W62_BYPASS_HYST_SOC             2u
+#define W62_BYPASS_ENTER_STREAK         2u
+#define W62_BYPASS_EXIT_STREAK          3u
+#define W62_LIMIT_SOC_MIN               50u
+#define W62_LIMIT_SOC_MAX               100u
+#define W62_LIMIT_SOC_DELTA             5u
+#define W62_FCC_MIN_MA                  300u
+#define W62_FCC_MAX_MA                  13000u
+#define W62_FCC_DEFAULT_2S_MAX_MA       10000u
+
+struct battmgr_chg_policy_w62 {
+	uint32_t thermal_level;
+	uint32_t target_fcc_ma;
+	uint32_t bypass_active;
+	uint32_t bypass_reason;
+	uint32_t heavy_streak;
+	uint32_t light_streak;
+	uint32_t screen_on_want;
+	uint32_t limit_en_want;
+	uint32_t limit_target_soc;
+	uint32_t limit_delta_soc;
+	uint32_t bypass_entries;
+	uint32_t bypass_exits;
+};
+
+struct battmgr_chg_inputs_w62 {
+	uint32_t bypass_mode;
+	uint32_t bypass_floor;
+	uint32_t limit_soc;
+	uint32_t thermal_ctrl_en;
+	bool     usb_online;
+	int64_t  usb_max_mw;
+	int32_t  usb_vbus_mv;
+	int32_t  usb_icl_ma;
+	int32_t  soc_pct;
+	bool     panel_dark;
+	int32_t  raw_batt_dc;           /* 0.1 C, <= -2700 if unknown */
+	int32_t  batt_health;           /* POWER_SUPPLY_HEALTH_* */
+	int32_t  soc_temp_dc;           /* 0.1 C, <= -2700 if unknown */
+	uint32_t gpu_busy_pct;          /* 0..100 */
+	uint32_t fcc_max_ma;            /* from ADSP BATT_CHG_CTRL_LIM_MAX (0 -> default 10000) */
+	uint32_t battery_type;          /* 1=single-cell, 2=NX789J 2S dual-cell (default) */
+};
+
+bool redwood_adsp_batt_prop_write_allowed_w62(uint32_t prop);
+uint32_t redwood_adsp_stock_fcc_ma_w62(uint32_t battery_type, bool panel_dark, uint32_t level, uint32_t fcc_max_ma);
+uint32_t redwood_adsp_eval_thermal_level_w62(uint32_t prev_level, int32_t raw_batt_dc, int32_t batt_health, bool panel_dark);
+void redwood_adsp_chg_policy_step_w62(struct battmgr_chg_policy_w62 *st, const struct battmgr_chg_inputs_w62 *in);
+
+bool
+redwood_adsp_batt_prop_write_allowed_w62(uint32_t prop)
+{
+	return prop == W62_BATT_PROP_CHG_CTRL_LIM ||
+	       prop == W62_BATT_PROP_CHARGE_CTRL_EN ||
+	       prop == W62_BATT_PROP_CHARGING_ENABLED ||
+	       prop == W62_BATT_PROP_SCREEN_IS_ON;
+}
+
+uint32_t
+redwood_adsp_stock_fcc_ma_w62(uint32_t battery_type, bool panel_dark, uint32_t level, uint32_t fcc_max_ma)
+{
+	/* Stock nx789j-stock.dts qcom,thermal-mitigation (40 entries = 2 battery types x 2 screen states x 10 levels) */
+	static const uint32_t fcc_2s_dark[10]   = { 10000u, 8000u, 6000u, 4000u, 3000u, 2000u, 1500u, 1000u, 500u, 300u };
+	static const uint32_t fcc_2s_bright[10] = {  8000u, 6000u, 5000u, 1000u, 1000u, 1000u,  800u,  500u, 500u, 300u };
+	static const uint32_t fcc_1s_dark[10]   = { 13000u, 12000u, 10000u, 8000u, 6000u, 5000u, 4000u, 2000u, 1500u, 1000u };
+	static const uint32_t fcc_1s_bright[10] = { 10000u, 8000u, 6000u, 5000u, 4000u, 3000u, 2000u, 1500u, 1000u, 800u };
+
+	if (level > 9u) {
+		level = 9u;
+	}
+	uint32_t fcc;
+	if (battery_type == 1u) {
+		fcc = panel_dark ? fcc_1s_dark[level] : fcc_1s_bright[level];
+	} else {
+		fcc = panel_dark ? fcc_2s_dark[level] : fcc_2s_bright[level];
+	}
+	uint32_t ceil_ma = (fcc_max_ma >= W62_FCC_MIN_MA && fcc_max_ma <= W62_FCC_MAX_MA) ?
+	    fcc_max_ma : W62_FCC_DEFAULT_2S_MAX_MA;
+	if (fcc > ceil_ma) {
+		fcc = ceil_ma;
+	}
+	if (fcc < W62_FCC_MIN_MA) {
+		fcc = W62_FCC_MIN_MA;
+	}
+	return fcc;
+}
+
+uint32_t
+redwood_adsp_eval_thermal_level_w62(uint32_t prev_level, int32_t raw_batt_dc, int32_t batt_health, bool panel_dark)
+{
+	/* Enter thresholds (0.1 C) for levels 1..9; L1 is 38.0 C dark / 36.0 C bright, 1.5 C clear hysteresis. */
+	static const int32_t enter_dc[10] = { 0, 380, 400, 410, 420, 430, 440, 450, 460, 470 };
+	static const int32_t clear_dc[10] = { 0, 365, 385, 395, 405, 415, 425, 435, 445, 455 };
+
+	if (prev_level > 9u) {
+		prev_level = 0u;
+	}
+	bool health_fault = (batt_health == 2 || batt_health == 4 || batt_health == 6 || batt_health == 13);
+	bool temp_valid = (raw_batt_dc > -2700 && raw_batt_dc < 1500);
+	int32_t l1_enter = panel_dark ? 380 : 360;
+	int32_t l1_clear = panel_dark ? 365 : 345;
+
+	uint32_t up = 0u;
+	if (health_fault || (temp_valid && (raw_batt_dc >= enter_dc[9] || raw_batt_dc < 50))) {
+		up = 9u;
+	} else if (temp_valid) {
+		for (uint32_t lv = 8u; lv >= 2u; lv--) {
+			if (raw_batt_dc >= enter_dc[lv]) {
+				up = lv;
+				break;
+			}
+		}
+		if (up == 0u && raw_batt_dc >= l1_enter) {
+			up = 1u;
+		}
+	}
+
+	uint32_t next = prev_level;
+	if (up > prev_level) {
+		next = up;
+	} else if (up < prev_level) {
+		if (!temp_valid && !health_fault) {
+			next = 0u;
+		} else {
+			while (next > up) {
+				bool ok_clear = false;
+				if (next == 9u) {
+					ok_clear = !health_fault && temp_valid && raw_batt_dc >= 80 && raw_batt_dc <= clear_dc[9];
+				} else if (next == 1u) {
+					ok_clear = raw_batt_dc <= l1_clear;
+				} else {
+					ok_clear = raw_batt_dc <= clear_dc[next];
+				}
+				if (!ok_clear) {
+					break;
+				}
+				next--;
+			}
+		}
+	}
+	return next;
+}
+
+void
+redwood_adsp_chg_policy_step_w62(struct battmgr_chg_policy_w62 *st, const struct battmgr_chg_inputs_w62 *in)
+{
+	if (st == NULL || in == NULL) {
+		return;
+	}
+	uint32_t floor_pct = in->bypass_floor;
+	if (floor_pct < W62_BYPASS_FLOOR_MIN) {
+		floor_pct = W62_BYPASS_FLOOR_MIN;
+	} else if (floor_pct > W62_BYPASS_FLOOR_MAX) {
+		floor_pct = W62_BYPASS_FLOOR_MAX;
+	}
+	int32_t floor_enter = (int32_t)floor_pct;
+	int32_t floor_exit = (floor_pct > W62_BYPASS_FLOOR_MIN) ?
+	    (int32_t)(floor_pct - W62_BYPASS_HYST_SOC) : (int32_t)(W62_BYPASS_FLOOR_MIN - W62_BYPASS_HYST_SOC);
+	bool prev_bypass = (st->bypass_active != 0u);
+	bool next_bypass = false;
+	uint32_t reason = W62_BYPASS_RSN_NONE;
+
+	/* 1. Thermal FCC & screen_is_on sync */
+	st->screen_on_want = in->panel_dark ? 0u : 1u;
+	st->thermal_level = redwood_adsp_eval_thermal_level_w62(st->thermal_level,
+	    in->raw_batt_dc, in->batt_health, in->panel_dark);
+	st->target_fcc_ma = redwood_adsp_stock_fcc_ma_w62(in->battery_type,
+	    in->panel_dark, st->thermal_level, in->fcc_max_ma);
+
+	/* 2. Charge health SOC limit (0 or 100 = disabled; 50..99 = enabled with 5% hysteresis) */
+	if (in->limit_soc >= W62_LIMIT_SOC_MIN && in->limit_soc < W62_LIMIT_SOC_MAX) {
+		st->limit_en_want = 1u;
+		st->limit_target_soc = in->limit_soc;
+		st->limit_delta_soc = W62_LIMIT_SOC_DELTA;
+	} else {
+		st->limit_en_want = 0u;
+		st->limit_target_soc = W62_LIMIT_SOC_MAX;
+		st->limit_delta_soc = W62_LIMIT_SOC_DELTA;
+	}
+
+	/* 3. RedMagic Bypass Charging (Charge Separation) fail-closed state machine */
+	if (in->bypass_mode == W62_BYPASS_MODE_OFF) {
+		st->heavy_streak = 0u;
+		st->light_streak = 0u;
+		next_bypass = false;
+		reason = W62_BYPASS_RSN_NONE;
+	} else if (!in->usb_online) {
+		st->heavy_streak = 0u;
+		st->light_streak = 0u;
+		next_bypass = false;
+		reason = W62_BYPASS_RSN_UNPLUGGED;
+	} else if (in->soc_pct < 0 || (!prev_bypass && in->soc_pct < floor_enter) ||
+	    (prev_bypass && in->soc_pct <= floor_exit)) {
+		/* Fail-closed SOC floor guard: NEVER starve battery below floor */
+		st->heavy_streak = 0u;
+		st->light_streak = 0u;
+		next_bypass = false;
+		reason = W62_BYPASS_RSN_LOW_SOC;
+	} else if (in->bypass_mode == W62_BYPASS_MODE_MANUAL) {
+		st->heavy_streak = 0u;
+		st->light_streak = 0u;
+		next_bypass = true;
+		reason = W62_BYPASS_RSN_MANUAL;
+	} else {
+		/* W62_BYPASS_MODE_AUTO_GAME: auto-engage only on >=10W/HV/1A adapter while bright & gaming/warm */
+		bool high_pwr = (in->usb_max_mw >= 10000LL) || (in->usb_vbus_mv >= 7000) || (in->usb_icl_ma >= 1000);
+		bool soc_valid = (in->soc_temp_dc > -2700 && in->soc_temp_dc < 1500);
+		bool batt_valid = (in->raw_batt_dc > -2700 && in->raw_batt_dc < 1500);
+		bool heavy = (in->gpu_busy_pct >= 35u) ||
+		    (soc_valid && in->soc_temp_dc >= 620) ||
+		    (batt_valid && in->raw_batt_dc >= 380);
+		bool light = (in->gpu_busy_pct < 15u) &&
+		    (!soc_valid || in->soc_temp_dc <= 550) &&
+		    (!batt_valid || in->raw_batt_dc <= 355);
+
+		if (in->panel_dark) {
+			/* Screen off -> immediately resume full-speed charging */
+			st->heavy_streak = 0u;
+			st->light_streak = 0u;
+			next_bypass = false;
+			reason = W62_BYPASS_RSN_DARK;
+		} else if (!high_pwr) {
+			/* Avoid draining battery on weak 5V/500mA PC USB port in auto mode */
+			st->heavy_streak = 0u;
+			st->light_streak = 0u;
+			next_bypass = false;
+			reason = W62_BYPASS_RSN_LOW_PWR;
+		} else if (prev_bypass) {
+			st->heavy_streak = W62_BYPASS_ENTER_STREAK;
+			if (light) {
+				if (st->light_streak < W62_BYPASS_EXIT_STREAK) {
+					st->light_streak++;
+				}
+			} else {
+				st->light_streak = 0u;
+			}
+			if (st->light_streak >= W62_BYPASS_EXIT_STREAK) {
+				st->heavy_streak = 0u;
+				next_bypass = false;
+				reason = W62_BYPASS_RSN_IDLE;
+			} else {
+				next_bypass = true;
+				reason = W62_BYPASS_RSN_AUTO_GAME;
+			}
+		} else {
+			st->light_streak = 0u;
+			if (heavy) {
+				if (st->heavy_streak < W62_BYPASS_ENTER_STREAK) {
+					st->heavy_streak++;
+				}
+			} else {
+				st->heavy_streak = 0u;
+			}
+			if (st->heavy_streak >= W62_BYPASS_ENTER_STREAK) {
+				next_bypass = true;
+				reason = W62_BYPASS_RSN_AUTO_GAME;
+			} else {
+				next_bypass = false;
+				reason = W62_BYPASS_RSN_IDLE;
+			}
+		}
+	}
+
+	if (next_bypass && !prev_bypass) {
+		st->bypass_entries++;
+	} else if (!next_bypass && prev_bypass) {
+		st->bypass_exits++;
+	}
+	st->bypass_active = next_bypass ? 1u : 0u;
+	st->bypass_reason = reason;
+}
+
 #ifndef HAKIOS_ADSP_LINK_HOST_TEST
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -3991,19 +4305,29 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATTMGR_REQUEST         1
 #define BATTMGR_NOTICE          2
 #define BATTMGR_BATTERY_GET     0x30
+#define BATTMGR_BATTERY_SET     0x31
 #define BATTMGR_USB_GET         0x32
+#define BATTMGR_CHARGE_CTRL_SET 0x48
 #define BATT_STATUS             0               /* Linux's POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
 #define BATT_HEALTH             1
 #define BATT_PRESENT            2
 #define BATT_CAPACITY           4
 #define BATT_VOLT_NOW           7
 #define BATT_CURR_NOW           9
+#define BATT_CHG_CTRL_LIM       10              /* stock NX789J: thermal FCC cap, uA */
+#define BATT_CHG_CTRL_LIM_MAX   11              /* stock NX789J: max FCC cap, uA (10000000 for 2S) */
 #define BATT_TEMP               13              /* hundredths of a degree: 3900 when Android says 39.0 */
 #define BATT_CHG_COUNTER        15              /* the charge in the battery now, uAh */
 #define BATT_CYCLE_COUNT        16
 #define BATT_CHG_FULL_DESIGN    17              /* 5000000 uAh */
 #define BATT_CHG_FULL           18              /* the full charge as the fuel gauge has learnt it, uAh */
+#define BATT_CHARGE_CONTROL_EN  24              /* stock NX789J: 0/1 charge SOC cap enable */
+#define BATT_BATTERY_TYPE       29              /* stock NX789J: 1=1S, 2=2S dual-cell */
+#define BATT_CHARGING_ENABLED   30              /* stock NX789J: 0=bypass(FCC=0,VSYS from VBUS), 0xffffffff=normal */
 #define BATT_TYPEC_CC_ORIENT    31              /* stock NX789J qti_battery_charger.ko: 0=open, 1=CC1, 2=CC2 */
+#define BATT_SMB139X_STATE      33              /* stock NX789J: dual SMB1393 charge-pump active state */
+#define BATT_CHARGE_MODE        36              /* stock NX789J: fast-charge mode */
+#define BATT_SCREEN_IS_ON       37              /* stock NX789J: 0=dark, 1=bright for ADSP PPS thermal profile */
 #define USB_ONLINE              0
 #define USB_VOLT_NOW            1               /* uV */
 #define USB_VOLT_MAX            2               /* uV, negotiated max adapter voltage */
@@ -4016,6 +4340,7 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define USB_REAL_TYPE           11              /* real fast-charge protocol (SDP/DCP/CDP/C/PD/PD_DRP/PD_PPS/HVDCP*) */
 #define USB_TYPEC_COMPLIANT     12              /* 0=legacy, 1=USB Type-C compliant */
 #define USB_SCOPE               13              /* 0=unknown, 1=system/sink, 2=device/source */
+#define USB_SUSPEND             14              /* stock NX789J: 0=VBUS active, 1=USB input suspended */
 #define BATTMGR_USB_SET         0x33            /* qti_battery_charger.c BC_USB_STATUS_SET: write_property_id(usb, prop, value) */
 #define BATTMGR_SECONDS         10
 #define MCA_READ                1
@@ -4075,6 +4400,8 @@ redwood_adsp_pmic_glink_set_usbc_rx(redwood_adsp_pmic_rx_t cb)
  *   - BATTMGR_CHGR_MS:      500 ms bright / 15000 ms dark read-only SPMI PMIH010X CHGR observer check
  */
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+extern int  hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
+extern uint32_t hakios_dada_cpu_gpu_busy_pct(void) __attribute__((weak));
 
 #define BATTMGR_IDLE_MS         5000u
 #define BATTMGR_DARK_IDLE_MS    30000u
@@ -4142,6 +4469,7 @@ static struct {
 	uint32_t opcode, property, value, result, length, seq;
 	bool wanted;
 	volatile bool runs;
+	bool stopping;
 	/* Event-driven wake & read-only thermal/charger telemetry (protected by battmgr_lock) */
 	bool notified;
 	uint32_t wakes, chgr_wakes, vendor_suppressed;
@@ -4151,6 +4479,13 @@ static struct {
 	int32_t chgr_state;
 	uint32_t event_driven;
 	int32_t batt_health;
+	/* Wave-62 NX789J stock charger control & bypass state (protected by battmgr_lock) */
+	uint32_t ctrl_bypass_mode;      /* 0=off, 1=manual, 2=auto_game */
+	uint32_t ctrl_bypass_floor;     /* 15..95 % */
+	uint32_t ctrl_limit_soc;        /* 0=off, 50..100 */
+	uint32_t ctrl_thermal_en;       /* 1=stock 2S 20-tier FCC + screen_is_on sync */
+	bool     ctrl_dirty;
+	struct hakios_chg_ctrl_telem ctrl_telem;
 	/* Strictly read-only SPMI observer channel for PMIH010X CHGR (never writes) */
 	bool chgr_probed, chgr_found;
 	uint16_t chgr_apid;
@@ -4158,7 +4493,102 @@ static struct {
 } battmgr = {
 	.raw_batt_deci_c = -2730,
 	.chgr_state = -1,
+	.ctrl_bypass_mode = HAKIOS_CHG_BYPASS_AUTO_GAME,
+	.ctrl_bypass_floor = W62_BYPASS_FLOOR_DEFAULT,
+	.ctrl_limit_soc = 0u,
+	.ctrl_thermal_en = 1u,
+	.ctrl_telem = {
+		.bypass_mode = HAKIOS_CHG_BYPASS_AUTO_GAME,
+		.bypass_floor = W62_BYPASS_FLOOR_DEFAULT,
+		.thermal_ctrl_en = 1u,
+		.usb_suspend = -1,
+	},
 };
+
+void
+hakios_chg_ctrl_telemetry(struct hakios_chg_ctrl_telem *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	lck_mtx_lock(&battmgr_lock);
+	*out = battmgr.ctrl_telem;
+	out->bypass_mode = battmgr.ctrl_bypass_mode;
+	out->bypass_floor = battmgr.ctrl_bypass_floor;
+	out->limit_soc = battmgr.ctrl_limit_soc;
+	out->thermal_ctrl_en = battmgr.ctrl_thermal_en;
+	lck_mtx_unlock(&battmgr_lock);
+}
+
+bool
+hakios_chg_ctrl_bypass_active(void)
+{
+	return __atomic_load_n(&battmgr.ctrl_telem.bypass_active, __ATOMIC_ACQUIRE) != 0u;
+}
+
+static void
+battmgr_wake_for_ctrl_locked(void)
+{
+	battmgr.ctrl_dirty = true;
+	battmgr.notified = true;
+	thread_wakeup((event_t)&battmgr.notified);
+}
+
+int
+hakios_chg_ctrl_set_bypass_mode(uint32_t mode)
+{
+	if (mode > HAKIOS_CHG_BYPASS_AUTO_GAME) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&battmgr_lock);
+	battmgr.ctrl_bypass_mode = mode;
+	battmgr.ctrl_telem.bypass_mode = mode;
+	battmgr_wake_for_ctrl_locked();
+	lck_mtx_unlock(&battmgr_lock);
+	return 0;
+}
+
+int
+hakios_chg_ctrl_set_bypass_floor(uint32_t floor_pct)
+{
+	if (floor_pct < W62_BYPASS_FLOOR_MIN || floor_pct > W62_BYPASS_FLOOR_MAX) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&battmgr_lock);
+	battmgr.ctrl_bypass_floor = floor_pct;
+	battmgr.ctrl_telem.bypass_floor = floor_pct;
+	battmgr_wake_for_ctrl_locked();
+	lck_mtx_unlock(&battmgr_lock);
+	return 0;
+}
+
+int
+hakios_chg_ctrl_set_limit_soc(uint32_t limit_soc)
+{
+	if (limit_soc != 0u && (limit_soc < W62_LIMIT_SOC_MIN || limit_soc > W62_LIMIT_SOC_MAX)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&battmgr_lock);
+	battmgr.ctrl_limit_soc = (limit_soc == W62_LIMIT_SOC_MAX) ? 0u : limit_soc;
+	battmgr.ctrl_telem.limit_soc = battmgr.ctrl_limit_soc;
+	battmgr_wake_for_ctrl_locked();
+	lck_mtx_unlock(&battmgr_lock);
+	return 0;
+}
+
+int
+hakios_chg_ctrl_set_thermal_ctrl(uint32_t en)
+{
+	if (en > 1u) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&battmgr_lock);
+	battmgr.ctrl_thermal_en = en;
+	battmgr.ctrl_telem.thermal_ctrl_en = en;
+	battmgr_wake_for_ctrl_locked();
+	lck_mtx_unlock(&battmgr_lock);
+	return 0;
+}
 
 void
 hakios_battmgr_telemetry(struct hakios_battmgr_telem *out)
@@ -4621,6 +5051,90 @@ battmgr_input_limit(uint32_t usb_icl, uint32_t usb_volt, bool online)
 	}
 }
 
+/*
+ * Wave-62 strictly whitelisted SM8750/NX789J BATTMGR_BATTERY_SET (0x31) writer.
+ * Runs exclusively on battmgr_thread; NEVER touches USB_SET, ship_mode, or SPMI.
+ */
+static bool
+battmgr_battery_set_w62(uint32_t property, uint32_t value, bool allow_stopping)
+{
+	if (!hakios_soc_is_sm8750() || !redwood_adsp_batt_prop_write_allowed_w62(property)) {
+		return false;
+	}
+	if (!glink.up || !glink.channel[CHANNEL_PMIC].open) {
+		return false;
+	}
+	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, BATTMGR_BATTERY_SET, { 0u, property, value } };
+	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+	uint64_t due = 0;
+
+	if (glink_send(&glink, &glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
+		return false;
+	}
+	clock_interval_to_deadline(allow_stopping ? 300u : 1000u, NSEC_PER_MSEC, &due);
+	lck_mtx_lock(&battmgr_lock);
+	while ((battmgr.wanted || (allow_stopping && battmgr.stopping)) && glink.up) {
+		uint32_t cur = os_atomic_load(&battmgr.answers, acquire);
+		if (cur != before) {
+			before = cur;
+			if (battmgr.opcode != BATTMGR_BATTERY_SET || battmgr.property != property ||
+			    battmgr.length < sizeof(struct battmgr_message)) {
+				continue;
+			}
+			bool ok = (battmgr.result == 0u);
+			lck_mtx_unlock(&battmgr_lock);
+			return ok;
+		}
+		if (mach_absolute_time() >= due) {
+			break;
+		}
+		(void)lck_mtx_sleep_deadline(&battmgr_lock, LCK_SLEEP_DEFAULT,
+		    (event_t)&battmgr.answers, THREAD_UNINT, due);
+	}
+	lck_mtx_unlock(&battmgr_lock);
+	return false;
+}
+
+/*
+ * Wave-62 stock NX789J BATTMGR_CHARGE_CTRL_SET (opcode 0x48, 24 B req -> 16 B resp with ret_code in words[0]).
+ */
+static bool
+battmgr_charge_ctrl_set_w62(uint32_t enable, uint32_t target_soc, uint32_t delta_soc)
+{
+	if (!hakios_soc_is_sm8750() || !glink.up || !glink.channel[CHANNEL_PMIC].open) {
+		return false;
+	}
+	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, BATTMGR_CHARGE_CTRL_SET,
+		{ enable ? 1u : 0u, target_soc, delta_soc } };
+	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+	uint64_t due = 0;
+
+	if (glink_send(&glink, &glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
+		return false;
+	}
+	clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &due);
+	lck_mtx_lock(&battmgr_lock);
+	while (battmgr.wanted && glink.up) {
+		uint32_t cur = os_atomic_load(&battmgr.answers, acquire);
+		if (cur != before) {
+			before = cur;
+			if (battmgr.opcode != BATTMGR_CHARGE_CTRL_SET || battmgr.length < 16u) {
+				continue;
+			}
+			bool ok = (battmgr.property == 0u);     /* 16 B response: words[0] is ret_code */
+			lck_mtx_unlock(&battmgr_lock);
+			return ok;
+		}
+		if (mach_absolute_time() >= due) {
+			break;
+		}
+		(void)lck_mtx_sleep_deadline(&battmgr_lock, LCK_SLEEP_DEFAULT,
+		    (event_t)&battmgr.answers, THREAD_UNINT, due);
+	}
+	lck_mtx_unlock(&battmgr_lock);
+	return false;
+}
+
 static void
 battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -4786,6 +5300,19 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		bool woken = false, battmgr_soon = false;
 		int32_t prev_ext = -1, prev_status = -1;
 		uint32_t prev_real_type = 0, prev_vmax = 0, prev_cmax = 0;
+		struct battmgr_chg_policy_w62 w62_pol;
+		bzero(&w62_pol, sizeof(w62_pol));
+		bool w62_hw_bypass_written = false, w62_hw_bypass_val = false;
+		bool w62_hw_screen_written = false, w62_hw_screen_val = false;
+		bool w62_hw_fcc_written = false;
+		uint32_t w62_hw_fcc_ma = 0u;
+		bool w62_hw_limit_written = false, w62_hw_limit_en = false;
+		uint32_t w62_hw_limit_soc = 0u;
+		uint32_t w62_fcc_max_ma = W62_FCC_DEFAULT_2S_MAX_MA;
+		uint32_t w62_fcc_live_ma = 0u, w62_smb139x = 0u, w62_chg_mode = 0u, w62_batt_type = 2u;
+		int32_t  w62_usb_susp = -1;
+		uint32_t w62_wr_ok = 0u, w62_wr_err = 0u;
+		bool     w62_probed_static = false;
 	for (unsigned round = 0; !xiaomi_mca && battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		struct redwood_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
@@ -4800,8 +5327,18 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		static uint32_t cached_usb_icl, cached_usb_adap_type, cached_usb_real_type;
 		static int32_t cached_usb_temp = -2730, cached_usb_typec_compliant = -1, cached_usb_scope = -1;
 		static int32_t cached_typec_cc_orient = -1, cached_batt_health = 0;
+		bool ctrl_dirty = false;
+		uint32_t cfg_bypass_mode, cfg_bypass_floor, cfg_limit_soc, cfg_thermal_en;
+		lck_mtx_lock(&battmgr_lock);
+		ctrl_dirty = battmgr.ctrl_dirty;
+		battmgr.ctrl_dirty = false;
+		cfg_bypass_mode = battmgr.ctrl_bypass_mode;
+		cfg_bypass_floor = battmgr.ctrl_bypass_floor;
+		cfg_limit_soc = battmgr.ctrl_limit_soc;
+		cfg_thermal_en = battmgr.ctrl_thermal_en;
+		lck_mtx_unlock(&battmgr_lock);
 		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
-		bool full_poll = battmgr_should_full_poll(round, panel_dark, woken, battmgr_soon);
+		bool full_poll = battmgr_should_full_poll(round, panel_dark, woken || ctrl_dirty, battmgr_soon);
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_PRESENT, &present) &&
@@ -4897,10 +5434,185 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				typec_cc_orient = cached_typec_cc_orient;
 			}
 			/* Record uncapped raw battery temp (0.1 C) & read-only BATT_HEALTH telemetry */
+			int32_t raw_batt_dc = ((int32_t)temp >= 0 ? ((int32_t)temp + 5) : ((int32_t)temp - 5)) / 10;
 			lck_mtx_lock(&battmgr_lock);
-			battmgr.raw_batt_deci_c = ((int32_t)temp >= 0 ? ((int32_t)temp + 5) : ((int32_t)temp - 5)) / 10;
+			battmgr.raw_batt_deci_c = raw_batt_dc;
 			battmgr.batt_health = batt_health;
 			lck_mtx_unlock(&battmgr_lock);
+
+			/*
+			 * Wave-62 NX789J stock PD/PPS thermal FCC, screen_is_on sync, charge health cap,
+			 * and RedMagic bypass charging (only on SM8750; zero writes when state unchanged).
+			 */
+			if (hakios_soc_is_sm8750()) {
+				bool did_write = false;
+				if (!w62_probed_static) {
+					w62_probed_static = true;
+					if (battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM_MAX, &opt_val) &&
+					    opt_val >= W62_FCC_MIN_MA * 1000u && opt_val <= W62_FCC_MAX_MA * 1000u) {
+						w62_fcc_max_ma = opt_val / 1000u;
+					}
+					if (battmgr_get(BATTMGR_BATTERY_GET, BATT_BATTERY_TYPE, &opt_val) && opt_val != 0u) {
+						w62_batt_type = opt_val;
+					}
+					if (battmgr_get(BATTMGR_BATTERY_GET, BATT_CHARGE_MODE, &opt_val)) {
+						w62_chg_mode = opt_val;
+					}
+				}
+				if (full_poll || ctrl_dirty) {
+					if (battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM, &opt_val)) {
+						w62_fcc_live_ma = opt_val / 1000u;
+					}
+					if (battmgr_get(BATTMGR_BATTERY_GET, BATT_SMB139X_STATE, &opt_val)) {
+						w62_smb139x = opt_val;
+					}
+					if (battmgr_get(BATTMGR_USB_GET, USB_SUSPEND, &opt_val)) {
+						w62_usb_susp = (int32_t)opt_val;
+					}
+				}
+				/* Force hardware re-sync on fresh USB attach */
+				if (ext_now && prev_ext == 0) {
+					w62_hw_fcc_written = false;
+					w62_hw_bypass_written = false;
+					w62_hw_screen_written = false;
+				}
+				struct battmgr_chg_inputs_w62 cin;
+				bzero(&cin, sizeof(cin));
+				cin.bypass_mode = cfg_bypass_mode;
+				cin.bypass_floor = cfg_bypass_floor;
+				cin.limit_soc = cfg_limit_soc;
+				cin.thermal_ctrl_en = cfg_thermal_en;
+				cin.usb_online = ext_now;
+				cin.usb_max_mw = ext_now ? (((int64_t)(usb_volt_max / 1000u) * (int64_t)(usb_curr_max / 1000u)) / 1000LL) : 0LL;
+				cin.usb_vbus_mv = ext_now ? (int32_t)(usb_volt / 1000u) : 0;
+				cin.usb_icl_ma = ext_now ? (int32_t)(usb_icl / 1000u) : 0;
+				cin.soc_pct = (int32_t)((capacity + 50u) / 100u);
+				cin.panel_dark = panel_dark;
+				cin.raw_batt_dc = raw_batt_dc;
+				cin.batt_health = batt_health;
+				cin.soc_temp_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? hakios_dada_cpu_soc_temp_dc() : -2730;
+				cin.gpu_busy_pct = (hakios_dada_cpu_gpu_busy_pct != NULL) ? hakios_dada_cpu_gpu_busy_pct() : 0u;
+				cin.fcc_max_ma = w62_fcc_max_ma;
+				cin.battery_type = w62_batt_type;
+				redwood_adsp_chg_policy_step_w62(&w62_pol, &cin);
+
+				/* A. Sync screen_is_on (prop 37) to ADSP when changed */
+				bool scr_want = (w62_pol.screen_on_want != 0u);
+				if (!w62_hw_screen_written || w62_hw_screen_val != scr_want) {
+					if (battmgr_battery_set_w62(BATT_SCREEN_IS_ON, scr_want ? 1u : 0u, false)) {
+						w62_hw_screen_written = true;
+						w62_hw_screen_val = scr_want;
+						w62_wr_ok++;
+						did_write = true;
+					} else {
+						w62_wr_err++;
+					}
+				}
+
+				/* B. Apply RedMagic Bypass Charging (prop 30: 0=bypass, 0xffffffff=normal) */
+				bool bypass_want = (w62_pol.bypass_active != 0u);
+				if ((!w62_hw_bypass_written && bypass_want) ||
+				    (w62_hw_bypass_written && w62_hw_bypass_val != bypass_want)) {
+					uint32_t en_word = bypass_want ? 0u : 0xffffffffu;
+					if (battmgr_battery_set_w62(BATT_CHARGING_ENABLED, en_word, false)) {
+						w62_hw_bypass_written = true;
+						w62_hw_bypass_val = bypass_want;
+						w62_wr_ok++;
+						did_write = true;
+						if (!bypass_want) {
+							/* Force immediate thermal FCC restore after exiting bypass */
+							w62_hw_fcc_written = false;
+						}
+						tell("adsp: battmgr: bypass charging %s (mode=%u rsn=%u soc=%d%% vbus=%dmV icl=%dmA)\n",
+						    bypass_want ? "ENGAGED" : "RELEASED",
+						    cfg_bypass_mode, w62_pol.bypass_reason, cin.soc_pct,
+						    cin.usb_vbus_mv, cin.usb_icl_ma);
+					} else {
+						w62_wr_err++;
+						/* Fail-closed: reflect actual HW state if engage failed */
+						w62_pol.bypass_active = (w62_hw_bypass_written && w62_hw_bypass_val) ? 1u : 0u;
+					}
+				} else if (w62_hw_bypass_written) {
+					w62_pol.bypass_active = w62_hw_bypass_val ? 1u : 0u;
+				}
+
+				/* C. Apply stock NX789J thermal FCC cap (prop 10) ONLY while NOT in bypass */
+				if (ext_now && w62_pol.bypass_active == 0u) {
+					if (cfg_thermal_en != 0u) {
+						if (!w62_hw_fcc_written || w62_hw_fcc_ma != w62_pol.target_fcc_ma) {
+							if (battmgr_battery_set_w62(BATT_CHG_CTRL_LIM, w62_pol.target_fcc_ma * 1000u, false)) {
+								w62_hw_fcc_written = true;
+								w62_hw_fcc_ma = w62_pol.target_fcc_ma;
+								w62_wr_ok++;
+								did_write = true;
+							} else {
+								w62_wr_err++;
+							}
+						}
+					} else if (w62_hw_fcc_written) {
+						/* User disabled thermal_ctrl: restore stock max FCC once */
+						if (battmgr_battery_set_w62(BATT_CHG_CTRL_LIM, w62_fcc_max_ma * 1000u, false)) {
+							w62_hw_fcc_written = false;
+							w62_hw_fcc_ma = w62_fcc_max_ma;
+							w62_wr_ok++;
+							did_write = true;
+						} else {
+							w62_wr_err++;
+						}
+					}
+				}
+
+				/* D. Apply optional charge health SOC limit (opcode 0x48 + prop 24) */
+				bool lim_want = (w62_pol.limit_en_want != 0u);
+				if ((!w62_hw_limit_written && lim_want) ||
+				    (w62_hw_limit_written && (w62_hw_limit_en != lim_want ||
+				    (lim_want && w62_hw_limit_soc != w62_pol.limit_target_soc)))) {
+					bool ok_lim = true;
+					if (lim_want) {
+						ok_lim = battmgr_charge_ctrl_set_w62(1u, w62_pol.limit_target_soc, w62_pol.limit_delta_soc) &&
+						    battmgr_battery_set_w62(BATT_CHARGE_CONTROL_EN, 1u, false);
+					} else {
+						ok_lim = battmgr_battery_set_w62(BATT_CHARGE_CONTROL_EN, 0u, false);
+					}
+					if (ok_lim) {
+						w62_hw_limit_written = true;
+						w62_hw_limit_en = lim_want;
+						w62_hw_limit_soc = w62_pol.limit_target_soc;
+						w62_wr_ok++;
+						did_write = true;
+					} else {
+						w62_wr_err++;
+					}
+				}
+
+				/* Read back live FCC, status & USB_SUSPEND right after any control write */
+				if (did_write) {
+					if (battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM, &opt_val)) {
+						w62_fcc_live_ma = opt_val / 1000u;
+					}
+					if (battmgr_get(BATTMGR_USB_GET, USB_SUSPEND, &opt_val)) {
+						w62_usb_susp = (int32_t)opt_val;
+					}
+					(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status);
+				}
+				lck_mtx_lock(&battmgr_lock);
+				battmgr.ctrl_telem.bypass_active = w62_pol.bypass_active;
+				battmgr.ctrl_telem.bypass_reason = w62_pol.bypass_reason;
+				battmgr.ctrl_telem.thermal_level = w62_pol.thermal_level;
+				battmgr.ctrl_telem.fcc_target_ma = w62_pol.target_fcc_ma;
+				battmgr.ctrl_telem.fcc_live_ma = w62_fcc_live_ma;
+				battmgr.ctrl_telem.fcc_max_ma = w62_fcc_max_ma;
+				battmgr.ctrl_telem.smb139x_state = w62_smb139x;
+				battmgr.ctrl_telem.charge_mode = w62_chg_mode;
+				battmgr.ctrl_telem.usb_suspend = w62_usb_susp;
+				battmgr.ctrl_telem.screen_is_on = w62_hw_screen_val ? 1u : 0u;
+				battmgr.ctrl_telem.battery_type = w62_batt_type;
+				battmgr.ctrl_telem.writes_ok = w62_wr_ok;
+				battmgr.ctrl_telem.writes_err = w62_wr_err;
+				battmgr.ctrl_telem.bypass_entries = w62_pol.bypass_entries;
+				battmgr.ctrl_telem.bypass_exits = w62_pol.bypass_exits;
+				lck_mtx_unlock(&battmgr_lock);
+			}
 
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;
@@ -4963,6 +5675,22 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 		woken = battmgr_wait(battmgr_poll_interval_ms(good, battmgr_soon, woken, panel_dark));
 	}
+		/*
+		 * Wave-62 fail-closed shutdown/reboot restore: NEVER leave the phone with
+		 * BATT_CHARGING_ENABLED=0 (bypass) when leaving XNU for reboot/Android/UEFI.
+		 */
+		if (hakios_soc_is_sm8750() && !xiaomi_mca && glink.up && glink.channel[CHANNEL_PMIC].open) {
+			if (w62_hw_bypass_written && w62_hw_bypass_val) {
+				bool ok_r = battmgr_battery_set_w62(BATT_CHARGING_ENABLED, 0xffffffffu, true);
+				tell("adsp: battmgr: shutdown bypass restore -> %s\n", ok_r ? "OK" : "ERR");
+			}
+			if (w62_hw_fcc_written) {
+				(void)battmgr_battery_set_w62(BATT_CHG_CTRL_LIM, w62_fcc_max_ma * 1000u, true);
+			}
+			lck_mtx_lock(&battmgr_lock);
+			battmgr.ctrl_telem.bypass_active = 0u;
+			lck_mtx_unlock(&battmgr_lock);
+		}
 	}
 	battmgr.runs = false;
 	thread_terminate(current_thread());
@@ -4984,6 +5712,7 @@ battmgr_start(void)
 		tell("adsp: battmgr: not with battery=1: the battery is asked about the loader's way\n");
 		return;
 	}
+	battmgr.stopping = false;
 	battmgr.wanted = true;
 	if (kernel_thread_start(battmgr_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -4994,12 +5723,16 @@ static void
 battmgr_stop(void)
 {
 	lck_mtx_lock(&battmgr_lock);
+	battmgr.stopping = true;
 	battmgr.wanted = false;
 	thread_wakeup((event_t)&battmgr.notified);
 	lck_mtx_unlock(&battmgr_lock);
 	for (unsigned ms = 0; ms < 2000 && battmgr.runs; ms++) {
 		sleep_ms(1);
 	}
+	lck_mtx_lock(&battmgr_lock);
+	battmgr.stopping = false;
+	lck_mtx_unlock(&battmgr_lock);
 }
 
 /* ---- the link's thread ----------------------------------------------------------------------------- */

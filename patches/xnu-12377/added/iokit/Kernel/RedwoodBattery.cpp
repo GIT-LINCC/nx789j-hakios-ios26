@@ -54,6 +54,7 @@ struct redwood_battery_state {
 extern "C" void RedwoodBatteryReport(const void * state, unsigned size);
 extern "C" bool RedwoodBatteryStart(void);
 extern "C" bool hakios_dada_panel_is_off(void) __attribute__((weak));
+extern "C" bool redwood_battery_bypass_active(void) __attribute__((weak));
 
 /* ---- Pure v23 RedwoodBattery dark-idle notify throttle (host-testable, FP_ARITH=0) ---- */
 #define REDWOOD_BATT_DARK_NOTIFY_MIN_MS     60000ULL
@@ -181,7 +182,7 @@ private:
 	void number64(const char * key, long long value);
 	void flag(const char * key, bool value);
 	void object(const char * key, OSObject * value);
-	void dicts(int32_t cycles, long long chg_mv, long long chg_ma, long long vac_limit_mv);
+	void dicts(int32_t cycles, long long chg_mv, long long chg_ma, long long vac_limit_mv, bool bypass_active);
 	struct redwood_battery_notify_state notify_state;
 	struct redwood_battery_adapter_notify_state adapter_notify_state;
 };
@@ -323,11 +324,11 @@ adapter_description(int usb_type)
 }
 
 void
-RedwoodBattery::dicts(int32_t cycles, long long chg_mv, long long chg_ma, long long vac_limit_mv)
+RedwoodBattery::dicts(int32_t cycles, long long chg_mv, long long chg_ma, long long vac_limit_mv, bool bypass_active)
 {
 	OSDictionary * battData = OSDictionary::withCapacity(4);
 	OSDictionary * lifetime = OSDictionary::withCapacity(3);
-	OSDictionary * chargerData = OSDictionary::withCapacity(4);
+	OSDictionary * chargerData = OSDictionary::withCapacity(5);
 	if (battData != NULL && lifetime != NULL && chargerData != NULL) {
 		if (cycles > 0) {
 			dict_set_u32(battData, "CycleCount", (long long) cycles);
@@ -336,6 +337,7 @@ RedwoodBattery::dicts(int32_t cycles, long long chg_mv, long long chg_ma, long l
 		dict_set_u32(chargerData, "ChargingVoltage", chg_mv > 0 ? chg_mv : 0LL);
 		dict_set_u32(chargerData, "ChargingCurrent", chg_ma > 0 ? chg_ma : 0LL);
 		dict_set_u32(chargerData, "VacVoltageLimit", vac_limit_mv > 0 ? vac_limit_mv : 0LL);
+		chargerData->setObject("BypassCharging", bypass_active ? kOSBooleanTrue : kOSBooleanFalse);
 		object("BatteryData", battData);
 		object("ChargerData", chargerData);
 	}
@@ -347,7 +349,7 @@ RedwoodBattery::dicts(int32_t cycles, long long chg_mv, long long chg_ma, long l
 void
 RedwoodBattery::placeholders(void)
 {
-	dicts(0, 0LL, 0LL, 0LL);
+	dicts(0, 0LL, 0LL, 0LL, false);
 }
 
 struct redwood_adapter_rating {
@@ -505,14 +507,17 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
 	    (int32_t) redwood_clamp_ll((long long) b->cycles, 0LL, REDWOOD_BATT_MAX_CYCLES) : 0;
 
 	compute_adapter_rating(b, &ar);
-	bool charging = ar.external_connected && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
-	bool fully_charged = ar.external_connected && (b->status == 4 || percent == 100);    /* POWER_SUPPLY_STATUS_FULL */
+	bool bypass_active = ar.external_connected &&
+	    (redwood_battery_bypass_active != NULL && redwood_battery_bypass_active());
+	bool charging = ar.external_connected && !bypass_active && b->status == 1; /* POWER_SUPPLY_STATUS_CHARGING */
+	bool fully_charged = ar.external_connected && (b->status == 4 || percent == 100); /* POWER_SUPPLY_STATUS_FULL */
 
 	setBatteryInstalled(b->present != 0);
 	setExternalConnected(ar.external_connected);
 	setExternalChargeCapable(ar.charge_capable);
 	setIsCharging(charging);
 	flag("FullyCharged", fully_charged);
+	flag("BypassCharging", bypass_active);
 	flag("AppleRawExternalConnected", ar.external_connected);
 	setCurrentCapacity((unsigned) percent);
 	setMaxCapacity(100);
@@ -545,7 +550,8 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
 	dicts(clamped_cycles,
 	    ar.external_connected ? ar.live_mv : 0LL,
 	    ar.external_connected ? ar.live_ma : 0LL,
-	    ar.external_connected ? ar.rated_mv : 0LL);
+	    ar.external_connected ? ar.rated_mv : 0LL,
+	    bypass_active);
 
 	if (ar.external_connected) {
 		OSDictionary * adapter = OSDictionary::withCapacity(16);

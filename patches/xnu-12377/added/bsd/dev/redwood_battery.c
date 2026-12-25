@@ -246,10 +246,22 @@ rw_batt_is_high_power_charge_w58(int online, int vbus_mv, int curr_ma)
 }
 /* REDWOOD_BATTERY_SANITIZE_PURE_END */
 
-/* Read-only helper for redwood_rm_fan.c: distinguishes true fast-charge from 5V/500mA trickle. */
+/* Read-only helper for redwood_rm_fan.c & RedwoodBattery.cpp: distinguishes true fast-charge from 5V/500mA trickle & bypass. */
+bool redwood_battery_bypass_active(void);
+bool redwood_battery_is_high_power_charging(void);
+
+bool
+redwood_battery_bypass_active(void)
+{
+	return hakios_chg_ctrl_bypass_active();
+}
+
 bool
 redwood_battery_is_high_power_charging(void)
 {
+	if (hakios_chg_ctrl_bypass_active()) {
+		return false;   /* Bypass supplies VSYS directly: battery is NOT fast-charging */
+	}
 	return rw_batt_is_high_power_charge_w58(usbc_online, usbc_vbus_mv, usbc_curr_ma);
 }
 
@@ -414,6 +426,145 @@ sysctl_nx789j_usbc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_usbc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_usbc_stats, "A", "NX789J USB-C fast-charge protocol and power telemetry (read-only)");
+
+static const char *
+chg_bypass_mode_name(uint32_t mode)
+{
+	switch (mode) {
+	case HAKIOS_CHG_BYPASS_OFF:       return "off";
+	case HAKIOS_CHG_BYPASS_MANUAL:    return "manual";
+	case HAKIOS_CHG_BYPASS_AUTO_GAME: return "auto_game";
+	default:                          return "unk";
+	}
+}
+
+static const char *
+chg_bypass_reason_name(uint32_t rsn)
+{
+	switch (rsn) {
+	case HAKIOS_CHG_BYPASS_RSN_NONE:      return "off";
+	case HAKIOS_CHG_BYPASS_RSN_MANUAL:    return "manual";
+	case HAKIOS_CHG_BYPASS_RSN_AUTO_GAME: return "auto_game";
+	case HAKIOS_CHG_BYPASS_RSN_LOW_SOC:   return "low_soc_guard";
+	case HAKIOS_CHG_BYPASS_RSN_UNPLUGGED: return "unplugged";
+	case HAKIOS_CHG_BYPASS_RSN_DARK:      return "dark_charge";
+	case HAKIOS_CHG_BYPASS_RSN_LOW_PWR:   return "low_pwr_port";
+	case HAKIOS_CHG_BYPASS_RSN_IDLE:      return "idle";
+	default:                              return "unk";
+	}
+}
+
+static int
+sysctl_nx789j_chg_ctrl_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	struct hakios_chg_ctrl_telem ct;
+	char buf[384];
+
+	bzero(&ct, sizeof(ct));
+	ct.usb_suspend = -1;
+	hakios_chg_ctrl_telemetry(&ct);
+	int len = snprintf(buf, sizeof(buf),
+	    "mode=%u(%s) active=%u rsn=%s floor=%u limit_soc=%u th_ctrl=%u th_lvl=%u "
+	    "fcc_target_ma=%u fcc_live_ma=%u fcc_max_ma=%u smb139x=%u chg_mode=%u "
+	    "usb_susp=%d scr_on=%u batt_type=%u wr_ok=%u wr_err=%u entries=%u exits=%u",
+	    ct.bypass_mode, chg_bypass_mode_name(ct.bypass_mode), ct.bypass_active,
+	    chg_bypass_reason_name(ct.bypass_reason), ct.bypass_floor, ct.limit_soc,
+	    ct.thermal_ctrl_en, ct.thermal_level, ct.fcc_target_ma, ct.fcc_live_ma,
+	    ct.fcc_max_ma, ct.smb139x_state, ct.charge_mode, ct.usb_suspend,
+	    ct.screen_is_on, ct.battery_type, ct.writes_ok, ct.writes_err,
+	    ct.bypass_entries, ct.bypass_exits);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+static int
+sysctl_nx789j_chg_bypass(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	struct hakios_chg_ctrl_telem ct;
+	bzero(&ct, sizeof(ct));
+	hakios_chg_ctrl_telemetry(&ct);
+	int val = (int)ct.bypass_mode;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > (int)HAKIOS_CHG_BYPASS_AUTO_GAME) {
+		return EINVAL;
+	}
+	return hakios_chg_ctrl_set_bypass_mode((uint32_t)val);
+}
+
+static int
+sysctl_nx789j_chg_bypass_floor(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	struct hakios_chg_ctrl_telem ct;
+	bzero(&ct, sizeof(ct));
+	hakios_chg_ctrl_telemetry(&ct);
+	int val = (int)ct.bypass_floor;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 15 || val > 95) {
+		return EINVAL;
+	}
+	return hakios_chg_ctrl_set_bypass_floor((uint32_t)val);
+}
+
+static int
+sysctl_nx789j_chg_limit_soc(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	struct hakios_chg_ctrl_telem ct;
+	bzero(&ct, sizeof(ct));
+	hakios_chg_ctrl_telemetry(&ct);
+	int val = (int)ct.limit_soc;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val != 0 && (val < 50 || val > 100)) {
+		return EINVAL;
+	}
+	return hakios_chg_ctrl_set_limit_soc((uint32_t)val);
+}
+
+static int
+sysctl_nx789j_chg_thermal_ctrl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	struct hakios_chg_ctrl_telem ct;
+	bzero(&ct, sizeof(ct));
+	hakios_chg_ctrl_telemetry(&ct);
+	int val = (int)ct.thermal_ctrl_en;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	return hakios_chg_ctrl_set_thermal_ctrl((uint32_t)val);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_chg_ctrl_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_chg_ctrl_stats, "A", "NX789J stock PD/PPS FCC & RedMagic bypass charging telemetry");
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_chg_bypass, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_chg_bypass, "I", "NX789J RedMagic bypass charging mode (0=off, 1=manual, 2=auto_game)");
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_chg_bypass_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_chg_bypass_floor, "I", "NX789J bypass charging minimum SOC floor (15..95 percent)");
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_chg_limit_soc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_chg_limit_soc, "I", "NX789J battery health charge SOC cap (0=off, 50..100 percent)");
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_chg_thermal_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_chg_thermal_ctrl, "I", "NX789J stock 2S 20-tier thermal FCC control (0=off, 1=on)");
 
 SYSCTL_INT(_kern_redwood, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");

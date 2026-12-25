@@ -678,6 +678,14 @@ hakios_dada_cpu_gpu_temp_dc(void)
 	return (int)g_gpu_temp_dc;
 }
 
+uint32_t hakios_dada_cpu_gpu_busy_pct(void);
+
+uint32_t
+hakios_dada_cpu_gpu_busy_pct(void)
+{
+	return __atomic_load_n(&g_stat_gpu_busy, __ATOMIC_RELAXED);
+}
+
 bool hakios_dada_cpu_gpu_therm_v78_enabled(void);
 
 bool
