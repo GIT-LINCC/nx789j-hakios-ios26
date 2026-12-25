@@ -584,6 +584,16 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 48,
         "InactiveHardMemoryLimit": 32,
     },
+    # w58d: protect iCloud Key-Value Store (syncdefaultsd/com.apple.kvsd) & Game Center (gamed)
+    # on-demand daemons required by Resident Evil 4 & App Store games for system save data
+    "com.apple.syncdefaultsd": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.gamed": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
 }
 
 JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
@@ -1151,6 +1161,8 @@ ICLOUD_TIER1_DAEMON_FILES = (
     "com.apple.cloudphotod.plist",
     "com.apple.SecureBackupDaemon.plist",
     "com.apple.ckdiscretionaryd.plist",
+    "com.apple.syncdefaultsd.plist",
+    "com.apple.gamed.plist",
 )
 
 ICLOUD_TIER1_DAEMON_LABELS = frozenset({
@@ -1159,6 +1171,8 @@ ICLOUD_TIER1_DAEMON_LABELS = frozenset({
     "com.apple.cloudphotod",
     "com.apple.SecureBackupDaemon",
     "com.apple.ckdiscretionaryd",
+    "com.apple.syncdefaultsd",
+    "com.apple.gamed",
 })
 
 
@@ -1199,7 +1213,16 @@ def patch_icloud_tier1_daemon_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, 
     if isinstance(orig_ms, dict):
         for k, v in orig_ms.items():
             kl = k.lower()
-            if ".aps." in kl or kl.endswith(".aps") or kl.endswith(".push") or "pushnotification" in kl or "usernotifications" in kl:
+            if (
+                ".aps." in kl
+                or kl.endswith(".aps")
+                or kl.endswith(".apsdev")
+                or kl.endswith("-idswake")
+                or kl.endswith(".push")
+                or "pushnotification" in kl
+                or "usernotifications" in kl
+                or "chrono.event-service" in kl
+            ):
                 dropped_ms.append(k)
             else:
                 kept_ms[k] = v
@@ -1804,6 +1827,8 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
         ("com.apple.jetpackassetd", 48, 32),
         ("com.apple.cloudd", 64, 48),
         ("com.apple.bird", 48, 32),
+        ("com.apple.syncdefaultsd", 48, 32),
+        ("com.apple.gamed", 64, 48),
     ):
         assert _limit_ge(v4_ver["Daemon"]["Override"][dname]["ActiveSoftMemoryLimit"], soft_min)
         assert _limit_ge(v4_ver["Daemon"]["Override"][dname]["InactiveHardMemoryLimit"], hard_min)

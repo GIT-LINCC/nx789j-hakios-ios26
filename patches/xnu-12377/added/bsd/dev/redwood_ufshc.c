@@ -286,10 +286,35 @@ hc_lba_span_in_window(uint64_t lba, uint64_t blocks, uint64_t first, uint64_t en
 }
 
 /*
+ * Compile-time Layer 1 LUN 0 hardware fence:
+ *   - Strictly LUN 0 only (non-LUN0 including LUN 5 Modem EFS is unconditionally refused).
+ *   - Strictly >= UFSHC_NX_DEDVAR_MIN_FIRST (4,350,760: past primary GPT, persist, super,
+ *     metadata, rawdump and all LUN 0 system partitions).
+ *   - Bounded length <= UFSHC_NX_DEDVAR_MAX_BLOCKS (512 GiB) within 32-bit WRITE(10) LBA space.
+ *   - Exact partition boundaries (strictly past Android userdata, zero GPT overlap, and
+ *     >= 14 GiB inside single-partition unixnu) are independently verified by both loader.c
+ *     and redwood_ufs.c before arming [write_first, write_end).
+ */
+static bool
+hc_window_bounds_ok(uint64_t write_first, uint64_t write_end)
+{
+	if (write_first >= write_end || write_end > 0xffffffffULL) {
+		return false;
+	}
+	if (write_first < UFSHC_NX_DEDVAR_MIN_FIRST) {
+		return false;
+	}
+	if ((write_end - write_first) > UFSHC_NX_DEDVAR_MAX_BLOCKS) {
+		return false;
+	}
+	return true;
+}
+
+/*
  * Layer 3 (command-level) pure whitelist check:
  *   - Default (write_armed == false): strictly read-only, identical to original policy.
  *   - Armed (write_armed == true): additionally permits ONLY LUN 0 WRITE(10) (0x2A) strictly
- *     within BOTH the compile-time [UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) window AND
+ *     within BOTH the compile-time disjoint LUN 0 hardware fence (hc_window_bounds_ok) AND
  *     the runtime [write_first, write_end) window, and LUN 0 SYNCHRONIZE CACHE(10) (0x35).
  *     Every other write/destructive opcode (WRITE(16), UNMAP, FORMAT, MODE SELECT, etc.),
  *     every other LUN, and every out-of-window / zero-length / overflow LBA is refused.
@@ -322,7 +347,7 @@ hc_refusal_ext(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_co
 		return "a logical unit commands do not go to now";
 	}
 
-	/* Bounded native write opcodes: strictly gated on armed LUN 0 [14, 19.5 GiB) window. */
+	/* Bounded native write opcodes: strictly gated on armed LUN 0 verified window. */
 	if (cdb[0] == 0x2a) {           /* WRITE(10) */
 		uint64_t lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
 		    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
@@ -334,8 +359,7 @@ hc_refusal_ext(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_co
 		if (lun != 0) {
 			return "WRITE(10) on non-LUN0 logical unit";
 		}
-		if (write_first < UFSHC_NX_VAR_ABS_FIRST || write_end > UFSHC_NX_VAR_ABS_END ||
-		    write_first >= write_end) {
+		if (!hc_window_bounds_ok(write_first, write_end)) {
 			return "armed write window outside compile-time bounds";
 		}
 		if (dd != UTRD_DD_OUT || upiu[1] != UPIU_FLAG_WRITE) {
@@ -346,9 +370,6 @@ hc_refusal_ext(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_co
 		}
 		if (blocks == 0 || expected != blocks * BLOCK) {
 			return "WRITE(10) whose length is zero or mismatches UPIU";
-		}
-		if (!hc_lba_span_in_window(lba, blocks, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END)) {
-			return "WRITE(10) outside compile-time NX789J [14, 19.5 GiB) window";
 		}
 		if (!hc_lba_span_in_window(lba, blocks, write_first, write_end)) {
 			return "WRITE(10) outside armed write window";
@@ -366,8 +387,7 @@ hc_refusal_ext(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_co
 		if (lun != 0) {
 			return "SYNCHRONIZE CACHE(10) on non-LUN0 logical unit";
 		}
-		if (write_first < UFSHC_NX_VAR_ABS_FIRST || write_end > UFSHC_NX_VAR_ABS_END ||
-		    write_first >= write_end) {
+		if (!hc_window_bounds_ok(write_first, write_end)) {
 			return "armed write window outside compile-time bounds";
 		}
 		if (dd != UTRD_DD_NONE || upiu[1] != 0 || expected != 0) {
@@ -377,9 +397,8 @@ hc_refusal_ext(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_co
 			return "SYNCHRONIZE CACHE(10) with disallowed CDB flags";
 		}
 		if ((lba != 0 || blocks != 0) &&
-		    (!hc_lba_span_in_window(lba, blocks, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) ||
-		     !hc_lba_span_in_window(lba, blocks, write_first, write_end))) {
-			return "SYNCHRONIZE CACHE(10) range outside [14, 19.5 GiB) window";
+		    !hc_lba_span_in_window(lba, blocks, write_first, write_end)) {
+			return "SYNCHRONIZE CACHE(10) range outside armed write window";
 		}
 		return NULL;
 	}
@@ -2514,7 +2533,7 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 	total_blocks = len / BLOCK;
 	wfirst = hc_write_abs_first;
 	wend = hc_write_abs_end;
-	if (!hc_lba_span_in_window(first_lba, total_blocks, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) ||
+	if (!hc_window_bounds_ok(wfirst, wend) ||
 	    !hc_lba_span_in_window(first_lba, total_blocks, wfirst, wend)) {
 		os_atomic_inc(&hc_refused, relaxed);
 		return EROFS;
@@ -2539,7 +2558,7 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 			if (blocks > per) {
 				blocks = per;
 			}
-			if (!hc_lba_span_in_window(lba, blocks, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) ||
+			if (!hc_window_bounds_ok(wfirst, wend) ||
 			    !hc_lba_span_in_window(lba, blocks, wfirst, wend)) {
 				hc_give(s);
 				os_atomic_inc(&hc_refused, relaxed);
@@ -2896,7 +2915,7 @@ ufshc_set_luns(uint32_t mask)
 
 /*
  * Arm the Layer 2 runtime write window. Strictly refuses anything outside LUN 0 or outside
- * the compile-time [UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) bounds.
+ * the compile-time disjoint envelopes (legacy unixnu [14, 32 GiB) OR dedicated unixnu_var).
  */
 bool
 ufshc_set_write_window(uint8_t lun, uint64_t abs_first, uint64_t abs_end)
@@ -2907,8 +2926,7 @@ ufshc_set_write_window(uint8_t lun, uint64_t abs_first, uint64_t abs_end)
 	os_atomic_store(&hc_write_armed_flag, 0u, release);
 	hc_write_abs_first = 0;
 	hc_write_abs_end = 0;
-	if (lun == 0 && (hc_lun_mask & 1u) != 0 && abs_first < abs_end &&
-	    abs_first >= UFSHC_NX_VAR_ABS_FIRST && abs_end <= UFSHC_NX_VAR_ABS_END) {
+	if (lun == 0 && (hc_lun_mask & 1u) != 0 && hc_window_bounds_ok(abs_first, abs_end)) {
 		hc_write_abs_first = abs_first;
 		hc_write_abs_end = abs_end;
 		os_atomic_store(&hc_write_armed_flag, 1u, release);

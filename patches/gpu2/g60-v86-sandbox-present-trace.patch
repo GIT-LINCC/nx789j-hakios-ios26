@@ -1,0 +1,87 @@
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -7774,14 +7774,27 @@
+ static std::atomic<uint32_t> gPresentTraceCount{0};
+ static std::atomic<uint64_t> gPresentTraceLastCheckUs{0};
+ static std::atomic<bool> gPresentTraceFlag{false};
++static const std::string &presentTraceDir() {
++ static const std::string dir=[]() -> std::string {
++  const char *td=getenv("TMPDIR");
++  if(td && td[0]) {
++   std::string s(td);
++   while(s.size()>1 && s.back()=='/')s.pop_back();
++   return s;
++  }
++  return "/tmp";
++ }();
++ return dir;
++}
+ static bool presentTraceActive() {
+  if(nativeIsRenderServer())return false;
+- if(gPresentTraceCount.load(std::memory_order_relaxed)>=250u)return false;
++ if(gPresentTraceCount.load(std::memory_order_relaxed)>=300u)return false;
+  const uint64_t now=nowUs();
+  const uint64_t prev=gPresentTraceLastCheckUs.load(std::memory_order_relaxed);
+  if(now-prev>=250000ull) {
+   gPresentTraceLastCheckUs.store(now,std::memory_order_relaxed);
+-  const bool on=(access("/tmp/m2v_present_trace",F_OK)==0);
++  const std::string localFlag=presentTraceDir()+"/m2v_present_trace";
++  const bool on=(access(localFlag.c_str(),F_OK)==0 || access("/tmp/m2v_present_trace",F_OK)==0);
+   if(!on)gPresentTraceCount.store(0,std::memory_order_relaxed);
+   gPresentTraceFlag.store(on,std::memory_order_relaxed);
+   return on;
+@@ -7791,12 +7804,14 @@
+ static void presentTraceLine(const char *fmt, ...) __attribute__((format(printf,1,2)));
+ static void presentTraceLine(const char *fmt, ...) {
+  const uint32_t n=gPresentTraceCount.fetch_add(1u,std::memory_order_relaxed);
+- if(n>=250u)return;
++ if(n>=300u)return;
+  char buf[320];
+  va_list ap;va_start(ap,fmt);int len=vsnprintf(buf,sizeof(buf),fmt,ap);va_end(ap);
+  if(len<=0)return;
+  if(len>=(int)sizeof(buf))len=(int)sizeof(buf)-1;
+- int fd=open("/tmp/m2v_present_trace.log",O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0666);
++ const std::string logPath=presentTraceDir()+"/m2v_present_trace.log";
++ int fd=open(logPath.c_str(),O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0666);
++ if(fd<0)fd=open("/tmp/m2v_present_trace.log",O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0666);
+  if(fd>=0){(void)write(fd,buf,(size_t)len);close(fd);}
+ }
+ static uint32_t drawableSurfaceId(id<MTLDrawable> drawable) {
+@@ -8777,6 +8792,8 @@
+ }
+ - (void)waitUntilCompleted {
+  if(!self.committed)return;
++ if((self.nativePresentation || self.hadPresent || encodedWork.passes==0) && presentTraceActive())
++  presentTraceLine("WAIT_COMP cb=%u sid=%u passes=%u t=%llu tid=%u\n",self.commitIndex,self.primarySurfaceId,encodedWork.passes,(unsigned long long)nowUs(),threadIdLow());
+  encodeDrain();
+  const uint64_t began=nowUs();
+  // As Metal's waitUntilCompleted: until the command buffer completes, with an error when the GPU was restarted under it (the kernel's
+@@ -8796,6 +8813,8 @@
+ }
+ - (void)waitUntilScheduled {
+  if(!self.committed)return;
++ if((self.nativePresentation || self.hadPresent || encodedWork.passes==0) && presentTraceActive())
++  presentTraceLine("WAIT_SCHED cb=%u sid=%u passes=%u t=%llu tid=%u\n",self.commitIndex,self.primarySurfaceId,encodedWork.passes,(unsigned long long)nowUs(),threadIdLow());
+  encodeDrain();
+  const uint64_t began=nowUs();
+  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -42,7 +42,7 @@
+ // M36-4: Explicit NUL-terminated component ID in __TEXT,__cstring so live bundle probes never
+ // collide with non-NUL Rust &str literals in libnative_metal_bridge_gpu28.a.
+ __attribute__((used)) static const char kRedwoodMetalComponentId[] =
+-    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g59-v85";
++    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g60-v86";
+ __attribute__((used)) static const char *volatile kRedwoodMetalComponentIdRef = kRedwoodMetalComponentId;
+ static bool gFillsSystemCache;
+ static bool gSystemCacheReaderTried;
+@@ -789,7 +789,7 @@
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+         const bool oopPrimerPresent = (access("/redwood/bin/redwood-metal-primer", X_OK) == 0);
+         const bool inProcPrimeEnabled = primeEnabled && (!oopPrimerPresent || bootArgSet("gpu-prime-inproc=1"));
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85+G60-v86 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",

@@ -44,6 +44,7 @@ GPU_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_gpu.c"
 FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 SURF_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOSurface.cpp"
 RG_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/RedwoodGPU.cpp"
+FB_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_fb.h"
 SELF_PATH = Path(__file__).resolve()
 
 
@@ -136,9 +137,15 @@ def test_static_invariants() -> None:
     )
     assert m_pt is not None, "preempt_thread must unlock preempt_lock immediately before thread_block()"
 
-    # G8-4: RedwoodGPU range mapping, lock-free snapshot alloc, incremental reclaim, adaptive sync
+    # G8-4: RedwoodGPU range mapping, lock-free snapshot alloc, incremental reclaim, adaptive sync + fullscreen sync
     assert "redwood_ring_sync_budget_ms(" in rg_s
     assert 'TUNABLE(uint32_t, gGPURingSyncAdapt, "gpu_ring_sync_adapt", 1)' in rg_s
+    assert 'TUNABLE_WRITEABLE(uint32_t, gGPURingSyncFullscreenMs, "gpu_ring_sync_fs_ms", 100)' in rg_s
+    assert "redwood_surface_is_fullscreen_client(" in rg_s
+    assert "redwood_ring_sync_effective_budget_ms(" in rg_s
+    assert "nx789j_gpu_ring_sync_fs_ms" in rg_s
+    assert "hakios_dada_fb_dev_init(" in dpu_s
+    assert FB_H.is_file() and b"\r" not in FB_H.read_bytes()
     assert "dada_gpu_map_range_ex(b->address + offset, phys, span, ro, coherent)" in rg_s
     assert "dropKeptDeferred(" in rg_s
     assert "dada_gpu_tlb_flush();" in rg_s
@@ -158,6 +165,10 @@ def test_g8_c_asan() -> None:
     fn_clamp = extract_function(gpu_s, "dada_gpu_clamp_speed_index(")
     fn_active_floor = extract_function(gpu_s, "dada_gpu_active_floor_index(")
     fn_ring_sync = extract_function(rg_s, "redwood_ring_sync_budget_ms(")
+    fn_fs_client = extract_function(rg_s, "redwood_surface_is_fullscreen_client(")
+    fn_eff_budget = extract_function(rg_s, "redwood_ring_sync_effective_budget_ms(")
+    fb_h_s = FB_H.read_text(encoding="utf-8")
+    fn_fb_geom = extract_function(fb_h_s, "redwood_fb_compute_geom(")
 
     harness = f"""
 #include <assert.h>
@@ -169,12 +180,18 @@ def test_g8_c_asan() -> None:
 #include <string.h>
 
 #define PREEMPT_POLL_US 250u
+#define RWFB_MAX_SCALE  8u
+#define RWFB_MAX_DIM    4096u
+#define RWFB_MAX_OUT_BYTES (64u * 1024u * 1024u)
 
 {fn_dpu_poll}
 {fn_preempt_poll}
 {fn_clamp}
 {fn_active_floor}
 {fn_ring_sync}
+{fn_fs_client}
+{fn_eff_budget}
+{fn_fb_geom}
 
 static uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
 static uint64_t next_u64(void) {{
@@ -284,6 +301,32 @@ static void test_ring_sync_backoff(void) {{
     assert(redwood_ring_sync_budget_ms(3u, true, 4u, &skip) == 0u && skip == 0u);
     /* Probe resumes */
     assert(redwood_ring_sync_budget_ms(3u, true, 5u, &skip) == 1u && skip == 3u);
+
+    /* Fullscreen/large client IOSurface cross-ring sync guard */
+    assert(!redwood_surface_is_fullscreen_client(200u, 80u, 400000u));     /* FPSMeter overlay */
+    assert(!redwood_surface_is_fullscreen_client(470u, 470u, 400000u));    /* small widget */
+    assert(redwood_surface_is_fullscreen_client(854u, 480u, 400000u));     /* 480p scaled game */
+    assert(redwood_surface_is_fullscreen_client(1566u, 720u, 400000u));    /* RE4 CAMetalLayer */
+    assert(redwood_surface_is_fullscreen_client(1206u, 2622u, 400000u));   /* native fullscreen */
+    assert(!redwood_surface_is_fullscreen_client(1566u, 720u, 0u));        /* disabled */
+    /* Even after small-widget timeout streak=4, fullscreen client gets full 100 ms with 0 skip */
+    skip = 3u;
+    assert(redwood_ring_sync_effective_budget_ms(3u, 100u, true, true, 4u, &skip) == 100u && skip == 3u);
+    assert(redwood_ring_sync_effective_budget_ms(3u, 999u, true, true, 4u, &skip) == 250u && skip == 3u);
+    /* Kill-switch fs_ms=0 falls back to legacy adaptive backoff */
+    assert(redwood_ring_sync_effective_budget_ms(3u, 0u, true, true, 4u, &skip) == 0u && skip == 2u);
+    /* Small widgets stay on legacy 3 ms adaptive backoff */
+    skip = 0u;
+    assert(redwood_ring_sync_effective_budget_ms(3u, 100u, false, true, 0u, &skip) == 3u && skip == 0u);
+
+    /* /dev/redwood-fb geometry calculation (even dims on scale>1, bounds checks) */
+    uint32_t ow = 0, oh = 0, ob = 0;
+    assert(redwood_fb_compute_geom(1206u, 2622u, 1u, &ow, &oh, &ob) && ow == 1206u && oh == 2622u && ob == 1206u * 2622u * 3u);
+    assert(redwood_fb_compute_geom(1206u, 2622u, 2u, &ow, &oh, &ob) && ow == 602u && oh == 1310u && (ow & 1u) == 0u && (oh & 1u) == 0u);
+    assert(redwood_fb_compute_geom(1206u, 2622u, 4u, &ow, &oh, &ob) && ow == 300u && oh == 654u && ob == 300u * 654u * 3u);
+    assert(!redwood_fb_compute_geom(1206u, 2622u, 0u, &ow, &oh, &ob));
+    assert(!redwood_fb_compute_geom(1206u, 2622u, 9u, &ow, &oh, &ob));
+    assert(!redwood_fb_compute_geom(0u, 2622u, 4u, &ow, &oh, &ob));
 }}
 
 /* Behavioral model of L3 contiguous SMMU range map/unmap equivalence across 2 MiB boundaries */
@@ -504,6 +547,9 @@ def test_zero_fp_in_g8_helpers() -> None:
         ("GPU preempt poll", GPU_C, "dada_gpu_preempt_poll_interval_us("),
         ("GPU active floor", GPU_C, "dada_gpu_active_floor_index("),
         ("RedwoodGPU ring sync", RG_CPP, "redwood_ring_sync_budget_ms("),
+        ("RedwoodGPU fs client", RG_CPP, "redwood_surface_is_fullscreen_client("),
+        ("RedwoodGPU eff budget", RG_CPP, "redwood_ring_sync_effective_budget_ms("),
+        ("redwood_fb geom", FB_H, "redwood_fb_compute_geom("),
     ]:
         fn = extract_function(path.read_text(encoding="utf-8"), marker)
         assert not re.search(r"\b(float|double)\b", fn), f"FP type found in {label}"

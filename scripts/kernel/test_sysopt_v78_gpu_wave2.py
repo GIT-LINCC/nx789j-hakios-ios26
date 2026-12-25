@@ -68,6 +68,8 @@ def gate1_static() -> tuple[str, str]:
         "dada_ddr_target_ib_v78",
         "dada_gpu_bridge_update_v79",
         "dada_cpu_burst_floor_khz_v78",
+        "dada_gpu_bridge_eff_busy_w58",
+        "dada_cpu_feed_eff_busy_w58",
     ):
         assert tok in cpu_txt, f"Missing {tok} in hakios_dada_cpu.c"
 
@@ -77,6 +79,7 @@ def gate1_static() -> tuple[str, str]:
         "dada_gpu_active_hot_cutoff_v78",
         "dada_gpu_effective_min_v78",
         "dada_gpu_active_floor_index_v78",
+        "dada_gpu_submit_floor_tier_w58",
         "hakios_dada_cpu_gpu_temp_dc",
         "hakios_dada_cpu_gpu_therm_v78_enabled",
     ):
@@ -95,6 +98,12 @@ def gate1_static() -> tuple[str, str]:
     cap_start = gpu_txt.index("static inline uint32_t\ngpu_auto_cap_idx(void)")
     cap_end = gpu_txt.index("\n}", cap_start) + 2
     gpu_v78_blk += gpu_txt[cap_start:cap_end]
+    w58_gpu_blk = extract_block(
+        gpu_txt,
+        "/* Pure-integer low-FPS / floating-overlay active-floor filter (v58",
+        "\nstatic void\ntime_taken(",
+    )
+    gpu_v78_blk += "\n" + w58_gpu_blk
 
     for name, blk in (("hakios_dada_cpu.c", cpu_v78_blk), ("hakios_dada_gpu.c", gpu_v78_blk)):
         code_only = re.sub(r"/\*.*?\*/", "", blk, flags=re.S)
@@ -358,6 +367,33 @@ int main(void) {{
     /* Dark screen always returns 0 */
     assert(dada_gpu_active_floor_index_v78(7u, true, 500, 500, 810, true,
         1000000000ull, 0ull, 0ull, 950000000ull, 0ull, 0ull, 400u, 0u, 13u, 14u) == 0u);
+
+    /* 6b. Wave-58 frequency-scaled GPU bridge, CPU feed-floor & low-FPS active-floor guards */
+    /* RE4 30 FPS static menu (~175-198 MHz real GPU work: 18% EMA @ 1100 MHz, 22.5% @ 734 MHz, or 48% @ 342 MHz) MUST NOT arm or keep gbr */
+    assert(dada_gpu_bridge_eff_busy_w58(225u, 225u, 734u, false, false) == 0u);
+    assert(dada_gpu_bridge_eff_busy_w58(480u, 480u, 342u, false, false) == 0u);
+    assert(dada_gpu_bridge_eff_busy_w58(270u, 180u, 1100u, false, true) == 0u);  /* 30fps aliasing 27% spike on 18% EMA releases cleanly! */
+    assert(dada_gpu_bridge_eff_busy_w58(225u, 200u, 734u, false, true) == 0u);
+    /* Geekbench 7 Background Blur (38-45% @ 1100 MHz = 418-495 MHz, or 90% @ 342 MHz = 308 MHz) & bursts PASS */
+    assert(dada_gpu_bridge_eff_busy_w58(380u, 380u, 1100u, false, false) == 380u);
+    assert(dada_gpu_bridge_eff_busy_w58(900u, 750u, 342u, false, false) == 900u);
+    assert(dada_gpu_bridge_eff_busy_w58(250u, 250u, 1100u, false, true) == 250u);
+    assert(dada_gpu_bridge_eff_busy_w58(200u, 100u, 342u, true, false) == 200u);
+    /* CPU feed floor: light <500 MHz demand at low OPP stays 0; genuine >=500 MHz or >=1.15 GHz feed passes */
+    assert(dada_cpu_feed_eff_busy_w58(0u, 450u, 960000u, 350000u) == 0u);
+    assert(dada_cpu_feed_eff_busy_w58(0u, 600u, 960000u, 580000u) == 600u);
+    assert(dada_cpu_feed_eff_busy_w58(0u, 500u, 1555200u, 400000u) == 500u);
+    assert(dada_cpu_feed_eff_busy_w58(1u, 300u, 1017600u, 200000u) == 0u);
+    assert(dada_cpu_feed_eff_busy_w58(1u, 600u, 1958400u, 1200000u) == 600u);
+    /* Low-FPS active_floor filter: 30 FPS untouched 4.8-8.5 ms R1 / 3.0 ms R0 -> 0; touch/60-120Hz/heavy >=10.5ms or >=30% duty -> kept */
+    assert(dada_gpu_submit_floor_tier_w58(2u, 1u, 92160ull, 33300000ull, false) == 0u);
+    assert(dada_gpu_submit_floor_tier_w58(2u, 1u, 163200ull, 33300000ull, false) == 0u);
+    assert(dada_gpu_submit_floor_tier_w58(2u, 0u, 57600ull, 33300000ull, false) == 0u);
+    assert(dada_gpu_submit_floor_tier_w58(2u, 0u, 57600ull, 33300000ull, true) == 2u);
+    assert(dada_gpu_submit_floor_tier_w58(2u, 1u, 92160ull, 16600000ull, false) == 2u);
+    assert(dada_gpu_submit_floor_tier_w58(2u, 1u, 192000ull, 33300000ull, false) == 2u);
+    assert(dada_gpu_submit_floor_tier_w58(2u, 1u, 201600ull, 50000000ull, false) == 2u);
+    assert(dada_gpu_submit_floor_tier_w58(3u, 1u, 300000ull, 50000000ull, false) == 3u);
 
     /* 7. 50,000-iteration fuzz invariant sweep */
     for (int i = 0; i < 50000; i++) {{

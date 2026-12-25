@@ -25,9 +25,14 @@
 /* XNU arm64e raw syscall ABI for HFS standby daemon, statfs64 & sync under -nostdlib */
 #define MINI_SYS_SYNC           36
 #define MINI_SYS_SIGPROCMASK    48
+#define MINI_SYS_IOCTL          54
+#define MINI_SYS_FSCTL          242
 #define MINI_SYS_STATFS64       345
 #define MINI_SYS_KQUEUE         362
 #define MINI_SYS_KEVENT         363
+#define MINI_DKIOCGETBLOCKSIZE  0x40046418u
+#define MINI_DKIOCGETBLOCKCOUNT 0x40086419u
+#define MINI_HFSIOC_RESIZE_VOL  0x80086802u
 #define MINI_SIG_BLOCK          1
 #define MINI_SIGINT             2
 #define MINI_SIGTERM            15
@@ -84,7 +89,7 @@ _Static_assert(offsetof(struct mini_statfs64, f_fstypename) == 72, "statfs64 f_f
 #define HFSX_VH_OFFSET          1024u           /* sector 2 (byte 1024) */
 #define HFSX_BLOCK_SIZE         4096u
 #define HFSX_VOL_JOURNALED_MASK 0x00002000u     /* kHFSVolumeJournaledMask (bit 13) */
-#define HFSX_MAX_UFS_VAR_BLOCKS 4718592u        /* 18.0 GiB / 4096 B (unixnu [14, 32 GiB)) */
+#define HFSX_MAX_UFS_VAR_BLOCKS 134217728u      /* 512.0 GiB / 4096 B (dedicated unixnu_var or legacy unixnu) */
 
 struct user_hfs_timezone {
 	int32_t tz_minuteswest;
@@ -1666,12 +1671,15 @@ clean_dir_contents(const char *dir)
 }
 
 static int
-probe_ufs_var_hfs_header(int require_journal)
+probe_ufs_var_hfs_header_ex(int require_journal, uint32_t *total_blocks_out)
 {
 	static uint8_t blk0[HFSX_BLOCK_SIZE];
-	int fd;
+	int fd, valid;
 	ssize_t n;
 
+	if (total_blocks_out != NULL) {
+		*total_blocks_out = 0;
+	}
 	memset(blk0, 0, sizeof(blk0));
 	fd = open("/dev/rufs_var", O_RDONLY, 0);
 	if (fd < 0) {
@@ -1684,7 +1692,64 @@ probe_ufs_var_hfs_header(int require_journal)
 		printf("  var_fs=hfs: pread(/dev/rufs_var, 4096): %ld (%s)\n", (long)n, strerror(errno));
 		return -1;
 	}
-	return hfs_header_is_valid(blk0, sizeof(blk0), require_journal);
+	valid = hfs_header_is_valid(blk0, sizeof(blk0), require_journal);
+	if (valid == 1 && total_blocks_out != NULL) {
+		*total_blocks_out = hfs_be32(blk0 + HFSX_VH_OFFSET + 44);
+	}
+	return valid;
+}
+
+static int
+query_ufs_var_bytes(uint64_t *bytes_out)
+{
+	int fd;
+	uint32_t bsize = 0;
+	uint64_t bcount = 0;
+
+	if (bytes_out != NULL) {
+		*bytes_out = 0;
+	}
+	fd = open("/dev/rufs_var", O_RDONLY, 0);
+	if (fd < 0) {
+		return -1;
+	}
+	if (mini_syscall(MINI_SYS_IOCTL, fd, (long)MINI_DKIOCGETBLOCKSIZE, (long)&bsize, 0, 0, 0) != 0 ||
+	    mini_syscall(MINI_SYS_IOCTL, fd, (long)MINI_DKIOCGETBLOCKCOUNT, (long)&bcount, 0, 0, 0) != 0 ||
+	    bsize == 0 || bcount == 0) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	if (bytes_out != NULL) {
+		*bytes_out = (uint64_t)bsize * bcount;
+	}
+	return 0;
+}
+
+static void
+maybe_extend_ufs_var_hfs(uint32_t vol_blocks, uint64_t dev_bytes)
+{
+	uint64_t vol_bytes = (uint64_t)vol_blocks * (uint64_t)HFSX_BLOCK_SIZE;
+	long rc;
+
+	if (vol_blocks == 0 || dev_bytes <= vol_bytes || (dev_bytes & 4095ULL) != 0ULL) {
+		return;
+	}
+	if (dev_bytes - vol_bytes < (16ULL << 20)) {
+		return;
+	}
+	printf("  var_fs=hfs: growing HFSX volume %llu MiB -> %llu MiB via HFSIOC_RESIZE_VOLUME\n",
+	    (unsigned long long)(vol_bytes >> 20), (unsigned long long)(dev_bytes >> 20));
+	rc = mini_syscall(MINI_SYS_FSCTL, (long)"/private/var", (long)MINI_HFSIOC_RESIZE_VOL,
+	    (long)&dev_bytes, 0, 0, 0);
+	if (rc == 0) {
+		mini_sync();
+		printf("  var_fs=hfs: HFSIOC_RESIZE_VOLUME succeeded (%llu MiB)\n",
+		    (unsigned long long)(dev_bytes >> 20));
+	} else {
+		printf("  var_fs=hfs: HFSIOC_RESIZE_VOLUME(%llu MiB) failed rc=%ld errno=%d (continuing at %llu MiB)\n",
+		    (unsigned long long)(dev_bytes >> 20), rc, errno, (unsigned long long)(vol_bytes >> 20));
+	}
 }
 
 static int
@@ -1711,7 +1776,8 @@ var_fs_hfs_try_mount(int *freshly_formatted_out)
 	static const char newfs_path[] = "/System/Library/Filesystems/hfs.fs/newfs_hfs";
 	static const char fsck_path[] = "/System/Library/Filesystems/hfs.fs/fsck_hfs";
 	const char *vfs = boot_arg("var_fs");
-	uint32_t ready = 0;
+	uint32_t ready = 0, vol_blocks = 0;
+	uint64_t dev_bytes = 0;
 	size_t rlen = sizeof(ready);
 	struct stat st;
 	int valid, rc;
@@ -1730,17 +1796,19 @@ var_fs_hfs_try_mount(int *freshly_formatted_out)
 		return 0;
 	}
 
-	valid = probe_ufs_var_hfs_header(1);
+	(void)query_ufs_var_bytes(&dev_bytes);
+	valid = probe_ufs_var_hfs_header_ex(1, &vol_blocks);
 	if (valid < 0) {
 		printf("  var_fs=hfs: probe I/O error -> fallback to ramfs\n");
 		return 0;
 	}
 	if (valid == 0) {
+		const char *jnl_arg = (dev_bytes >= (32ULL << 30)) ? "32M" : "8M";
 		char *newfs_argv[] = {
 			(char *)newfs_path,
 			(char *)"-s",
 			(char *)"-J",
-			(char *)"8M",
+			(char *)jnl_arg,
 			(char *)"-b",
 			(char *)"4096",
 			(char *)"-v",
@@ -1753,23 +1821,28 @@ var_fs_hfs_try_mount(int *freshly_formatted_out)
 			printf("  var_fs=hfs: %s missing -> fallback to ramfs\n", newfs_path);
 			return 0;
 		}
-		printf("  var_fs=hfs: no valid HFSX+Journal volume on /dev/rufs_var -> formatting 5.5 GiB HFSX (-s -J 8M -b 4096)\n");
+		printf("  var_fs=hfs: no valid HFSX+Journal volume on /dev/rufs_var -> formatting %llu MiB HFSX (-s -J %s -b 4096)\n",
+		    (unsigned long long)(dev_bytes >> 20), jnl_arg);
 		rc = run_tool(newfs_argv);
 		if (rc != 0) {
 			printf("  var_fs=hfs: newfs_hfs exited %d -> fallback to ramfs\n", rc);
 			return 0;
 		}
-		if (probe_ufs_var_hfs_header(1) != 1) {
+		if (probe_ufs_var_hfs_header_ex(1, &vol_blocks) != 1) {
 			printf("  var_fs=hfs: post-format HFSX header check failed -> fallback to ramfs\n");
 			return 0;
 		}
 		*freshly_formatted_out = 1;
 		printf("  var_fs=hfs: newfs_hfs succeeded and verified ('HX' v5 4096B journaled)\n");
 	} else {
-		printf("  var_fs=hfs: existing HFSX+Journal volume verified on /dev/rufs_var\n");
+		printf("  var_fs=hfs: existing HFSX+Journal volume verified on /dev/rufs_var (%u blocks, dev=%llu MiB)\n",
+		    vol_blocks, (unsigned long long)(dev_bytes >> 20));
 	}
 
 	if (mount_ufs_var_hfs()) {
+		if (!*freshly_formatted_out) {
+			maybe_extend_ufs_var_hfs(vol_blocks, dev_bytes);
+		}
 		return 1;
 	}
 	if (!*freshly_formatted_out && stat(fsck_path, &st) == 0) {
@@ -1784,6 +1857,7 @@ var_fs_hfs_try_mount(int *freshly_formatted_out)
 		rc = run_tool(fsck_argv);
 		printf("  var_fs=hfs: fsck_hfs exited %d\n", rc);
 		if (mount_ufs_var_hfs()) {
+			maybe_extend_ufs_var_hfs(vol_blocks, dev_bytes);
 			return 1;
 		}
 	}

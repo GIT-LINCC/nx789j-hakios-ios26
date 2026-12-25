@@ -29,7 +29,8 @@ def main() -> int:
 
     # Static safety invariants on redwood_rm_fan.c
     assert "static volatile int      g_target_duty;" in fan
-    assert "static volatile int      g_auto_mode;" in fan  # BSS 0 = OFF at boot!
+    assert "static volatile int      g_auto_mode = 2;" in fan  # Wave-58: stock-aligned Smart Auto default (0 HW writes during boot grace)
+    assert "fan_boot_grace_suppress_w58(" in fan
     assert "if (ppid == PPID_PM8550_FLASH)" in fan
     assert "hakios_dada_panel_is_off()" in fan
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_auto," in fan
@@ -123,6 +124,41 @@ int main(void) {{
     assert(fan_thermal_curve_duty(2, 420, 80) == 100);
     assert(fan_thermal_curve_duty(2, 405, 100) == 100);
     assert(fan_thermal_curve_duty(2, 399, 100) == 80);
+
+    /* 6. Wave-58 stock-aligned boot grace: 0 HW writes for 15 s unless manual or emergency heat */
+    assert(fan_boot_grace_suppress_w58(0ULL, 0, false));
+    assert(fan_boot_grace_suppress_w58(14999999999ULL, 0, false));
+    assert(!fan_boot_grace_suppress_w58(15000000000ULL, 0, false));
+    assert(!fan_boot_grace_suppress_w58(1000000000ULL, 45, false));
+    assert(!fan_boot_grace_suppress_w58(1000000000ULL, 0, true));
+
+    /* 7. Wave-58 dark-screen passive cooling & true high-power fast-charge gating */
+    assert(!fan_is_real_fast_charging_w58(4, true, false));   /* 5V/500mA USB-C SDP != fast charge */
+    assert(fan_is_real_fast_charging_w58(4, true, true));     /* >=10W PD/PPS == fast charge */
+    assert(!fan_is_real_fast_charging_w58(7, true, true));    /* not charging state -> false */
+    assert(fan_is_real_fast_charging_w58(3, false, false));   /* fallback when batt helper absent */
+    {{
+        bool ba = false, sa = false;
+        /* Dark screen + non-fast-charge: passive at 38.0 C batt / 55.0 C SoC (0% vs old 65%) */
+        assert(fan_adaptive_thermal_duty_w58(2, 380, 550, true, false, 1, &ba, &sa) == 0 && !ba && !sa);
+        /* Dark screen + non-fast-charge: spins up at 40.0 C batt (35%), stops cleanly at <=37.5 C */
+        assert(fan_adaptive_thermal_duty_w58(2, 400, 550, true, false, 1, &ba, &sa) == 35 && ba);
+        assert(fan_adaptive_thermal_duty_w58(2, 380, 550, true, false, 1, &ba, &sa) == 35 && ba);
+        assert(fan_adaptive_thermal_duty_w58(2, 375, 550, true, false, 1, &ba, &sa) == 0 && !ba);
+        /* Dark screen + non-fast-charge: SoC 70.0 C spins up (35%), stops at <=62.0 C */
+        assert(fan_adaptive_thermal_duty_w58(2, 340, 700, true, false, 1, &ba, &sa) == 35 && sa);
+        assert(fan_adaptive_thermal_duty_w58(2, 340, 620, true, false, 1, &ba, &sa) == 0 && !sa);
+        /* Screen ON: retains full stock-aligned Smart Auto curve (35.0 C -> 40%) */
+        assert(fan_adaptive_thermal_duty_w58(2, 350, 450, false, false, 1, &ba, &sa) == 40 && ba);
+        ba = false; sa = false;
+        /* Dark screen + real fast charge (>=10W): retains proactive fast-charge cooling (34.0 C -> 40%) */
+        assert(fan_adaptive_thermal_duty_w58(2, 340, 450, true, true, 1, &ba, &sa) == 40 && ba);
+        /* Dark screen overheat safety: ALWAYS 100% */
+        assert(fan_adaptive_thermal_duty_w58(2, 410, 500, true, false, 2, &ba, &sa) == 100);
+        /* Dark screen passive standby cadence: 10 s at <=37 C / <=60 C */
+        assert(fan_loop_wait_ms_w58(true, false, false, 2, 0, 360, 520, false) == 10000u);
+        assert(fan_loop_wait_ms_w58(true, false, false, 2, 0, 385, 520, false) == 5000u);
+    }}
 
     puts("TEST_FAN_T129_HOST_ALL_PASS");
     return 0;

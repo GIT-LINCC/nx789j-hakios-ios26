@@ -75,8 +75,11 @@ rwusb_on_io_wakeup(void)
 }
 
 static int
-rwusb_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+rwusb_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 {
+	if ((flags & (FREAD | FWRITE)) == 0) {
+		return 0;
+	}
 	lck_mtx_lock(&rwusb_lock);
 	if (rwusb_open_count > 0) {
 		lck_mtx_unlock(&rwusb_lock);
@@ -89,8 +92,11 @@ rwusb_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
 }
 
 static int
-rwusb_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+rwusb_close(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 {
+	if ((flags & (FREAD | FWRITE)) == 0) {
+		return 0;
+	}
 	lck_mtx_lock(&rwusb_lock);
 	__atomic_store_n(&rwusb_open_count, 0, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&rwusb_lock);

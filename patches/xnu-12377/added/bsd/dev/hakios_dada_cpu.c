@@ -4951,6 +4951,57 @@ dada_cpu_burst_floor_khz_v78(bool enabled, int eff_mode, int profile, uint32_t d
 	}
 	return (feed > base) ? feed : base;
 }
+
+/* Pure-integer Wave-58 frequency-scaled GPU sustained-bridge & CPU feed-floor demand guards (FP_ARITH=0):
+ *   - Eliminates the light 30 FPS menu / floating-overlay positive-feedback power leak where ~165 MHz
+ *     of real GPU work (e.g. 22.5% @ 734 MHz or 48% @ 342 MHz) false-armed gbr=1 -> DDR 0x3fff ->
+ *     Perf 2.23-2.40 GHz -> Prime cl5_inh=1 (~4.0 W, 40 C battery) despite <800 MHz CPU demand.
+ *   - Preserves 100% of Geekbench 5/7 Compute (including Background Blur 300-495 MHz GPU demand &
+ *     >=1.2 GHz CPU feed demand), heavy 3D gaming (>=260 MHz GPU demand), and >=15 ms bursts. */
+#define DADA_GBURST_ARM_DEM_MHZ_W58         300u    /* >=300 MHz instant GPU demand to arm sustained bridge */
+#define DADA_GBURST_ARM_EMA_DEM_MHZ_W58     240u    /* >=240 MHz smoothed GPU EMA demand to arm sustained bridge */
+#define DADA_GBURST_KEEP_EMA_DEM_MHZ_W58    260u    /* >=260 MHz smoothed GPU EMA demand to keep bridge (kills 30fps aliasing) */
+#define DADA_GPU_FEED_PERF_MIN_KHZ_W58      1152000u
+#define DADA_GPU_FEED_PERF_MIN_DEM_W58      500000u /* >=500 MHz real Perf demand for GPU feed floor */
+#define DADA_GPU_FEED_PRIME_MIN_KHZ_W58     1401600u
+#define DADA_GPU_FEED_PRIME_MIN_DEM_W58     450000u /* >=450 MHz real Prime demand for GPU feed floor */
+
+static inline uint32_t
+dada_gpu_bridge_eff_busy_w58(uint32_t gpu_busy, uint32_t gpu_ema, uint32_t cur_gpu_mhz,
+    bool gpu_burst_active, bool already_sustained)
+{
+	if (gpu_burst_active || cur_gpu_mhz == 0u) {
+		return gpu_busy;
+	}
+	uint32_t dem_mhz = (uint32_t)(((uint64_t)gpu_busy * (uint64_t)cur_gpu_mhz) / 1000ull);
+	uint32_t ema_dem_mhz = (uint32_t)(((uint64_t)gpu_ema * (uint64_t)cur_gpu_mhz) / 1000ull);
+	if (already_sustained) {
+		/* Use smoothed gpu_ema demand so 30 FPS single-frame 20ms aliasing spikes
+		 * (e.g. 27% spike on 16-18% avg RE4 menu) release cleanly, while sustained
+		 * >=38% GB7 Background Blur (418-495 MHz) and heavy 3D stay locked at cap. */
+		return (ema_dem_mhz >= DADA_GBURST_KEEP_EMA_DEM_MHZ_W58) ? gpu_ema : 0u;
+	}
+	return (dem_mhz >= DADA_GBURST_ARM_DEM_MHZ_W58 && ema_dem_mhz >= DADA_GBURST_ARM_EMA_DEM_MHZ_W58)
+	    ? gpu_busy : 0u;
+}
+
+static inline uint32_t
+dada_cpu_feed_eff_busy_w58(uint32_t domain, uint32_t eff_busy, uint32_t cur_khz, uint32_t demand_khz)
+{
+	if (domain == 0u) {
+		if (cur_khz < DADA_GPU_FEED_PERF_MIN_KHZ_W58 && demand_khz < DADA_GPU_FEED_PERF_MIN_DEM_W58) {
+			return 0u;
+		}
+		return eff_busy;
+	}
+	if (domain == 1u) {
+		if (cur_khz < DADA_GPU_FEED_PRIME_MIN_KHZ_W58 && demand_khz < DADA_GPU_FEED_PRIME_MIN_DEM_W58) {
+			return 0u;
+		}
+		return eff_busy;
+	}
+	return eff_busy;
+}
 /* ---- End pure v78 SM8750 GPU thermal envelope, sustained bridge, DDR & CPU feed floor ---- */
 
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
@@ -5566,8 +5617,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint64_t want_khz = dada_cpu_target_khz_v72(eff_mode, g_cpu_profile, d,
 			    dom[d].khz[level[d]], eff_busy, cpu_ema[d], cpu_demand_khz[d], busy_sum[d],
 			    panel_dark, touch_stage, knee_batt_dc, fan_duty_now, compute_burst);
+			uint32_t feed_busy = dada_cpu_feed_eff_busy_w58(d, eff_busy,
+			    dom[d].khz[level[d]], cpu_demand_khz[d]);
 			uint64_t burst_floor_khz = dada_cpu_burst_floor_khz_v78(g_gpu_feed_floor != 0,
-			    eff_mode, g_cpu_profile, d, eff_busy, knee_khz, panel_dark,
+			    eff_mode, g_cpu_profile, d, feed_busy, knee_khz, panel_dark,
 			    g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
 			    touch_since_ns, gburst_since_ns, gpu_sustained);
 			if (burst_floor_khz > want_khz) {
@@ -5712,8 +5765,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t eff_gpu_boost = dada_gpu_touch_boost_idx_v28(eff_mode, g_cpu_profile, gpu_boost, touch_stage);
 			uint32_t eff_gpu_mid = (eff_mode >= 2) ? 8u : 9u;
 			if (!short_sample || panel_dark) {
+				uint32_t bridge_gpu_busy = dada_gpu_bridge_eff_busy_w58(gpu_busy, gpu_ema, gpu_mhz[gpu],
+				    gburst_active, gbridge_st.sustained != 0u);
 				gpu_sustained = dada_gpu_bridge_update_v79(&gbridge_st, g_gpu_therm_v78 != 0,
-				    eff_mode, panel_dark, short_sample ? 0u : window_ms, gburst_active, gpu_busy);
+				    eff_mode, panel_dark, short_sample ? 0u : window_ms, gburst_active, bridge_gpu_busy);
 				g_stat_gpu_bridge = gpu_sustained ? 1u : 0u;
 			}
 			/* OPPs 10 and 11 share bus level 10 on the NX789J 0xe8 bin.

@@ -264,10 +264,13 @@ static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
 static TUNABLE(uint32_t, gVsyncIdleHz, "fb_vsync_idle_hz", 30);
 static TUNABLE(uint32_t, gFBWakeFastVsync, "fb_wake_fast_vsync", 1);
 static volatile uint64_t gFBLastPresentAbs;     /* mach time of the latest SwapEnd (present()) */
+static volatile uint64_t gFBLastActivePresentAbs; /* Wave-58: mach time of latest active-motion (>=4.5 Hz or touched) present */
+static volatile uint32_t gFBActiveFastStreak;   /* Wave-58: consecutive fast (<=220ms) untouched swap streak */
 static volatile uint32_t gFBVsyncSlowed;        /* 1 while some client's VSync runs below the panel rate */
 static volatile uint64_t gFBVsyncSlowArms, gFBVsyncKicks;
 static thread_call_t gFBKickCall;
 static void fbVsyncKickAsync(void);
+static inline bool fb_present_is_active_motion_w58(uint64_t dt_present_ns, uint64_t since_touch_ns, uint32_t *fast_streak_io);
 
 static inline uint64_t
 micros(uint64_t absolute)
@@ -1880,10 +1883,27 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		markSwapLatched(swapID);
 		return;
 	}
-	/* v54: something moves again: the VSync clock back to the panel rate if it was slowed down */
+	/* v54 + Wave-58: track active-motion presents (>=4.5 Hz or touched within 2 s) so sporadic
+	 * 0.5-4 Hz floating overlays (FPSMeter, clock widgets, cursors) never block ProMotion idle VSync. */
+	uint64_t prevP = __atomic_exchange_n(&gFBLastPresentAbs, now, __ATOMIC_ACQ_REL);
 	__atomic_store_n(&gFBLastPresentAbs, now, __ATOMIC_RELAXED);
-	if (__atomic_load_n(&gFBVsyncSlowed, __ATOMIC_ACQUIRE) != 0u) {
-		fbVsyncKickAsync();
+	uint64_t dtP_ns = UINT64_MAX;
+	uint64_t sinceT_ns = UINT64_MAX;
+	if (prevP != 0u && now >= prevP) {
+		absolutetime_to_nanoseconds(now - prevP, &dtP_ns);
+	}
+	uint64_t lastT_now = __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED);
+	if (lastT_now != 0u && now >= lastT_now) {
+		absolutetime_to_nanoseconds(now - lastT_now, &sinceT_ns);
+	}
+	uint32_t streak = __atomic_load_n(&gFBActiveFastStreak, __ATOMIC_RELAXED);
+	bool activeMotion = (prevP == 0u) || fb_present_is_active_motion_w58(dtP_ns, sinceT_ns, &streak);
+	__atomic_store_n(&gFBActiveFastStreak, streak, __ATOMIC_RELAXED);
+	if (activeMotion) {
+		__atomic_store_n(&gFBLastActivePresentAbs, now, __ATOMIC_RELEASE);
+		if (__atomic_load_n(&gFBVsyncSlowed, __ATOMIC_ACQUIRE) != 0u) {
+			fbVsyncKickAsync();
+		}
 	}
 }
 
@@ -2800,6 +2820,44 @@ fb_vsync_idle_period_ns(uint64_t base_ns, uint64_t since_present_ns, uint64_t si
 }
 /* ---- End pure v54 VSync idle-cadence helper ---------------------------------------------------- */
 
+/* ---- Pure Wave-58 low-rate overlay VSync idle resilience (host-testable, FP_ARITH=0) ----------- */
+#define FB_ACTIVE_MOTION_MAX_GAP_NS_W58 220000000ULL    /* <=220 ms between swaps (>=4.5 Hz = real animation/video/game) */
+#define FB_ACTIVE_MOTION_MIN_STREAK_W58 4u              /* >=4 consecutive fast swaps filters 1-3 frame overlay commit pairs */
+
+/*
+ * Distinguish genuine interactive/animated/video/game rendering from sporadic 0.5-4 Hz untouched
+ * overlays (FPS HUD, network speed pill, live clock seconds, blinking text cursor):
+ *   - Recent touch (< 2 s): ALWAYS active motion on Frame 0 (instant 120 Hz responsiveness).
+ *   - Untouched >= 2 s: requires >= 4 consecutive swaps <= 220 ms apart (>= 4.5 Hz sustained motion;
+ *     triggers within 33-166 ms for 24/30/60/120 FPS video/games/animations, while 1-3 frame
+ *     CoreAnimation double-buffer commit pairs from any third-party overlay/clock/cursor never reset
+ *     ProMotion 60 Hz / 30 Hz idle VSync).
+ */
+static inline bool
+fb_present_is_active_motion_w58(uint64_t dt_present_ns, uint64_t since_touch_ns, uint32_t *fast_streak_io)
+{
+	uint32_t streak = (fast_streak_io != NULL) ? *fast_streak_io : FB_ACTIVE_MOTION_MIN_STREAK_W58;
+
+	if (since_touch_ns < FB_VSYNC_IDLE_GRACE_NS) {
+		if (fast_streak_io != NULL) {
+			*fast_streak_io = FB_ACTIVE_MOTION_MIN_STREAK_W58;
+		}
+		return true;
+	}
+	if (dt_present_ns <= FB_ACTIVE_MOTION_MAX_GAP_NS_W58) {
+		if (streak < 255u) {
+			streak++;
+		}
+	} else {
+		streak = 0u;
+	}
+	if (fast_streak_io != NULL) {
+		*fast_streak_io = streak;
+	}
+	return streak >= FB_ACTIVE_MOTION_MIN_STREAK_W58;
+}
+/* ---- End pure Wave-58 low-rate overlay VSync idle resilience ----------------------------------- */
+
 /* ---- Pure v57 panel-wake VSync first-tick deadline helper (host-testable, FP_ARITH=0) ---------- */
 #define FB_VSYNC_WAKE_LEAD_NS   1000000ULL              /* 1 ms fast first tick when >=1 period elapsed */
 
@@ -3023,7 +3081,11 @@ IOMobileFramebufferUserClient::claimSwapClient(void)
 		fOwner->advanceSwapLatchedToCurrent();
 	}
 	if (plan.kick_vsync_full_rate) {
-		__atomic_store_n(&gFBLastPresentAbs, mach_absolute_time(), __ATOMIC_RELAXED);
+		{
+		uint64_t wake_now = mach_absolute_time();
+		__atomic_store_n(&gFBLastPresentAbs, wake_now, __ATOMIC_RELAXED);
+		__atomic_store_n(&gFBLastActivePresentAbs, wake_now, __ATOMIC_RELEASE);
+	}
 		__atomic_store_n(&gFBVsyncSlowed, 0u, __ATOMIC_RELEASE);
 	}
 	if (prevGen != 0u) {
@@ -3065,7 +3127,11 @@ hakios_fb_panel_wake(void)
 	if (gFBWakeFastVsync != 0u && !hakios_dada_panel_is_off()) {
 		/* v57 (Hazard B): refresh idle-VSync grace anchor on panel wake so power-button wake
 		 * after >=2-5s dark starts immediately at full panel Hz (120 Hz), never 60/30 Hz. */
-		__atomic_store_n(&gFBLastPresentAbs, mach_absolute_time(), __ATOMIC_RELAXED);
+		{
+		uint64_t wake_now = mach_absolute_time();
+		__atomic_store_n(&gFBLastPresentAbs, wake_now, __ATOMIC_RELAXED);
+		__atomic_store_n(&gFBLastActivePresentAbs, wake_now, __ATOMIC_RELEASE);
+	}
 		__atomic_store_n(&gFBVsyncSlowed, 0u, __ATOMIC_RELEASE);
 	}
 	if (gFBClientsLock == NULL) {
@@ -3230,9 +3296,12 @@ IOMobileFramebufferUserClient::armVSync(void)
 	bool panelOff = (period_ns == 2000000000ULL);
 	uint64_t base_ns = period_ns;
 	if (!panelOff) {
-		/* v54: a static lit picture: 60 Hz after 2 s, fb_vsync_idle_hz after 5 s (ProMotion-like idle cadence) */
+		/* v54 + Wave-58: static or <=4 Hz untouched overlay -> 60 Hz after 2 s, fb_vsync_idle_hz after 5 s */
 		uint64_t sinceP = 0, sinceT = 0;
-		uint64_t lastP = __atomic_load_n(&gFBLastPresentAbs, __ATOMIC_RELAXED);
+		uint64_t lastP = __atomic_load_n(&gFBLastActivePresentAbs, __ATOMIC_ACQUIRE);
+		if (lastP == 0u) {
+			lastP = __atomic_load_n(&gFBLastPresentAbs, __ATOMIC_RELAXED);
+		}
 		uint64_t lastT = __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED);
 
 		absolutetime_to_nanoseconds(lastP != 0 && now > lastP ? now - lastP : 0, &sinceP);

@@ -20,6 +20,11 @@
   - **阶段 C（独立零虚拟机 APNs 开发中）**：当前原生独立 APNs 推送仍需在阶段 3 借 macOS 虚拟机/旧 Mac 一次性签发 1 年期专属 `apns_identity.p12`（签完即可永久关闭虚拟机）；**彻底脱离 macOS 虚拟机的纯机内独立 APNs 签发方案正在开发中**；
   - 完整教程、架构图与跨项目避坑清单见 **[docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)** 与 **[docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)**，可复现依赖构建脚本见 [`scripts/userland/build_nacd_deps.sh`](scripts/userland/build_nacd_deps.sh)。
 
+- **A+B 全动态容量分区与无损扩容 + 横屏控制中心/通知中心黑带修复（`main`）**：
+  - **A+B 全动态分区支持（256 GB / 512 GB / 1 TB 免重编、零空间浪费）**：在 `loader/loader.c`、`redwood_ufs.c`、`redwood_ufshc.{h,c}` 与 `userland/init.c` 中解除 512 GB `32 GiB` 起止 LBA/GUID 硬编码——**路线 A（双分区）**支持 `14 GiB` `unixnu`（全盘只读系统）+ 任意 `4–512 GiB` 独立 `unixnu_var`（老用户 `32 GiB + N GiB` 100% 兼容）；**路线 B（单分区）**支持直接划 1 个 `18–526 GiB` `unixnu`（前 `14 GiB` 硬件只读，`[14 GiB, 末尾)` 全量自动做 `/private/var`）；
+  - `init` 挂载已有较小 HFSX 卷后自动调用 `HFSIOC_RESIZE_VOLUME`（`hfs_extendfs`）在线扩展位图与备用卷头（真机实测 `18 GiB -> 96 GiB` 仅 232 ms，已实际写入 **31.4 GB / 占用 35 GiB** 零错误，原应用/照片/iCloud/越狱完整保留）；完整扩容与二次扩容教程见 **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)**，零依赖在线缩容工具见 [`scripts/host/nx789j_f2fs_resize.c`](scripts/host/nx789j_f2fs_resize.c)；
+  - **修复横屏控制中心 / 通知中心 448 px 水平黑带与液态玻璃花屏**：在 [pack_t155_full_platform.py](scripts/pack/pack_t155_full_platform.py) 默认恢复 `caenv=CA_DISABLE_FILTER_MERGING=1` 并关闭 `m2v-dyn-fb=1`，根治 `QuartzCore` 合并液态玻璃/背景模糊滤镜跨 Turnip GMEM `bin_h=448` 瓦片边界采样导致的黑带与青绿畸变（零跑分损耗）。
+
 - **第三方 App Store 应用原厂运行环境对齐（`v77`）**：
   - 在内核层针对 App Store 签名第三方应用补齐原厂 iOS 沙盒与系统环境一致性，显著改善金融/商业等对运行环境敏感类应用的兼容性与误报抑制；已实测农行 App 等主流银行应用可正常启动与日常使用（不含 Apple Pay 等硬件 SEP 强依赖项）；
   - 全程零 dylib 注入、不修改任何第三方 App 本体，不影响系统服务、SSH/Sileo 越狱环境及 GPU/相机等硬件加速能力。
@@ -60,7 +65,7 @@
 | CPU 与温控风扇 | 正常 | Oryon 3 档策略（`hw.nx789j_cpu_profile`），Geekbench 5 实测 2071 / 7375，支持主动风扇温控 |
 | 5G/LTE 基带与通话 | 正常 | 5G/LTE 数据、VoLTE 通话、短信、独立听筒与 `AMIC3` 主麦，`LUN 5` 永久只读 |
 | Wi-Fi 7 与蓝牙 5.4 | 正常 | WCN7860 80 MHz 2SS（L1.1 省电、秒级开关/扫描与固件异常自动切 5G），QCC2072 蓝牙与蓝牙音频 |
-| 存储与持久化 | 正常 | 只读 APFS 系统卷（7.72 GiB）+ 可写 HFSX+Journal `/private/var`（5.5 GiB，支持 FPFS `fsctl` 与原子 `clonefile`）+ 完整 `/private/var/mobile` USB MTP + CJK 字体包 |
+| 存储与持久化 | 正常 | 只读 APFS 系统卷（7.72 GiB）+ 可写 HFSX+Journal `/private/var`（默认 `unixnu` 单分区 18.0 GiB，或可选 `unixnu_var` 独立分区 `4–512 GiB` 自定义，已实测无损扩至 96 GiB；支持 FPFS `fsctl` 与原子 `clonefile`）+ 完整 `/private/var/mobile` USB MTP + CJK 字体包 |
 | 相机（四摄） | 可用（持续调优） | 主摄 / 超广角 / 2x ISZ / 前置 UDC 接入原厂多帧与 HDR 库；暗室场景较接近原厂，户外逆光/夜景及 `pLTMStats` 仍在完善 |
 | 传感器、GNSS 与 NFC | 正常 | ADSP 传感器、L1+L5 GNSS、ST21NFC、AW86927 线性马达与物理静音滑块 |
 | Apple ID、App Store 与 iCloud | 正常（非 ADP，零虚拟机） | 本地 `redwood_anisetted`（内置纯 C++20 零虚拟机 FairPlay 机器授权自动提取 `credential.bin`）+ `redwood_nacd`（纯 `arm64` Unicorn W^X 端侧 NAC 签名，180s 空闲释放）+ GSA/`*.icloud.com`/`cloudd` 全链路身份对齐与设置页干净退登 + 内核 `/dev/hakios_fp` 按页透明解密 + HFSX FPFS；全程无需 Mac / 虚拟机即可登录 Apple ID、使用 iCloud 存储空间/备忘录/云盘与下载安装原版 App Store 应用（含微信、农行 App 等）；独立 APNs 当前支持一次性签发 `apns_identity.p12` 后脱离虚拟机长连，**独立零虚拟机 APNs 正在开发中** |
@@ -116,19 +121,23 @@
 
 ---
 
-## 四、`unixnu` (`sda13`, `32 GiB`) 分区与四层硬件写锁布局
+## 四、`unixnu` (`sda13`) / `unixnu_var` (`sda14`) 分区与四层硬件写锁布局
 
-所有 iOS 26 数据隔离在 `LUN 0 /dev/block/sda13`（`unixnu`，精确容量 `32.0 GiB` = `34,359,738,368 B`，标准起始绝对 4K LBA `115,482,368`）内，不触碰 Android `userdata`、Slot B 或 `LUN 5 (sdf)`：
+所有 iOS 26 数据隔离在 LUN 0 尾部，不触碰 Android `userdata`、Slot B 或 `LUN 5 (sdf)`，支持两种完全向后兼容的布局：
 
-| `unixnu` 区间 | 相对 4K LBA | LUN 0 绝对 4K LBA | 硬件权限 | 用途 |
+1. **标准单分区 `unixnu`（`sda13`，`32.0 GiB` = `34,359,738,368 B`，标准起始绝对 4K LBA `115,482,368`）**：
+   - 未创建 `unixnu_var` 时，后 `18.0 GiB`（`[14, 32 GiB)`）为 `/dev/ufs_var` 可写数据卷；
+2. **推荐双分区扩容布局：`unixnu`（`sda13`，全盘只读系统）+ `unixnu_var`（`sda14`，`4 GiB – 512 GiB` 用户自定义容量）**：
+   - 从 Android `userdata` 尾部无损划出独立 Linux FS 分区 `unixnu_var`（置于 `userdata` 之后、`115,482,368` 之前，如 `64 GiB` / `96 GiB` / `128 GiB` / `256 GiB`）；同一份支持 `unixnu_var` 的启动镜像免重编自动识别实际容量并自动格式化/在线扩卷，此时 `sda13` 全盘保持硬件只读（老用户原 18 GiB 卷保留为离线备份）。详细步骤见 **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)**。
+
+| 分区与区间 | 相对 4K LBA | LUN 0 绝对 4K LBA | 硬件权限 | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
-| `[0, 13.80 GiB)`（当前 `7.720 GiB`） | `[0, 3,617,587)` | `[115,482,368, 119,099,955)` | **四层硬件只读** | 原厂 iOS 26.6.2 系统卷 `system-full-t119.apfs` |
-| `[13.80 GiB, 14.00 GiB)` | `[3,617,587, 3,670,016)` | `[119,099,955, 119,152,384)` | **四层硬件只读** | 前置保护带（余量 `6.280 GiB`） |
-| **`[14.00 GiB, 19.50 GiB)`（`5.50 GiB`）** | **`[3,670,016, 5,111,808)`** | **`[119,152,384, 120,594,176)`** | **唯一可写窗口** | 原生 HFSX+Journal `/private/var`（`/dev/ufs_var`） |
-| `[19.50 GiB, 20.00 GiB)` | `[5,111,808, 5,242,880)` | `[120,594,176, 120,725,248)` | **四层硬件只读** | 后置保护带（`512 MiB`） |
-| `[20.00 GiB, 20.073 GiB)` | `[5,242,880, ...)` | `[120,725,248, ...)` | **四层硬件只读** | `HKFONT01` CJK 字体包 |
+| `unixnu_var` (`sda14`, 可选 `4–512 GiB`) | `[0, N GiB)` | `∈ [4,350,760, 115,482,368)` 且 `> userdata` | **优先唯一可写窗口** | 独立 HFSX+Journal `/private/var`（存在时 `sda13` 全盘只读） |
+| `unixnu` `[0, 13.80 GiB)`（实占 `7.720 GiB`） | `[0, 3,617,587)` | `[115,482,368, 119,099,955)` | **四层硬件只读** | 原厂 iOS 26.6.2 系统卷 `system-full-t119.apfs` |
+| `unixnu` `[13.80 GiB, 14.00 GiB)` | `[3,617,587, 3,670,016)` | `[119,099,955, 119,152,384)` | **四层硬件只读** | 前置保护带（余量 `6.280 GiB`） |
+| `unixnu` **`[14.00 GiB, 32.00 GiB)`（`18.00 GiB`）** | **`[3,670,016, 8,388,608)`** | **`[119,152,384, 123,870,976)`** | **无 `sda14` 时唯一可写** | 默认 HFSX+Journal `/private/var`（启用 `sda14` 后自动锁定只读留作备份） |
 
-> **四层写保护**：① UEFI `loader/loader.c` 拦截 `WRITE(10)` 绝对 LBA；② XNU `redwood_ufs.c` 拒收 `< 14 GiB` 写窗，`/dev/ufs_unixnu` 只读返回 `EROFS`；③ XNU `redwood_ufshc.{h,c}` 门铃前校验 UCD，仅放行 LUN 0 `[119152384, 120594176)`；④ XNU `apfs_vfsops.c` 挂载只读不赋 `dev.write`。
+> **四层双包络硬件写保护**：① UEFI `loader/loader.c` 校验 GPT 零重叠与 `userdata` 边界并拦截 `WRITE(10)` 绝对 LBA；② XNU `redwood_ufs.c` 核验唯一可写分区边界，`/dev/ufs_unixnu` 永久只读返回 `EROFS`；③ XNU `redwood_ufshc.{h,c}` 门铃前校验 UCD，编译期双包络互斥围栏确保 `[115,482,368, 119,152,384)` 只读 APFS、`< 4,350,760` 系统分区、备份 GPT 与非 LUN 0（含 LUN 5）数学上绝对不可达；④ XNU `apfs_vfsops.c` 挂载只读不赋 `dev.write`。
 
 ---
 
@@ -209,9 +218,8 @@ adb shell "su -c 'readlink -f /dev/block/by-name/unixnu; blockdev --getsize64 /d
 # 34359738368
 ```
 
-> **LBA 核对提醒**：预编译启动镜像中的四层硬件写锁针对标准 `unixnu` 起始绝对 4K LBA **`115,482,368`** 编译。请先运行 `adb shell "su -c 'sgdisk --info=13 /dev/block/sda'"` 核对你的 `unixnu` 起始 LBA：
-> - 若起始 4K LBA 为 `115,482,368`，可直接使用本 Release 预编译启动镜像；
-> - 若因地区固件或扩容方案不同导致起始 LBA 不一致，请按第六节将 `loader/loader.c` 与 `patches/xnu-12377/added/bsd/dev/redwood_ufshc.h` 中的 `ABS_WRITE_FIRST`/`ABS_WRITE_END` 改为 `起始4K_LBA + 3670016` / `+ 5111808` 后重编 `loader` 与 XNU 内核。
+> **自由选择容量（免重编、零空间浪费，支持 256 GB / 512 GB / 1 TB）**：
+> - `main` 新版镜像已全面支持 **A+B 全动态分区**：新用户既可直接建 **1 个自定义大小 `unixnu`（≥ 18 GiB，如 128 GiB → 自动前 14 GiB 系统 + 后 114 GiB 数据）**，也可建 **`14 GiB unixnu` + 任意大小 `unixnu_var`（4–512 GiB）**，均**零空间浪费、无需改代码重编**；老 32 GiB 用户也可无损增建 `unixnu_var` 自动在线扩卷。详见 **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)**（若使用旧版 `v77` 预编译镜像则仍需遵守 512 GB `32 GiB` 起点 `115,482,368`）。
 
 ---
 
@@ -251,7 +259,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir .
 3. 校验全部 6 个 LUN 的 GPT CRC，将 `boot_a` 设为单次试启（`retries=1`，确保任意启动失败都能自动回退至完好无损的 **Android `_b`**）并重启进入 iOS 26。
 
 **首次冷启说明**：
-- 首次启动约 `35–45 秒` 亮屏进入 iOS 26 桌面；系统检测到 `[14, 19.5 GiB)` 为空时会自动将其格式化为 `5.5 GiB` 原生 **HFSX+Journal** 并挂载 `/private/var`，此后每次冷启直接挂载持久数据卷（Wi-Fi、蓝牙配对、照片、Sileo 与越狱插件均会保留）。
+- 首次启动约 `35–45 秒` 亮屏进入 iOS 26 桌面；系统检测到数据卷为空时会自动将其格式化为原生 **HFSX+Journal**（默认 `unixnu [14, 32 GiB)` 为 `18.0 GiB`，若已建独立 `unixnu_var` 分区则按实际 `4–512 GiB` 容量格式化或自动在线扩卷）并挂载 `/private/var`，此后每次冷启直接挂载持久数据卷（Wi-Fi、蓝牙配对、照片、Sileo 与越狱插件均会保留）。
 
 ---
 

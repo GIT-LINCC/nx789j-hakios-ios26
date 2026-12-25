@@ -416,10 +416,10 @@ int main(void)
     hc_make_write(&c, 0, 1, (uint32_t)F, 1);
     c.upiu[25] = 0x01; /* cdb[9] control */
     expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C40 WRITE(10) cdb[9]!=0");
-    /* Runtime window tampering wider than compile-time Layer 1 bounds MUST be refused! */
+    /* Runtime window tampering outside compile-time Layer 1 bounds MUST be refused! */
     hc_make_write(&c, 0, 1, (uint32_t)F, 1);
-    expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F - 1, E, "C41 runtime write_first < compile-time F refused");
-    expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E + 1, "C42 runtime write_end > compile-time E refused");
+    expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, UFSHC_NX_DEDVAR_MIN_FIRST - 1, E, "C41 runtime write_first < compile-time min refused");
+    expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, F + UFSHC_NX_DEDVAR_MAX_BLOCKS + 1, "C42 runtime window > 512 GiB max refused");
     expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, E, F, "C43 inverted runtime window [E, F) refused");
     expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, F, "C44 empty runtime window [F, F) refused");
     /* Narrowed runtime window rejects outside narrowed range even though inside [F, E) */
@@ -547,7 +547,74 @@ int main(void)
         }
     }
 
-    assert(g_cases >= 80);
+    /* === Suite G: Dedicated LUN 0 unixnu_var (96.0 GiB [90316544, 115482368)) two-envelope fence === */
+    {
+        const uint64_t DF = 90316544ULL;     /* sda14 unixnu_var first LBA (strictly past userdata 90316543) */
+        const uint64_t DE = 115482368ULL;    /* sda14 end == sda13 unixnu start (RO APFS boundary) */
+        const uint64_t DBYTES = (DE - DF) * 4096ULL; /* exact 96.000 GiB = 103,079,215,104 B */
+
+        assert(DE - DF == 25165824ULL);
+        assert(DBYTES == (96ULL << 30));
+
+        /* Positive: armed dedicated 96 GiB window permits WRITE(10) & SYNC(10) strictly inside [DF, DE) */
+        hc_make_write(&c, 0, 1, (uint32_t)DF, 1);
+        expect_res(true, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G1 dedicated unixnu_var first LBA DF");
+        hc_make_write(&c, 0, 2, (uint32_t)(DE - 1), 1);
+        expect_res(true, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G2 dedicated unixnu_var last LBA DE-1");
+        hc_make_write(&c, 0, 3, (uint32_t)(DE - 64), 64);
+        expect_res(true, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G3 dedicated unixnu_var trailing 64 blks");
+        hc_make_sync(&c, 0, 4);
+        expect_res(true, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G4 dedicated unixnu_var SYNC(10)");
+
+        /* Negative: userdata tail (DF-1), RO APFS start (DE), legacy unixnu var (F), and LUN 5 MUST fail */
+        hc_make_write(&c, 0, 5, (uint32_t)(DF - 1), 1);
+        expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G5 DF-1 (Android userdata tail!) refused");
+        hc_make_write(&c, 0, 6, (uint32_t)(DF - 1), 2);
+        expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G6 straddling userdata/unixnu_var refused");
+        hc_make_write(&c, 0, 7, (uint32_t)DE, 1);
+        expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G7 DE (RO unixnu APFS start!) refused");
+        hc_make_write(&c, 0, 8, (uint32_t)(DE - 1), 2);
+        expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G8 straddling unixnu_var/APFS refused");
+        hc_make_write(&c, 0, 9, (uint32_t)F, 1);
+        expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, DF, DE, "G9 legacy unixnu var LBA refused when dedicated armed");
+        hc_make_write(&c, 5, 10, (uint32_t)DF, 1);
+        expect_res(false, c.upiu, c.dw0, ALL_LUNS, true, DF, DE, "G10 LUN 5 refused under dedicated window");
+
+        /* Negative: compile-time fence rejects windows < rawdump/userdata, > 512 GiB, or > 32-bit LBA */
+        hc_make_write(&c, 0, 11, (uint32_t)DF, 1);
+        expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, DF, DF + UFSHC_NX_DEDVAR_MAX_BLOCKS + 1,
+            "G11 tampered window > 512 GiB max refused");
+        expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, DF, 0x100000000ULL,
+            "G12 tampered window > 32-bit WRITE(10) LBA refused");
+        expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, UFSHC_NX_DEDVAR_MIN_FIRST - 1, DE,
+            "G13 tampered window below UFSHC_NX_DEDVAR_MIN_FIRST refused");
+
+        /* Route A (14 GiB unixnu + 114 GiB unixnu_var) & Route B (single 128 GiB unixnu [14, 128 GiB)) */
+        {
+            const uint64_t R_AF = 90316544ULL;
+            const uint64_t R_AE = 120200960ULL;  /* 114 GiB dedicated unixnu_var right before 14 GiB unixnu */
+            const uint64_t R_BF = 93986560ULL;   /* single 128 GiB unixnu: start 90316544 + 14 GiB (3670016) */
+            const uint64_t R_BE = 123870976ULL;  /* end of 512 GB LUN 0 */
+            hc_make_write(&c, 0, 12, (uint32_t)R_AF, 1);
+            expect_res(true, c.upiu, c.dw0, LUN0_ONLY, true, R_AF, R_AE, "G14 Route A 14G+114G start ok");
+            hc_make_write(&c, 0, 13, (uint32_t)(R_AE - 1), 1);
+            expect_res(true, c.upiu, c.dw0, LUN0_ONLY, true, R_AF, R_AE, "G15 Route A 14G+114G end ok");
+            hc_make_write(&c, 0, 14, (uint32_t)R_AE, 1);
+            expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, R_AF, R_AE, "G16 Route A RO 14G unixnu start refused");
+            hc_make_write(&c, 0, 15, (uint32_t)R_BF, 1);
+            expect_res(true, c.upiu, c.dw0, LUN0_ONLY, true, R_BF, R_BE, "G17 Route B 128G unixnu [14G,128G) start ok");
+            hc_make_write(&c, 0, 16, (uint32_t)(R_BF - 1), 1);
+            expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, R_BF, R_BE, "G18 Route B 128G unixnu RO APFS (<14G) refused");
+        }
+
+        /* Bounded byte-span helper for 96 GiB */
+        assert(ufs_var_write_span_bounded(0, 4096ULL, DBYTES) == true);                g_cases++;
+        assert(ufs_var_write_span_bounded(DBYTES - 4096ULL, 4096ULL, DBYTES) == true); g_cases++;
+        assert(ufs_var_write_span_bounded(DBYTES, 4096ULL, DBYTES) == false);          g_cases++;
+        assert(ufs_var_write_span_bounded(DBYTES - 4096ULL, 8192ULL, DBYTES) == false); g_cases++;
+    }
+
+    assert(g_cases >= 95);
     printf("UFS_VAR_HOST_ASAN_UBSAN_PASS cases=%u refused=%llu\\n", g_cases, (unsigned long long)hc_refused);
     return 0;
 }

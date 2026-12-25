@@ -104,6 +104,14 @@ rwmtp_clamp_sync_timeout_ms(uint32_t req_ms)
 	}
 	return req_ms;
 }
+
+/* Wave-58: non-I/O metadata/event opens (e.g. launchd PathState O_EVTONLY, neither FREAD nor FWRITE)
+ * must NEVER claim the exclusive MTP responder slot or trigger EBUSY crash-loops on redwood_mtpd. */
+static inline bool
+rwmtp_flags_need_exclusive(int flags, int rw_mask)
+{
+	return (flags & rw_mask) != 0;
+}
 /* ---- End pure Wave 18 /dev/redwood-mtp wait & telemetry helpers ---- */
 
 #if !defined(RWMTP_HOST_TEST) && !defined(RWMTP_USERSPACE)
@@ -145,8 +153,11 @@ rwmtp_on_io_wakeup(void)
 }
 
 static int
-rwmtp_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+rwmtp_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 {
+	if (!rwmtp_flags_need_exclusive(flags, FREAD | FWRITE)) {
+		return 0;
+	}
 	lck_mtx_lock(&rwmtp_lock);
 	if (rwmtp_open_count > 0) {
 		lck_mtx_unlock(&rwmtp_lock);
@@ -164,8 +175,11 @@ rwmtp_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
 }
 
 static int
-rwmtp_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+rwmtp_close(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 {
+	if (!rwmtp_flags_need_exclusive(flags, FREAD | FWRITE)) {
+		return 0;
+	}
 	lck_mtx_lock(&rwmtp_lock);
 	__atomic_store_n(&rwmtp_open_count, 0, __ATOMIC_RELEASE);
 	qcom_usb_mtp_set_callbacks(NULL, qcom_usb_wake_worker);

@@ -1,0 +1,140 @@
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -4669,6 +4669,8 @@
+ @property(atomic) BOOL committed,failedLocally;
+ @property(nonatomic) BOOL nativePresentation;
+ @property(nonatomic) BOOL hasEventWait;
++@property(nonatomic) BOOL hadPresent;
++@property(nonatomic) uint32_t primarySurfaceId;
+ @property(atomic) BOOL submitted;   // the runtime has been given the commit (the encoding thread's half of it, -submit)
+ @property(nonatomic) uint64_t committedUs;
+ @property(nonatomic) uint32_t commitIndex;
+@@ -7769,6 +7771,43 @@
+  }
+  return v!=0;
+ }
++static std::atomic<uint32_t> gPresentTraceCount{0};
++static std::atomic<uint64_t> gPresentTraceLastCheckUs{0};
++static std::atomic<bool> gPresentTraceFlag{false};
++static bool presentTraceActive() {
++ if(nativeIsRenderServer())return false;
++ if(gPresentTraceCount.load(std::memory_order_relaxed)>=250u)return false;
++ const uint64_t now=nowUs();
++ const uint64_t prev=gPresentTraceLastCheckUs.load(std::memory_order_relaxed);
++ if(now-prev>=250000ull) {
++  gPresentTraceLastCheckUs.store(now,std::memory_order_relaxed);
++  const bool on=(access("/tmp/m2v_present_trace",F_OK)==0);
++  if(!on)gPresentTraceCount.store(0,std::memory_order_relaxed);
++  gPresentTraceFlag.store(on,std::memory_order_relaxed);
++  return on;
++ }
++ return gPresentTraceFlag.load(std::memory_order_relaxed);
++}
++static void presentTraceLine(const char *fmt, ...) __attribute__((format(printf,1,2)));
++static void presentTraceLine(const char *fmt, ...) {
++ const uint32_t n=gPresentTraceCount.fetch_add(1u,std::memory_order_relaxed);
++ if(n>=250u)return;
++ char buf[320];
++ va_list ap;va_start(ap,fmt);int len=vsnprintf(buf,sizeof(buf),fmt,ap);va_end(ap);
++ if(len<=0)return;
++ if(len>=(int)sizeof(buf))len=(int)sizeof(buf)-1;
++ int fd=open("/tmp/m2v_present_trace.log",O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0666);
++ if(fd>=0){(void)write(fd,buf,(size_t)len);close(fd);}
++}
++static uint32_t drawableSurfaceId(id<MTLDrawable> drawable) {
++ if(!drawable || ![drawable respondsToSelector:@selector(texture)])return 0;
++ id tex=((id(*)(id,SEL))objc_msgSend)(drawable,@selector(texture));
++ if([tex isKindOfClass:[NBTexture class]]) {
++  IOSurfaceRef s=((NBTexture *)tex).surface;
++  if(s)return IOSurfaceGetID(s);
++ }
++ return 0;
++}
+ 
+ @implementation NBCommandBuffer {
+  std::vector<IOSurfaceRef> _countedSurfaces;
+@@ -7787,7 +7826,7 @@
+  }
+ }
+ - (void)noteSurfaceWrite:(NBTexture *)texture {
+- if(texture.surface)self.nativePresentation=YES;
++ if(texture.surface){self.nativePresentation=YES;if(!self.primarySurfaceId)self.primarySurfaceId=IOSurfaceGetID(texture.surface);}
+ }
+ // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
+ static char kUserDictionaryKey;
+@@ -8412,10 +8451,26 @@
+  }
+ }
+ // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
+-- (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
+-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
++- (void)presentDrawable:(id<MTLDrawable>)drawable {
++ self.hadPresent=YES;
++ const uint32_t sid=drawableSurfaceId(drawable);
++ if(sid && !self.primarySurfaceId)self.primarySurfaceId=sid;
++ if(presentTraceActive())presentTraceLine("PRES kind=now cb=%u q=%p sid=%u passes=%u nat=%d t=%llu tid=%u\n",self.commitIndex,(__bridge void *)_queue,sid,encodedWork.passes,(int)self.nativePresentation,(unsigned long long)nowUs(),threadIdLow());
++ [self addCompletedHandler:^(id<MTLCommandBuffer> done){if(presentTraceActive())presentTraceLine("DO_PRES kind=now cb=%u sid=%u t=%llu tid=%u\n",((NBCommandBuffer *)done).commitIndex,sid,(unsigned long long)nowUs(),threadIdLow());[drawable present];}];
++}
++- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {
++ self.hadPresent=YES;
++ const uint32_t sid=drawableSurfaceId(drawable);
++ if(sid && !self.primarySurfaceId)self.primarySurfaceId=sid;
++ if(presentTraceActive())presentTraceLine("PRES kind=atTime cb=%u q=%p sid=%u passes=%u nat=%d at=%.6f t=%llu tid=%u\n",self.commitIndex,(__bridge void *)_queue,sid,encodedWork.passes,(int)self.nativePresentation,time,(unsigned long long)nowUs(),threadIdLow());
++ [self addCompletedHandler:^(id<MTLCommandBuffer> done){if(presentTraceActive())presentTraceLine("DO_PRES kind=atTime cb=%u sid=%u at=%.6f t=%llu tid=%u\n",((NBCommandBuffer *)done).commitIndex,sid,time,(unsigned long long)nowUs(),threadIdLow());[drawable presentAtTime:time];}];
++}
+ - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+- [self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];
++ self.hadPresent=YES;
++ const uint32_t sid=drawableSurfaceId(drawable);
++ if(sid && !self.primarySurfaceId)self.primarySurfaceId=sid;
++ if(presentTraceActive())presentTraceLine("PRES kind=afterDur cb=%u q=%p sid=%u passes=%u nat=%d dur=%.6f t=%llu tid=%u\n",self.commitIndex,(__bridge void *)_queue,sid,encodedWork.passes,(int)self.nativePresentation,duration,(unsigned long long)nowUs(),threadIdLow());
++ [self addCompletedHandler:^(id<MTLCommandBuffer> done){if(presentTraceActive())presentTraceLine("DO_PRES kind=afterDur cb=%u sid=%u dur=%.6f t=%llu tid=%u\n",((NBCommandBuffer *)done).commitIndex,sid,duration,(unsigned long long)nowUs(),threadIdLow());[drawable presentAfterMinimumDuration:duration];}];
+ }
+ - (void)enqueue {
+  if(self.committed){[self refuse:@"enqueue after commit"];return;}
+@@ -8550,6 +8605,12 @@
+  }
+  // The runtime reports Vulkan's DeviceLost as Metal's code 11 (see -error).
+  const bool lost=!self.failedLocally && nmb_command_buffer_metal_error_code(_handle)==11;
++ if((self.nativePresentation || self.hadPresent || encodedWork.passes==0) && presentTraceActive()) {
++  presentTraceLine("FINISH cb=%u q=%p cq=%p nat=%d pres=%d passes=%u sid=%u nComp=%lu t=%llu tid=%u\n",
++   self.commitIndex,(__bridge void *)_queue,(__bridge void *)_queue.completionQueue,
++   (int)self.nativePresentation,(int)self.hadPresent,encodedWork.passes,
++   self.primarySurfaceId,(unsigned long)completedHandlers.count,(unsigned long long)nowUs(),threadIdLow());
++ }
+  dispatch_queue_t queue=_queue.completionQueue;
+  if(!queue) {
+   frontStage(traceNumber,self.commitIndex,12);
+@@ -8620,6 +8681,12 @@
+  // G58-v84: Wait for vkQueueSubmit2 (wait_scheduled, CPU-only <1ms) on ALL IOSurface-writing
+  // commits (RenderServer AND client games without cross-CB event waits) so RedwoodGPU has
+  // always stamped surface->drawnOn[1]=F_N before [drawable present] reaches backboardd.
++ if((self.nativePresentation || self.hadPresent || encodedWork.passes==0) && presentTraceActive()) {
++  presentTraceLine("COMMIT cb=%u q=%p cq=%p nat=%d pres=%d evW=%d passes=%u sid=%u t=%llu tid=%u\n",
++   self.commitIndex,(__bridge void *)_queue,(__bridge void *)_queue.completionQueue,
++   (int)self.nativePresentation,(int)self.hadPresent,(int)self.hasEventWait,
++   encodedWork.passes,self.primarySurfaceId,(unsigned long long)nowUs(),threadIdLow());
++ }
+  if(self.nativePresentation && (nativeIsRenderServer() || (!self.hasEventWait && appPresentWaitScheduledEnabled()))) {
+   encodeDrain();
+   if(!self.failedLocally && _handle) {
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -42,7 +42,7 @@
+ // M36-4: Explicit NUL-terminated component ID in __TEXT,__cstring so live bundle probes never
+ // collide with non-NUL Rust &str literals in libnative_metal_bridge_gpu28.a.
+ __attribute__((used)) static const char kRedwoodMetalComponentId[] =
+-    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g58-v84";
++    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g59-v85";
+ __attribute__((used)) static const char *volatile kRedwoodMetalComponentIdRef = kRedwoodMetalComponentId;
+ static bool gFillsSystemCache;
+ static bool gSystemCacheReaderTried;
+@@ -789,7 +789,7 @@
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+         const bool oopPrimerPresent = (access("/redwood/bin/redwood-metal-primer", X_OK) == 0);
+         const bool inProcPrimeEnabled = primeEnabled && (!oopPrimerPresent || bootArgSet("gpu-prime-inproc=1"));
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",

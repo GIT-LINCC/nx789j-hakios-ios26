@@ -576,6 +576,18 @@ iris_qc10c_size_wh(uint32_t coded_w, uint32_t coded_h)
 	return iris_align(ym + y + uvm + uv, 4096u);
 }
 
+/*
+ * Upstream Linux qcom/iris defaults HFI_PROP_DECODE_ORDER_OUTPUT to 0 (display/POC order)
+ * so VPU35 firmware reorders B-frame pyramids in DPB before emitting linear RAW frames.
+ * Synchronous VideoToolbox callers that require 1-in-1-out emission opt in via
+ * IRIS_DEC_FLAG_DECODE_ORDER -> s->dec_decode_order = true -> 1u.
+ */
+static inline uint32_t
+iris_dec_decode_order_output(const struct iris_session *s)
+{
+	return (s != NULL && s->dec_decode_order) ? 1u : 0u;
+}
+
 /* ---- Pure v58-w34 COMV buffer count helper (host-testable, FP_ARITH=0) ----------------------- */
 static inline uint32_t
 iris_dec_comv_count(uint32_t w, uint32_t h)
@@ -912,10 +924,11 @@ iris_dec_start_output_inner(struct iris_session *s)
 	s->dec_out_head = 0;
 	s->dec_out_tail = 0;
 	uint32_t ci = (s->psc_seen & (1u << PSC_COLOR)) != 0u ? s->psc_values[PSC_COLOR] : 0u;
-	iris_say("dec psc ok sid=%u codec=%u coded=%ux%u disp=%ux%u 10bit=%u min=%u y=%ux%u vui=%u/%u/%u/%u\n",
+	iris_say("dec psc ok sid=%u codec=%u coded=%ux%u disp=%ux%u 10bit=%u min=%u y=%ux%u vui=%u/%u/%u/%u dec_order=%u\n",
 	    s->wire_session_id, s->codec_type, coded_w, coded_h, s->width, s->height,
 	    s->is_10bit ? 1u : 0u, count, s->y_stride, s->y_scanlines,
-	    (ci >> 16) & 0xffu, (ci >> 8) & 0xffu, ci & 0xffu, (ci >> 25) & 1u);
+	    (ci >> 16) & 0xffu, (ci >> 8) & 0xffu, ci & 0xffu, (ci >> 25) & 1u,
+	    iris_dec_decode_order_output(s));
 	if ((iris_is_4k_p010(s->width, s->height, s->is_10bit) ||
 	     iris_dec_post_psc_needs_high_bw(s->width, s->height, s->is_10bit)) &&
 	    g_iris.target_mc0_bw_kbps < (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS) {
@@ -1444,7 +1457,7 @@ iris_hfi_dec_session_open(struct iris_session *s)
 	if (!pkt_add_u32(&b, HFI_PROP_CODEC, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_NONE, codec) ||
 	    !pkt_add_u32(&b, HFI_PROP_DEC_DEFAULT_HEADER, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0u) ||
 	    !pkt_add_u32(&b, HFI_PROP_BITSTREAM_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, (s->width << 16) | s->height) ||
-	    !pkt_add_u32(&b, HFI_PROP_DECODE_ORDER_OUTPUT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 1u) ||
+	    !pkt_add_u32(&b, HFI_PROP_DECODE_ORDER_OUTPUT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, iris_dec_decode_order_output(s)) ||
 	    !pkt_add_u32(&b, HFI_PROP_STAGE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_NONE, 1u) ||
 	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, iris_dec_comv_count(s->width, s->height)) ||
 	    !iris_cmdq_write(&b)) return EIO;

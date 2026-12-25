@@ -360,4 +360,9 @@ redwood_input_init(void)
 
 		hakios_fairplay_init();        /* Wave 43: In-kernel apple_protect_pager FairPlay crypter (/dev/hakios_fp) */
 	}
+	{
+		extern void hakios_dada_fb_dev_init(void);
+
+		hakios_dada_fb_dev_init();     /* Read-only /dev/redwood-fb live scanout capture device */
+	}
 }

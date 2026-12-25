@@ -40,6 +40,7 @@
 #define IRIS_COLOR_SPACE_P3_D65         3u      /* Display P3 D65 (primaries=12) */
 #define IRIS_COLOR_SPACE_BT601          4u      /* SDR BT.601 (SMPTE-C / EBU-3213, matrix=6) */
 #define IRIS_COLOR_FLAG_10BIT_P010      0x10u   /* bit 4: 10-bit P010 input + HEVC Main10 profile */
+#define IRIS_DEC_FLAG_DECODE_ORDER      0x20u   /* bit 5: Decoder requests HFI_PROP_DECODE_ORDER_OUTPUT=1 (sync/low-latency) */
 /* Optional exact ITU-T H.273 CICP triplet in unused bits 8..31 (0 = derive from IRIS_COLOR_SPACE_*) */
 #define IRIS_COLOR_MATRIX_SHIFT         8u      /* bits 8..15: matrix_coeffs (H.273) */
 #define IRIS_COLOR_MATRIX_MASK          0x0000ff00u

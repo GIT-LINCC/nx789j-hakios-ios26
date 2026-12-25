@@ -126,10 +126,12 @@ CMDLINE_RETIRED_DEFAULT_TOKENS = (
 )
 
 # v58/v59 production live boot-args promoted to default so standard invocations
-# always keep full 1100 MHz Adreno 830, zero-copy scanout, dynamic FB, and Core0 idle
+# always keep full 1100 MHz Adreno 830, zero-copy scanout, and Core0 idle
 # (every token remains 100% overridable via --add-boot-arg / --drop-boot-arg).
+# Keep CA_DISABLE_FILTER_MERGING=1 enabled and m2v-dyn-fb=1 OFF by default to prevent
+# QuartzCore merged Liquid Glass / CABackdropLayer GMEM bin-seam black bands (448 px pitch)
+# and chromatic refraction glitches in landscape Control Center / Notification Center.
 DEFAULT_LIVE_ADD_BOOT_ARGS = (
-    "m2v-dyn-fb=1",
     "tu-autotune=0",
     "dadagpu_mhz=1100",
     "dadascan_zc=1",
@@ -137,7 +139,6 @@ DEFAULT_LIVE_ADD_BOOT_ARGS = (
     "core0_idle=2",
 )
 DEFAULT_LIVE_DROP_BOOT_ARGS = (
-    "caenv=CA_DISABLE_FILTER_MERGING=1",
     "dadagpu_mhz=832",
 )
 
@@ -987,18 +988,20 @@ for req in \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
   "$SYNC/userland/redwood_mtpd.c" \
   "$SYNC/userland/com.redwood.mtpd.plist" \
+  "$SYNC/patches/xnu-12377/added/bsd/dev/redwood_fb.h" \
+  "$SYNC/userland/redwood_fbcap.c" \
   "$SYNC/userland/redwood_metal_primer.mm" \
   "$SYNC/userland/com.redwood.metal-primer.plist" \
   "$SYNC/userland/redwood_fp_f2.c" \
   "$SYNC/userland/redwood_fp_f2.h" \
-  "$SYNC/scripts/userland/mk_commcenter_bb.py" \
-  "$SYNC/scripts/userland/gen_vision_mrc_model.py" \
-  "$SYNC/scripts/userland/build_inject26_t112.py" \
   "$SYNC/userland/redwood_fp_enroll.h" \
   "$SYNC/userland/redwood_fp_enroll.cpp" \
   "$SYNC/userland/redwood_fp_enroll_assets.h" \
   "$SYNC/userland/redwood_nacd.mm" \
   "$SYNC/userland/com.redwood.nacd.plist" \
+  "$SYNC/scripts/userland/mk_commcenter_bb.py" \
+  "$SYNC/scripts/userland/gen_vision_mrc_model.py" \
+  "$SYNC/scripts/userland/build_inject26_t112.py" \
   "$SYNC/scripts/userland/build_sensors_bridge_t114.py" \
   "$SYNC/scripts/userland/build_settings_fix_t113.py" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
@@ -1124,7 +1127,7 @@ file "$BIN_OUT/libredwood-vt.dylib" | grep -q "arm64e (caps: PAC00)"
 ! grep -qia "annibale" "$BIN_OUT/libredwood-vt.dylib"
 VT_SYMS="$("$NM_BIN" -gU "$BIN_OUT/libredwood-vt.dylib")"
 for vsym in _H8Register _HEVCH9EncoderRegister _nx789j_vt_register_decoders _nx789j_vt_register_encoders; do
-  echo "$VT_SYMS" | grep -q "$vsym" || {{ echo "MISSING SYM in libredwood-vt: $vsym" >&2; exit 1; }}
+  grep -q -- "$vsym" <<< "$VT_SYMS" || {{ echo "MISSING SYM in libredwood-vt: $vsym" >&2; exit 1; }}
 done
 echo "  [2b/12] libredwood-vt.dylib (3-TU arm64e PAC00 native VT plugin, 0 PrivateFrameworks/Metal) OK ($(stat -c%s "$BIN_OUT/libredwood-vt.dylib") B)"
 
@@ -1191,7 +1194,7 @@ for sym in \
   _isp_spectra_m4_enabled \
   _pdaf_compute_step_dac \
   _pdaf_needs_glitch_confirm; do
-  echo "$TORCH_SYMS" | grep -q "$sym" || {{ echo "MISSING SYM in torch26: $sym" >&2; exit 1; }}
+  grep -q -- "$sym" <<< "$TORCH_SYMS" || {{ echo "MISSING SYM in torch26: $sym" >&2; exit 1; }}
 done
 grep -qa "v58-w10-arkit-overcost-v1" "$BIN_OUT/libredwood-torch26.dylib"
 grep -qa "kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix" "$BIN_OUT/libredwood-torch26.dylib"
@@ -1519,10 +1522,10 @@ xnu-clang++ -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
   -I"$USR" -I"$ANI_DEPS/apple-auth/include" -I"$ANI_DEPS/arm64e/aa_inc" -I"$ANI_DEPS/mbedtls/include" \
   "$USR/redwood_anisetted.mm" \
+  "$USR/redwood_fp_enroll.cpp" \
   "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a" \
   "$ANI_DEPS/arm64e/libmbedcrypto_arm64e.a" \
   -framework Foundation -framework Security \
-  "$USR/redwood_fp_enroll.cpp" \
   -o "$BIN_OUT/redwood_anisetted"
 "$CODESIGN" -f -s - "$BIN_OUT/redwood_anisetted"
 "$CODESIGN" -v "$BIN_OUT/redwood_anisetted"
@@ -1532,6 +1535,8 @@ grep -qa "midFinishProvisioning" "$BIN_OUT/redwood_anisetted"
 grep -qa "kbsync" "$BIN_OUT/redwood_anisetted"
 grep -qa "/v1/fairplay/status" "$BIN_OUT/redwood_anisetted"
 grep -qa "/v1/fairplay/scan" "$BIN_OUT/redwood_anisetted"
+grep -qa "/v1/fairplay/auto_enroll" "$BIN_OUT/redwood_anisetted"
+grep -qa "/v1/fairplay/enroll_status" "$BIN_OUT/redwood_anisetted"
 ! grep -qia "annibale" "$BIN_OUT/redwood_anisetted"
 echo "  [10h/18] redwood_anisetted (arm64e PAC00 clean-room MIT apple-auth + zero-VM fp_enroll + kqueue fpdec) OK ($(stat -c%s "$BIN_OUT/redwood_anisetted") B)"
 
@@ -1565,8 +1570,6 @@ grep -qa "nac-sign" "$BIN_OUT/redwood_nacd"
 ! grep -qia "annibale" "$BIN_OUT/redwood_nacd"
 echo "  [10h2/20] redwood_nacd (arm64 non-PAC Unicorn W^X zero-VM NAC daemon, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_nacd") B)"
 
-grep -qa "/v1/fairplay/auto_enroll" "$BIN_OUT/redwood_anisetted"
-grep -qa "/v1/fairplay/enroll_status" "$BIN_OUT/redwood_anisetted"
 # 2.10i arm64e redwood_fpdec (v58-wave14: pure-C FairPlay cryptid=1 offline decryptor, CommonCrypto/libSystem only, 0 PrivateFrameworks)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -Wall -Wextra -Werror \
@@ -1610,6 +1613,21 @@ grep -qa "/dev/redwood-mtp" "$BIN_OUT/redwood_mtpd"
 grep -qa "microsoft.com: 1.0;" "$BIN_OUT/redwood_mtpd"
 ! grep -qia "annibale" "$BIN_OUT/redwood_mtpd"
 echo "  [10k/21] redwood_mtpd (arm64e PAC00 zero-power pure-C USB MTP 1.1 responder, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_mtpd") B)"
+
+# 2.10m arm64e redwood_fbcap (high-FPS read-only /dev/redwood-fb video/screenshot CLI, 0 PrivateFrameworks)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -O2 -Wall -Wextra -Werror \
+  -I"$DEV_INC" \
+  "$USR/redwood_fbcap.c" \
+  -lz \
+  -o "$BIN_OUT/redwood_fbcap"
+"$CODESIGN" -f -s - "$BIN_OUT/redwood_fbcap"
+"$CODESIGN" -v "$BIN_OUT/redwood_fbcap"
+file "$BIN_OUT/redwood_fbcap" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BIN_OUT/redwood_fbcap" | grep -q "PrivateFrameworks"
+grep -qa "/dev/redwood-fb" "$BIN_OUT/redwood_fbcap"
+! grep -qia "annibale" "$BIN_OUT/redwood_fbcap"
+echo "  [10m/23] redwood_fbcap (arm64e PAC00 /dev/redwood-fb capture CLI, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_fbcap") B)"
 
 # 2.10l arm64e redwood-metal-primer (G50/v71: out-of-process isolated Metal shader cache primer & sweep gate, 0 PrivateFrameworks)
 xnu-clang++ -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
@@ -1778,6 +1796,8 @@ install -m 0755 "$BIN_OUT/redwood_bio_ctl" "$STAGE/bin/redwood_bio_ctl"
 install -m 0755 "$BIN_OUT/libredwood26_bio.dylib" "$STAGE/lib/libredwood26_bio.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_ne.dylib" "$STAGE/lib/libredwood26_ne.dylib"
 install -m 0755 "$BIN_OUT/redwood_anisetted" "$STAGE/bin/redwood_anisetted"
+install -m 0755 "$BIN_OUT/redwood_nacd" "$STAGE/bin/redwood_nacd"
+"$CODESIGN" -v "$STAGE/bin/redwood_nacd"
 install -m 0755 "$BIN_OUT/redwood_fpdec" "$STAGE/bin/redwood_fpdec"
 "$CODESIGN" -v "$STAGE/bin/redwood_fpdec"
 install -m 0755 "$BIN_OUT/pandora_sink" "$STAGE/bin/pandora_sink"
@@ -1785,10 +1805,13 @@ install -m 0755 "$BIN_OUT/pandora_sink" "$STAGE/bin/pandora_sink"
 install -m 0755 "$BIN_OUT/redwood_mtpd" "$STAGE/bin/redwood_mtpd"
 "$CODESIGN" -v "$STAGE/bin/redwood_mtpd"
 install -m 0644 "$USR/com.redwood.mtpd.plist" "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
+install -m 0755 "$BIN_OUT/redwood_fbcap" "$STAGE/bin/redwood_fbcap"
+"$CODESIGN" -v "$STAGE/bin/redwood_fbcap"
 install -m 0755 "$BIN_OUT/redwood-metal-primer" "$STAGE/bin/redwood-metal-primer"
 "$CODESIGN" -v "$STAGE/bin/redwood-metal-primer"
 install -m 0644 "$USR/com.redwood.metal-primer.plist" "$STAGE/LaunchDaemons/com.redwood.metal-primer.plist"
 install -m 0644 "$USR/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist"
+install -m 0644 "$USR/com.redwood.nacd.plist" "$STAGE/LaunchDaemons/com.redwood.nacd.plist"
 install -m 0644 "$USR/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist"
 install -m 0644 "$USR/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
@@ -1796,8 +1819,6 @@ install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
 # 3a-1b. Stage & audit 6 stock 23G90 Baseband LaunchDaemons (468 -> 474, 0 MachServices collisions, 0 BasebandVoice)
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist" "$RO_BASE/repo/userland/apfs-work/apfs-tool" <<'PYBB'
-install -m 0755 "$BIN_OUT/redwood_nacd" "$STAGE/bin/redwood_nacd"
-"$CODESIGN" -v "$STAGE/bin/redwood_nacd"
 import os, plistlib, shutil, subprocess, sys
 from pathlib import Path
 
@@ -1811,7 +1832,6 @@ la_dir = stage / "LaunchAngels"
 # 1. CommCenter plist (inline /redwood/bin/CommCenter)
 cc_obj = plistlib.loads((ro_bb_re / "extracted/com.apple.CommCenter.plist").read_bytes())
 cc_obj["ProgramArguments"] = ["/redwood/bin/CommCenter"]
-install -m 0644 "$USR/com.redwood.nacd.plist" "$STAGE/LaunchDaemons/com.redwood.nacd.plist"
 cc_obj.pop("Program", None)
 assert cc_obj.get("Label") == "com.apple.CommCenter"
 assert cc_obj.get("_LimitLoadToDeviceTree") == "baseband"
@@ -2053,6 +2073,8 @@ for fname in (
     "com.apple.cloudphotod.plist",
     "com.apple.SecureBackupDaemon.plist",
     "com.apple.ckdiscretionaryd.plist",
+    "com.apple.syncdefaultsd.plist",
+    "com.apple.gamed.plist",
 ):
     cached = ro_bb_re / "extracted" / fname
     if cached.is_file():
@@ -2233,34 +2255,37 @@ store_entry_w33 = store_entry_w32 + " cloudd bird cloudphotod dataaccessd calacc
 store_entry_w34 = store_entry_w33 + " com.apple.sbd ProtectedCloudKeySyncing"
 store_entry_w35 = store_entry_w34 + " apsd"
 store_entry_w36 = store_entry_w35 + " ind familycircled"
+store_entry_w37 = store_entry_w36 + " syncdefaultsd gamed"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
-if store_entry_w36 not in ic_txt:
-    if store_entry_w35 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w35, store_entry_w36, 1)
+if store_entry_w37 not in ic_txt:
+    if store_entry_w36 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w36, store_entry_w37, 1)
+    elif store_entry_w35 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w35, store_entry_w37, 1)
     elif store_entry_w34 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w34, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(store_entry_w34, store_entry_w37, 1)
     elif store_entry_w33 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w33, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(store_entry_w33, store_entry_w37, 1)
     elif store_entry_w32 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w37, 1)
     elif store_entry_w31 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w37, 1)
     elif store_entry_w22 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w37, 1)
     elif store_entry_w21 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w37, 1)
     elif store_entry in ic_txt:
-        ic_txt = ic_txt.replace(store_entry, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(store_entry, store_entry_w37, 1)
     elif old_store_entry_v2 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w37, 1)
     elif old_store_entry_v1 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w36, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w37, 1)
     else:
-        ic_txt = ic_txt + " ; " + store_entry_w36
+        ic_txt = ic_txt + " ; " + store_entry_w37
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
@@ -2278,6 +2303,7 @@ assert store_entry_w33 in ic_txt
 assert store_entry_w34 in ic_txt
 assert store_entry_w35 in ic_txt
 assert store_entry_w36 in ic_txt
+assert store_entry_w37 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
@@ -2504,6 +2530,8 @@ test -L "$STAGE/videoencoders/HEVCH9.videoencoder"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_ne.dylib"
 "$CODESIGN" -v "$STAGE/bin/redwood_bio_ctl"
 "$CODESIGN" -v "$STAGE/bin/redwood_anisetted"
+"$CODESIGN" -v "$STAGE/bin/redwood_nacd"
+test -s "$STAGE/LaunchDaemons/com.redwood.nacd.plist"
 "$CODESIGN" -v "$STAGE/bin/redwood_mtpd"
 test -s "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
 "$CODESIGN" -v "$STAGE/bin/redwood_thpd"
@@ -2530,10 +2558,11 @@ v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ActiveSoftMemoryLimit"] == 256
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["InactiveHardMemoryLimit"] == 256
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ThreadLimit"] == 64
-"$CODESIGN" -v "$STAGE/bin/redwood_nacd"
-test -s "$STAGE/LaunchDaemons/com.redwood.nacd.plist"
 assert v53["Daemon"]["Override"]["com.redwood.anisetted"]["ActiveSoftMemoryLimit"] == 48
 assert v53["Daemon"]["Override"]["com.redwood.anisetted"]["InactiveHardMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.redwood.nacd"]["ActiveSoftMemoryLimit"] == 192
+assert v53["Daemon"]["Override"]["com.redwood.nacd"]["InactiveHardMemoryLimit"] == 128
+assert v53["Daemon"]["Override"]["com.redwood.nacd"]["ThreadLimit"] == 32
 assert v53["Daemon"]["Override"]["com.redwood.clashmgr"]["ActiveSoftMemoryLimit"] == 128
 assert v53["Daemon"]["Override"]["com.redwood.clashmgr"]["InactiveHardMemoryLimit"] == 96
 sapd_pl = plistlib.loads(Path(sys.argv[6]).read_bytes())
@@ -2545,6 +2574,10 @@ ani_pl = plistlib.loads(Path(sys.argv[7]).read_bytes())
 assert ani_pl["Label"] == "com.redwood.anisetted"
 assert ani_pl["RunAtLoad"] is False and ani_pl["EnablePressuredExit"] is False
 assert ani_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
+nac_pl = plistlib.loads(Path(sys.argv[11]).read_bytes())
+assert nac_pl["Label"] == "com.redwood.nacd"
+assert nac_pl["RunAtLoad"] is False and nac_pl["EnablePressuredExit"] is False
+assert nac_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
 cm_pl = plistlib.loads(Path(sys.argv[8]).read_bytes())
 assert cm_pl["Label"] == "com.redwood.clashmgr"
 assert cm_pl["RunAtLoad"] is False and cm_pl["EnablePressuredExit"] is False
@@ -2560,9 +2593,6 @@ assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["ActiveSoftMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["JetsamPriority"] == 140
 assert v53["Daemon"]["Override"]["com.apple.nehelper"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.liveactivitiesd"]["ActiveSoftMemoryLimit"] == 32
-assert v53["Daemon"]["Override"]["com.redwood.nacd"]["ActiveSoftMemoryLimit"] == 192
-assert v53["Daemon"]["Override"]["com.redwood.nacd"]["InactiveHardMemoryLimit"] == 128
-assert v53["Daemon"]["Override"]["com.redwood.nacd"]["ThreadLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["InactiveHardMemoryLimit"] == 24
 assert v53["Daemon"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
@@ -2574,10 +2604,6 @@ assert v53["Daemon"]["Override"]["com.apple.sharingd"]["ActiveSoftMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"] == 64
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["ActiveSoftMemoryLimit"] == 48
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["InactiveHardMemoryLimit"] == 32
-nac_pl = plistlib.loads(Path(sys.argv[11]).read_bytes())
-assert nac_pl["Label"] == "com.redwood.nacd"
-assert nac_pl["RunAtLoad"] is False and nac_pl["EnablePressuredExit"] is False
-assert nac_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"] == 64
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"] == 48
 assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
@@ -2831,6 +2857,8 @@ meta = {{
     "store_dylib_bytes": (stage / "lib/libredwood26_store.dylib").stat().st_size,
     "anisetted_sha": sha(stage / "bin/redwood_anisetted"),
     "anisetted_bytes": (stage / "bin/redwood_anisetted").stat().st_size,
+    "nacd_sha": sha(stage / "bin/redwood_nacd"),
+    "nacd_bytes": (stage / "bin/redwood_nacd").stat().st_size,
     "fpdec_sha": sha(stage / "bin/redwood_fpdec"),
     "fpdec_bytes": (stage / "bin/redwood_fpdec").stat().st_size,
     "ne_dylib_sha": sha(stage / "lib/libredwood26_ne.dylib"),
@@ -2857,8 +2885,6 @@ meta = {{
     "gpu_tier": "{gpu_tier}",
     "turnip_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"),
     "turnip_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib").stat().st_size,
-    "nacd_sha": sha(stage / "bin/redwood_nacd"),
-    "nacd_bytes": (stage / "bin/redwood_nacd").stat().st_size,
     "metal_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/RedwoodMetal"),
     "metal_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/RedwoodMetal").stat().st_size,
     "ramdisk_sha": sha(pack / "root-t155-fp.apfs"),
@@ -3116,6 +3142,8 @@ def main(argv: list[str] | None = None) -> int:
         "store_dylib_bytes": rmeta.get("store_dylib_bytes", 0),
         "anisetted_sha": rmeta.get("anisetted_sha", ""),
         "anisetted_bytes": rmeta.get("anisetted_bytes", 0),
+        "nacd_sha": rmeta.get("nacd_sha", ""),
+        "nacd_bytes": rmeta.get("nacd_bytes", 0),
         "fpdec_sha": rmeta.get("fpdec_sha", ""),
         "fpdec_bytes": rmeta.get("fpdec_bytes", 0),
         "ne_dylib_sha": rmeta.get("ne_dylib_sha", ""),
@@ -3142,8 +3170,6 @@ def main(argv: list[str] | None = None) -> int:
         "gpu_tier": rmeta["gpu_tier"],
         "turnip_gpu4_sha": rmeta["turnip_gpu4_sha"],
         "turnip_gpu4_bytes": rmeta["turnip_gpu4_bytes"],
-        "nacd_sha": rmeta.get("nacd_sha", ""),
-        "nacd_bytes": rmeta.get("nacd_bytes", 0),
         "metal_gpu4_sha": rmeta["metal_gpu4_sha"],
         "metal_gpu4_bytes": rmeta["metal_gpu4_bytes"],
         "ramdisk_sha": rmeta["ramdisk_sha"],

@@ -31,7 +31,9 @@
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/param.h>
@@ -40,6 +42,7 @@
 #include <sys/systm.h>
 
 #include "hakios_soc.h"         /* which phone is this (the panel commands below are nx789j's) */
+#include "redwood_fb.h"
 
 static bool
 dpu_is_nx789j_board(void)
@@ -1891,7 +1894,7 @@ hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t
 	sc.h = h;
 	__atomic_store_n(&sc.on_panel, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&sc.shown, slot, __ATOMIC_RELEASE);
-	sc.shows++;
+	(void)__atomic_add_fetch(&sc.shows, 1u, __ATOMIC_RELEASE);
 	sc.zc_shows++;
 	if (scan_async) {
 		__atomic_store_n(&sc.pending, true, __ATOMIC_RELEASE);
@@ -1948,7 +1951,7 @@ hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h)
 	sc.h = h;
 	__atomic_store_n(&sc.on_panel, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&sc.shown, next, __ATOMIC_RELEASE);
-	sc.shows++;
+	(void)__atomic_add_fetch(&sc.shows, 1u, __ATOMIC_RELEASE);
 	/*
 	 * dadascan_async=1 (the default): back at once, and the flip is seen taken only before the buffer it leaves is written
 	 * again (hakios_dada_scanout_buffer). Waiting here for the next refresh to take it cost some 4 ms of every frame, on the
@@ -2072,4 +2075,153 @@ hakios_dada_scanout_end(uint8_t *fb, uint32_t row_bytes)
 		sc.tear_modified = false;
 	}
 	say("the run ends: the picture is in the framebuffer again, the pipes on it (%llu frames flipped)\n", sc.shows);
+}
+
+/* ---- Read-only /dev/redwood-fb live scanout capture device (FP_ARITH=0, 0 HW writes) -------- */
+static LCK_GRP_DECLARE(rwfb_lck_grp, "redwood-fb");
+static LCK_MTX_DECLARE(rwfb_lock, &rwfb_lck_grp);
+static uint8_t rwfb_row_buf[RWFB_MAX_DIM * 3u];
+static bool rwfb_dev_registered;
+
+static uint64_t
+rwfb_now_ns(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+static int
+rwfb_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+rwfb_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+rwfb_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	if (hakios_dada_panel_is_shutting_down()) {
+		return ENXIO;
+	}
+	if (cmd == RWFB_IOC_INFO) {
+		struct redwood_fb_info *info = (struct redwood_fb_info *)data;
+		const volatile uint8_t *spx = NULL;
+		uint32_t sw = 0, sh = 0, sstride = 0;
+		bool act = hakios_dada_scanout_active(&spx, &sw, &sh, &sstride);
+
+		bzero(info, sizeof(*info));
+		info->active = act ? 1u : 0u;
+		info->width = act ? sw : 0u;
+		info->height = act ? sh : 0u;
+		info->stride = act ? sstride : 0u;
+		info->panel_off = panel_off ? 1u : 0u;
+		info->fb_seq = __atomic_load_n(&sc.shows, __ATOMIC_ACQUIRE);
+		info->timestamp_ns = rwfb_now_ns();
+		return 0;
+	}
+	if (cmd == RWFB_IOC_CAPTURE) {
+		struct redwood_fb_frame_req *req = (struct redwood_fb_frame_req *)data;
+		const volatile uint8_t *spx = NULL;
+		uint32_t sw = 0, sh = 0, sstride = 0;
+		uint32_t out_w = 0, out_h = 0, out_bytes = 0;
+		uint64_t seq, now_ns;
+		int err = 0;
+
+		if (!sc.ready) {
+			return ENODEV;
+		}
+		if (panel_off) {
+			return EAGAIN;
+		}
+		seq = __atomic_load_n(&sc.shows, __ATOMIC_ACQUIRE);
+		now_ns = rwfb_now_ns();
+		if ((req->flags & RWFB_FLAG_ONLY_IF_NEWER) != 0u && seq == req->last_seq) {
+			req->fb_seq = seq;
+			req->timestamp_ns = now_ns;
+			return EAGAIN;
+		}
+		if (!hakios_dada_scanout_active(&spx, &sw, &sh, &sstride)) {
+			return EAGAIN;
+		}
+		if (req->format != RWFB_FMT_RGB24 || req->dst_addr == 0ull ||
+		    !redwood_fb_compute_geom(sw, sh, req->scale, &out_w, &out_h, &out_bytes)) {
+			return EINVAL;
+		}
+		if (req->dst_cap < out_bytes) {
+			return ENOBUFS;
+		}
+		uint32_t scale = req->scale;
+		uint32_t row_bytes = out_w * 3u;
+		bool aligned32 = ((((uintptr_t)spx) & 3u) == 0u) && ((sstride & 3u) == 0u);
+
+		lck_mtx_lock(&rwfb_lock);
+		for (uint32_t y = 0; y < out_h; y++) {
+			uint32_t sy = y * scale;
+			if (aligned32) {
+				const volatile uint32_t *row32 = (const volatile uint32_t *)(spx + (size_t)sy * sstride);
+				for (uint32_t x = 0; x < out_w; x++) {
+					uint32_t v = row32[x * scale];
+					size_t at = (size_t)x * 3u;
+					rwfb_row_buf[at]      = (uint8_t)(v >> 16);
+					rwfb_row_buf[at + 1u] = (uint8_t)(v >> 8);
+					rwfb_row_buf[at + 2u] = (uint8_t)v;
+				}
+			} else {
+				const volatile uint8_t *row = spx + (size_t)sy * sstride;
+				for (uint32_t x = 0; x < out_w; x++) {
+					size_t sx = (size_t)x * scale * 4u;
+					size_t at = (size_t)x * 3u;
+					rwfb_row_buf[at]      = row[sx + 2u];
+					rwfb_row_buf[at + 1u] = row[sx + 1u];
+					rwfb_row_buf[at + 2u] = row[sx];
+				}
+			}
+			err = copyout(rwfb_row_buf, (user_addr_t)(req->dst_addr + (uint64_t)y * (uint64_t)row_bytes), row_bytes);
+			if (err != 0) {
+				break;
+			}
+		}
+		lck_mtx_unlock(&rwfb_lock);
+		if (err != 0) {
+			return err;
+		}
+		req->out_width = out_w;
+		req->out_height = out_h;
+		req->out_bytes = out_bytes;
+		req->fb_seq = seq;
+		req->timestamp_ns = now_ns;
+		return 0;
+	}
+	return ENOTTY;
+}
+
+static const struct cdevsw rwfb_cdevsw = {
+	.d_open = rwfb_open, .d_close = rwfb_close, .d_read = eno_rdwrt, .d_write = eno_rdwrt,
+	.d_ioctl = rwfb_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+void hakios_dada_fb_dev_init(void);
+void
+hakios_dada_fb_dev_init(void)
+{
+	int major;
+
+	if (rwfb_dev_registered) {
+		return;
+	}
+	major = cdevsw_add(-1, &rwfb_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "redwood-fb") == NULL) {
+		say("redwood-fb: cannot create /dev/redwood-fb\n");
+		return;
+	}
+	rwfb_dev_registered = true;
+	say("redwood-fb: registered /dev/redwood-fb (major=%d, read-only scanout capture)\n", major);
 }

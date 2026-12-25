@@ -233,7 +233,25 @@ rw_batt_usb_max_watts(int vmax_mv, int cmax_ma, int online)
 	int64_t w = (cmv * cma + 500000LL) / 1000000LL;
 	return w > RW_BATT_USB_MAX_WATTS ? RW_BATT_USB_MAX_WATTS : w;
 }
+
+static inline bool __attribute__((unused))
+rw_batt_is_high_power_charge_w58(int online, int vbus_mv, int curr_ma)
+{
+	if (!online) {
+		return false;
+	}
+	int64_t power_mw = rw_batt_usb_power_mw(vbus_mv, curr_ma, online);
+	/* True fast-charging (>=10W, HV PD/QC >=7V, or >=1.8A draw); excludes 5V/500mA USB-C SDP. */
+	return power_mw >= 10000LL || vbus_mv >= 7000 || curr_ma >= 1800;
+}
 /* REDWOOD_BATTERY_SANITIZE_PURE_END */
+
+/* Read-only helper for redwood_rm_fan.c: distinguishes true fast-charge from 5V/500mA trickle. */
+bool
+redwood_battery_is_high_power_charging(void)
+{
+	return rw_batt_is_high_power_charge_w58(usbc_online, usbc_vbus_mv, usbc_curr_ma);
+}
 
 /*
  * Normalize ADSP USB_TEMP (0.1 C): on NX789J the USB-C connector thermistor is unpopulated

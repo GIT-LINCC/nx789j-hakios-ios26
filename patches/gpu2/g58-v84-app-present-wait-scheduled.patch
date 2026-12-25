@@ -1,0 +1,79 @@
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -4668,6 +4668,7 @@
+ @property(atomic,copy) NSString *encodeFailure;
+ @property(atomic) BOOL committed,failedLocally;
+ @property(nonatomic) BOOL nativePresentation;
++@property(nonatomic) BOOL hasEventWait;
+ @property(atomic) BOOL submitted;   // the runtime has been given the commit (the encoding thread's half of it, -submit)
+ @property(nonatomic) uint64_t committedUs;
+ @property(nonatomic) uint32_t commitIndex;
+@@ -7754,6 +7755,16 @@
+  if(v<0) {
+   const char *env=getenv("NATIVE_METAL_RS_SYNC_WAIT");
+   v=(env && !strcmp(env,"1"))?1:0;
++  cached.store(v,std::memory_order_relaxed);
++ }
++ return v!=0;
++}
++static bool appPresentWaitScheduledEnabled() {
++ static std::atomic<int> cached{-1};
++ int v=cached.load(std::memory_order_relaxed);
++ if(v<0) {
++  const char *env=getenv("METAL2VULKAN_APP_PRESENT_WAIT_SCHED");
++  v=(env && !strcmp(env,"0"))?0:1;
+   cached.store(v,std::memory_order_relaxed);
+  }
+  return v!=0;
+@@ -8414,6 +8425,7 @@
+ - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
+  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
+  if(self.committed){[self refuse:@"event encoded after commit"];return;}
++ if(!signal)self.hasEventWait=YES;
+  [self own:event];
+  __unsafe_unretained NBCommandBuffer *cb=self;
+  NmbEvent *eHandle=[(NBEvent *)event handle];
+@@ -8605,10 +8617,13 @@
+  // in RedwoodGPU before IOMobileFramebufferSwapEnd while MiniIOMobileFramebuffer::presenter()
+  // waits asynchronously on MiniIOSurfaceDrawn (overlapping GPU work behind Frame N+1 CPU!).
+  // Kill-switch (gpu-rs-sync=1): restores legacy trial-121 synchronous wait_until_completed.
+- if(nativeIsRenderServer() && self.nativePresentation) {
++ // G58-v84: Wait for vkQueueSubmit2 (wait_scheduled, CPU-only <1ms) on ALL IOSurface-writing
++ // commits (RenderServer AND client games without cross-CB event waits) so RedwoodGPU has
++ // always stamped surface->drawnOn[1]=F_N before [drawable present] reaches backboardd.
++ if(self.nativePresentation && (nativeIsRenderServer() || (!self.hasEventWait && appPresentWaitScheduledEnabled()))) {
+   encodeDrain();
+   if(!self.failedLocally && _handle) {
+-   if(rsSyncWaitEnabled()) nmb_command_buffer_wait(_handle,0);
++   if(nativeIsRenderServer() && rsSyncWaitEnabled()) nmb_command_buffer_wait(_handle,0);
+    else nmb_command_buffer_wait_scheduled(_handle);
+   }
+  }
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -42,7 +42,7 @@
+ // M36-4: Explicit NUL-terminated component ID in __TEXT,__cstring so live bundle probes never
+ // collide with non-NUL Rust &str literals in libnative_metal_bridge_gpu28.a.
+ __attribute__((used)) static const char kRedwoodMetalComponentId[] =
+-    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g57-v83";
++    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g58-v84";
+ __attribute__((used)) static const char *volatile kRedwoodMetalComponentIdRef = kRedwoodMetalComponentId;
+ static bool gFillsSystemCache;
+ static bool gSystemCacheReaderTried;
+@@ -186,6 +186,7 @@
+         "roblox", "godot", "dolphin", "ppsspp", "retroarch",
+         "resident evil", "biohazard", "re4", "re2", "re3", "re7", "village",
+         "capcom", "death stranding", "assassin", "warframe", "metal gear", "divinity",
++        "wuthering", "kuro", "mingchao", "aki",
+     };
+     for (const char *m : kMarkers) {
+         if (containsCaseInsensitive(progname, m) || containsCaseInsensitive(execPath, m))
+@@ -788,7 +789,7 @@
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+         const bool oopPrimerPresent = (access("/redwood/bin/redwood-metal-primer", X_OK) == 0);
+         const bool inProcPrimeEnabled = primeEnabled && (!oopPrimerPresent || bootArgSet("gpu-prime-inproc=1"));
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",

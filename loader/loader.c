@@ -2499,6 +2499,10 @@ _Static_assert(BLOCK_NX_ABS_WRITE_FIRST == 119152384ULL, "NX789J abs write lower
 _Static_assert(BLOCK_NX_ABS_WRITE_END == 123870976ULL, "NX789J abs write upper bound must be 123870976");
 #define BLOCK_NX_UNIXNU_TYPE      { 0x0fc63daf, 0x8483, 0x4772, { 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 } }
 #define BLOCK_NX_UNIXNU_UNIQ      { 0x4fdf0d56, 0x34e0, 0x4ca0, { 0x8f, 0x16, 0x1c, 0x0e, 0x3f, 0xc9, 0x68, 0xa7 } }
+/* Dedicated LUN 0 unixnu_var envelope (strictly past Android userdata & before RO unixnu 115482368). */
+#define BLOCK_NX_DEDVAR_MIN_FIRST  4350760ULL
+#define BLOCK_NX_DEDVAR_MIN_BLOCKS 1048576ULL          /* 4.0 GiB minimum */
+#define BLOCK_NX_DEDVAR_MAX_BLOCKS 134217728ULL        /* 512.0 GiB maximum */
 
 /*
  * The partitions first, then the logical units they are on (BLOCK_PART_UNIT, named unit0, unit1,
@@ -2968,7 +2972,7 @@ static uint64_t nx_meta_start_lba, nx_data_start_lba;
 static efi_block_media nx_meta_media, nx_data_media, nx_lun5_media;
 static efi_block_io nx_meta_bio, nx_data_bio, nx_lun5_bio;
 static int nx_lun5_ready;
-#define NX_MAX_RO_PARTS 12U
+#define NX_MAX_RO_PARTS 16U
 struct nx_ro_part {
 	char name[24];
 	uint8_t lun;
@@ -2981,8 +2985,19 @@ struct nx_ro_part {
 };
 static struct nx_ro_part nx_ro_parts[NX_MAX_RO_PARTS];
 static uint32_t nx_ro_part_count;
-static uint32_t nx_unixnu_gpt_count;  /* total LUN 0 GPT entries named "unixnu" (must be == 1 to arm writes) */
-static efi_block_io *nx_unixnu_bio;     /* non-NULL ONLY when ufs_write=1 and unixnu GPT identity fully verified */
+static uint32_t nx_unixnu_gpt_count;      /* total LUN 0 GPT entries named "unixnu" (must be == 1 for legacy) */
+static uint32_t nx_unixnu_var_gpt_count;  /* total LUN 0 GPT entries named "unixnu_var" (must be == 1 to arm) */
+static uint64_t nx_lun0_userdata_last;    /* LUN 0 GPT userdata last_lba: writable iOS part MUST start strictly past it */
+static uint64_t nx_lun0_last_usable;      /* LUN 0 GPT last_usable_lba: writable iOS part MUST end <= it */
+#define NX_MAX_LUN0_GPT_SPANS 32U
+static uint64_t nx_lun0_gpt_first[NX_MAX_LUN0_GPT_SPANS];
+static uint64_t nx_lun0_gpt_last[NX_MAX_LUN0_GPT_SPANS];
+static uint32_t nx_lun0_gpt_used;
+static efi_block_io *nx_unixnu_bio;       /* non-NULL ONLY when ufs_write=1 and target GPT identity verified */
+static uint64_t nx_write_part_first;      /* armed writable partition start_lba on LUN 0 */
+static uint64_t nx_write_part_last;       /* armed writable partition end_lba on LUN 0 */
+static uint64_t nx_write_abs_first;       /* armed absolute 4K LBA write lower bound (inclusive) */
+static uint64_t nx_write_abs_end;         /* armed absolute 4K LBA write upper bound (exclusive) */
 static uint64_t nx_ufshc_reads, nx_ufshc_read_errors;
 static uint64_t nx_ufshc_writes, nx_ufshc_write_errors, nx_ufshc_flushes;
 static uint32_t nx_ufshc_last_ocs, nx_ufshc_last_proto, nx_ufshc_last_scsi;
@@ -3570,8 +3585,8 @@ nx_ufshc_query_read(uint8_t opcode, uint8_t idn, uint32_t *val_out)
  */
 /* BB_EFS_LOADER_SCSI_EX_GUARD_START */
 static int
-nx_ufshc_scsi_write_guard(uint8_t lun, uint32_t direction, const uint8_t *cdb,
-    unsigned cdb_len, uint32_t data_bytes, int armed)
+nx_ufshc_scsi_write_guard_win(uint8_t lun, uint32_t direction, const uint8_t *cdb,
+    unsigned cdb_len, uint32_t data_bytes, int armed, uint64_t abs_first, uint64_t abs_end)
 {
 	if (cdb == NULL || cdb_len == 0U || cdb_len > 16U) {
 		return -1;
@@ -3579,7 +3594,10 @@ nx_ufshc_scsi_write_guard(uint8_t lun, uint32_t direction, const uint8_t *cdb,
 	if (direction == 1U || cdb[0] == 0x35U) {
 		uint64_t cdb_lba, cdb_blks;
 
-		if (!armed || lun != 0U || cdb_len < 10U) {
+		if (!armed || lun != 0U || cdb_len < 10U || abs_first >= abs_end || abs_end > 0xffffffffULL) {
+			return -1;
+		}
+		if (abs_first < 4350760ULL || (abs_end - abs_first) > 134217728ULL) {
 			return -1;
 		}
 		cdb_lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
@@ -3591,20 +3609,28 @@ nx_ufshc_scsi_write_guard(uint8_t lun, uint32_t direction, const uint8_t *cdb,
 				return -1;
 			}
 			if ((cdb_lba != 0ULL || cdb_blks != 0ULL) &&
-			    !nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END)) {
+			    !nx_write_range_ok(cdb_lba, cdb_blks, abs_first, abs_end)) {
 				return -1;
 			}
 		} else {
 			if (cdb[0] != 0x2aU) {
 				return -1;
 			}
-			if (!nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END) ||
+			if (!nx_write_range_ok(cdb_lba, cdb_blks, abs_first, abs_end) ||
 			    data_bytes != cdb_blks * 4096ULL) {
 				return -1;
 			}
 		}
 	}
 	return 0;
+}
+
+static __attribute__((unused)) int
+nx_ufshc_scsi_write_guard(uint8_t lun, uint32_t direction, const uint8_t *cdb,
+    unsigned cdb_len, uint32_t data_bytes, int armed)
+{
+	return nx_ufshc_scsi_write_guard_win(lun, direction, cdb, cdb_len, data_bytes, armed,
+	    BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END);
 }
 /* BB_EFS_LOADER_SCSI_EX_GUARD_END */
 
@@ -3634,8 +3660,8 @@ nx_ufshc_scsi_ex(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsigned c
 			return -1;
 		}
 	}
-	if (nx_ufshc_scsi_write_guard(lun, direction, cdb, cdb_len, data_bytes,
-	    block_write_requested && nx_unixnu_bio != NULL) != 0) {
+	if (nx_ufshc_scsi_write_guard_win(lun, direction, cdb, cdb_len, data_bytes,
+	    block_write_requested && nx_unixnu_bio != NULL, nx_write_abs_first, nx_write_abs_end) != 0) {
 		return -1;
 	}
 	if (!nx_ufshc_clear_ucd()) {
@@ -3681,7 +3707,7 @@ nx_ufshc_scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t data_b
 	return nx_ufshc_scsi_ex(lun, data_bytes != 0 ? 2U : 0U, cdb, cdb_len, data_bytes, timeout_us, scsi_out);
 }
 
-/* Hard-locked WRITE(10) strictly inside NX789J LUN 0 unixnu [14 GiB, 19.5 GiB). */
+/* Hard-locked WRITE(10) strictly inside armed NX789J LUN 0 unixnu_var or legacy unixnu [14, 32 GiB). */
 static int
 nx_ufshc_write4k(uint8_t lun, uint64_t abs_lba, uint32_t blocks, const void *src)
 {
@@ -3690,7 +3716,7 @@ nx_ufshc_write4k(uint8_t lun, uint64_t abs_lba, uint32_t blocks, const void *src
 
 	if (!block_write_requested || nx_unixnu_bio == NULL || !nx_ufshc_ready ||
 	    lun != 0U || src == NULL || blocks == 0 || blocks > kDataMax / 4096U ||
-	    !nx_write_range_ok(abs_lba, blocks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END) ||
+	    !nx_write_range_ok(abs_lba, blocks, nx_write_abs_first, nx_write_abs_end) ||
 	    abs_lba > 0xffffffffULL - (blocks - 1U)) {
 		nx_ufshc_write_errors++;
 		return 0;
@@ -3729,7 +3755,7 @@ nx_bio_write_blocks(efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_
 		return 0x8000000000000002ULL; /* EFI_INVALID_PARAMETER */
 	}
 	blocks = size / 4096ULL;
-	if (!nx_write_range_ok(lba, blocks, BLOCK_NX_WRITE_FIRST, BLOCK_NX_WRITE_END)) {
+	if (!nx_write_range_ok(lba, blocks, block_write_first_lba, block_write_end_lba)) {
 		return 0x800000000000000FULL; /* EFI_ACCESS_DENIED */
 	}
 	for (uint32_t k = 0; k < nx_ro_part_count; k++) {
@@ -3738,8 +3764,8 @@ nx_bio_write_blocks(efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_
 			break;
 		}
 	}
-	if (rp == NULL || rp->lun != 0U || rp->start_lba != BLOCK_NX_UNIXNU_FIRST ||
-	    rp->end_lba != BLOCK_NX_UNIXNU_LAST || rp->media.last_block != BLOCK_NX_UNIXNU_BLOCKS - 1ULL) {
+	if (rp == NULL || rp->lun != 0U || rp->start_lba != nx_write_part_first ||
+	    rp->end_lba != nx_write_part_last || rp->media.last_block != (rp->end_lba - rp->start_lba)) {
 		return 0x800000000000000FULL;
 	}
 	if (bb_efs_gate_check(rp->lun, 0xffffu, rp->name, (const uint8_t *)&rp->type_guid,
@@ -3747,7 +3773,7 @@ nx_bio_write_blocks(efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_
 		return 0x800000000000000FULL;
 	}
 	abs_lba = rp->start_lba + lba;
-	if (!nx_write_range_ok(abs_lba, blocks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END)) {
+	if (!nx_write_range_ok(abs_lba, blocks, nx_write_abs_first, nx_write_abs_end)) {
 		return 0x800000000000000FULL;
 	}
 	while (blocks > 0) {
@@ -3767,12 +3793,22 @@ static efi_status EFIAPI
 nx_bio_flush_blocks(efi_block_io *self)
 {
 	static const uint8_t sync_cdb[10] = { 0x35U, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; /* SYNCHRONIZE CACHE(10) */
+	const struct nx_ro_part *rp = NULL;
 	uint32_t scsi = 0;
 
 	if (!block_write_requested || nx_unixnu_bio == NULL || self != nx_unixnu_bio || !nx_ufshc_ready) {
 		return 0x800000000000000FULL;
 	}
-	if (bb_efs_gate_check(0u, 0xffffu, "unixnu", NULL, BLOCK_NX_UNIXNU_FIRST, 0, 0,
+	for (uint32_t k = 0; k < nx_ro_part_count; k++) {
+		if (self == &nx_ro_parts[k].bio) {
+			rp = &nx_ro_parts[k];
+			break;
+		}
+	}
+	if (rp == NULL || rp->lun != 0U || rp->start_lba != nx_write_part_first) {
+		return 0x800000000000000FULL;
+	}
+	if (bb_efs_gate_check(0u, 0xffffu, rp->name, (const uint8_t *)&rp->type_guid, rp->start_lba, 0, 0,
 	    BLOCK_OP_FLUSH, "nx_bio_flush_blocks") != 0) {
 		return 0x800000000000000FULL;
 	}
@@ -4039,7 +4075,15 @@ nx_ufshc_restore(const char *when)
 	nx_ufshc_parts_ready = 0;
 	nx_lun5_ready = 0;
 	nx_unixnu_gpt_count = 0;
+	nx_unixnu_var_gpt_count = 0;
+	nx_lun0_userdata_last = 0;
+	nx_lun0_last_usable = 0;
+	nx_lun0_gpt_used = 0;
 	nx_unixnu_bio = NULL;
+	nx_write_part_first = 0;
+	nx_write_part_last = 0;
+	nx_write_abs_first = 0;
+	nx_write_abs_end = 0;
 }
 
 static int
@@ -4062,7 +4106,15 @@ nx_ufshc_init(void)
 	nx_ufshc_parts_ready = 0;
 	nx_lun5_ready = 0;
 	nx_unixnu_gpt_count = 0;
+	nx_unixnu_var_gpt_count = 0;
+	nx_lun0_userdata_last = 0;
+	nx_lun0_last_usable = 0;
+	nx_lun0_gpt_used = 0;
 	nx_unixnu_bio = NULL;
+	nx_write_part_first = 0;
+	nx_write_part_last = 0;
+	nx_write_abs_first = 0;
+	nx_write_abs_end = 0;
 	nx_ufshc_reads = 0;
 	nx_ufshc_read_errors = 0;
 	nx_ufshc_writes = 0;
@@ -4284,6 +4336,10 @@ nx_ufshc_init(void)
 	}
 	nx_ro_part_count = 0;
 	nx_unixnu_gpt_count = 0;
+	nx_unixnu_var_gpt_count = 0;
+	nx_lun0_userdata_last = 0;
+	nx_lun0_last_usable = 0;
+	nx_lun0_gpt_used = 0;
 	for (uint32_t i = 0; i < entry_count; i++) {
 		const uint8_t *e = ufs_buffer + i * 128U;
 		uint64_t ef, el;
@@ -4297,6 +4353,11 @@ nx_ufshc_init(void)
 			print("ufs: nx789j: GPT entry %d out of bounds\n", (uint64_t)i);
 			nx_ufshc_restore("gpt bounds");
 			return 0;
+		}
+		if (nx_lun0_gpt_used < NX_MAX_LUN0_GPT_SPANS) {
+			nx_lun0_gpt_first[nx_lun0_gpt_used] = ef;
+			nx_lun0_gpt_last[nx_lun0_gpt_used] = el;
+			nx_lun0_gpt_used++;
 		}
 		if (nx_gpt_name_eq(e + 56, "metadata")) {
 			if (meta_found++) {
@@ -4318,6 +4379,7 @@ nx_ufshc_init(void)
 			memcpy(rp->name, "persist", 8);
 			rp->lun = 0;
 			rp->start_lba = ef;
+			rp->end_lba = el;
 			rp->media.media_id = 10U + nx_ro_part_count;
 			rp->media.present = 1U;
 			rp->media.logical = 1U;
@@ -4329,6 +4391,32 @@ nx_ufshc_init(void)
 			rp->bio.media = &rp->media;
 			rp->bio.read_blocks = nx_bio_read_blocks;
 			nx_ro_part_count++;
+		} else if (nx_gpt_name_eq(e + 56, "unixnu_var")) {
+			/* Count EVERY LUN 0 GPT entry named "unixnu_var" even if NX_MAX_RO_PARTS is full. */
+			nx_unixnu_var_gpt_count++;
+			if (nx_ro_part_count < NX_MAX_RO_PARTS) {
+				struct nx_ro_part *rp = &nx_ro_parts[nx_ro_part_count];
+				memset(rp, 0, sizeof(*rp));
+				memcpy(rp->name, "unixnu_var", 11);
+				rp->lun = 0;
+				rp->start_lba = ef;
+				rp->end_lba = el;
+				memcpy(&rp->type_guid, e + 0, sizeof(rp->type_guid));
+				memcpy(&rp->unique_guid, e + 16, sizeof(rp->unique_guid));
+				rp->media.media_id = 10U + nx_ro_part_count;
+				rp->media.present = 1U;
+				rp->media.logical = 1U;
+				rp->media.read_only = 1U;
+				rp->media.block_size = 4096U;
+				rp->media.io_align = 4096U;
+				rp->media.last_block = el - ef;
+				rp->bio.revision = 0x00010000ULL;
+				rp->bio.media = &rp->media;
+				rp->bio.read_blocks = nx_bio_read_blocks;
+				rp->bio.write_blocks = NULL;
+				rp->bio.flush_blocks = NULL;
+				nx_ro_part_count++;
+			}
 		} else if (nx_gpt_name_eq(e + 56, "unixnu")) {
 			/* Count EVERY LUN 0 GPT entry named "unixnu" even if NX_MAX_RO_PARTS is full. */
 			nx_unixnu_gpt_count++;
@@ -4363,6 +4451,8 @@ nx_ufshc_init(void)
 		nx_ufshc_restore("missing parts");
 		return 0;
 	}
+	nx_lun0_userdata_last = data_last;
+	nx_lun0_last_usable = last_usable;
 	/* Also expose read-only firmware partitions on LUN 4 (modem_a/b, bluetooth_a/b, dsp_a/b) */
 	{
 		static const char *const want_lun4[] = {
@@ -4867,11 +4957,14 @@ block_start(void)
 	}
 	if (PLAT == &platform_nx789j && nx_ufshc_parts_ready && count == 0) {
 		static const efi_guid nx_type = BLOCK_NX_UNIXNU_TYPE;
-		static const efi_guid nx_uniq = BLOCK_NX_UNIXNU_UNIQ;
-		uint32_t unixnu_count = 0;
+		uint32_t unixnu_count = 0, unixnu_var_count = 0;
 
-		/* Pass 1: reset ALL partitions read-only and count every "unixnu" entry before arming any write. */
+		/* Pass 1: reset ALL partitions read-only and count every "unixnu"/"unixnu_var" entry. */
 		nx_unixnu_bio = NULL;
+		nx_write_part_first = 0;
+		nx_write_part_last = 0;
+		nx_write_abs_first = 0;
+		nx_write_abs_end = 0;
 		block_write_part = -1;
 		block_write_first_lba = 0;
 		block_write_end_lba = 0;
@@ -4879,16 +4972,26 @@ block_start(void)
 			nx_ro_parts[k].media.read_only = 1U;
 			nx_ro_parts[k].bio.write_blocks = NULL;
 			nx_ro_parts[k].bio.flush_blocks = NULL;
-			if (str_eq(nx_ro_parts[k].name, "unixnu")) {
+			if (str_eq(nx_ro_parts[k].name, "unixnu_var")) {
+				unixnu_var_count++;
+			} else if (str_eq(nx_ro_parts[k].name, "unixnu")) {
 				unixnu_count++;
 			}
 		}
-		if (block_write_requested && (nx_unixnu_gpt_count != 1U || unixnu_count != 1U)) {
+		if (block_write_requested && nx_unixnu_var_gpt_count > 1U) {
+			print("ufs: nx789j: unixnu_var: writes REFUSED (duplicate unixnu_var: gpt=%d parts=%d)\n",
+			    (uint64_t)nx_unixnu_var_gpt_count, (uint64_t)unixnu_var_count);
+		} else if (block_write_requested && nx_unixnu_var_gpt_count == 0U &&
+		    (nx_unixnu_gpt_count != 1U || unixnu_count != 1U)) {
 			print("ufs: nx789j: unixnu: writes REFUSED (non-unique unixnu: gpt=%d parts=%d)\n",
 			    (uint64_t)nx_unixnu_gpt_count, (uint64_t)unixnu_count);
 		}
 
-		/* Pass 2: publish partitions and arm writes ONLY if unixnu is globally unique and verified. */
+		/*
+		 * Pass 2: publish partitions and arm writes ONLY for:
+		 *   Priority 1: unique verified LUN 0 "unixnu_var" (strictly past userdata & before unixnu)
+		 *   Priority 2 (when no unixnu_var exists): legacy unique LUN 0 "unixnu" [14, 32 GiB).
+		 */
 		for (uint32_t k = 0; k < nx_ro_part_count && block_shared.parts + 1 < BLOCK_MAX_PARTS; k++) {
 			struct nx_ro_part *rp = &nx_ro_parts[k];
 			struct loader_block_part *bp = &block_shared.part[block_shared.parts];
@@ -4908,10 +5011,69 @@ block_start(void)
 			block_part_uguid[block_shared.parts] = rp->unique_guid;
 			block_part_has_guid[block_shared.parts] = 1u;
 
-			if (block_write_requested && nx_unixnu_gpt_count == 1U && unixnu_count == 1U &&
+			if (block_write_requested && nx_unixnu_var_gpt_count == 1U && unixnu_var_count == 1U &&
+			    str_eq(rp->name, "unixnu_var")) {
+				const char *why = NULL;
+				uint32_t self_hits = 0;
+				int overlaps = 0;
+
+				for (uint32_t j = 0; j < nx_lun0_gpt_used; j++) {
+					if (nx_lun0_gpt_first[j] == rp->start_lba && nx_lun0_gpt_last[j] == rp->end_lba) {
+						self_hits++;
+					} else if (rp->start_lba <= nx_lun0_gpt_last[j] && nx_lun0_gpt_first[j] <= rp->end_lba) {
+						overlaps = 1;
+					}
+				}
+				if (bb_efs_gate_check(rp->lun, 0xffffu, rp->name, (const uint8_t *)&rp->type_guid,
+				    rp->start_lba, 0, 1, BLOCK_OP_WRITE, "block_start_unixnu_var") != 0) {
+					why = "refused by baseband EFS hardware safety gate";
+				} else if (rp->lun != 0U) {
+					why = "not on LUN 0";
+				} else if (memcmp(&rp->type_guid, &nx_type, sizeof(nx_type)) != 0) {
+					why = "type GUID mismatch";
+				} else if (nx_lun0_userdata_last == 0ULL || rp->start_lba <= nx_lun0_userdata_last) {
+					why = "not strictly past Android userdata";
+				} else if (rp->start_lba < BLOCK_NX_DEDVAR_MIN_FIRST ||
+				    nx_lun0_last_usable == 0ULL || rp->end_lba > nx_lun0_last_usable ||
+				    rp->end_lba < rp->start_lba) {
+					why = "outside LUN 0 GPT safe usable range";
+				} else if (bp->block_size != 4096U || bp->blocks < BLOCK_NX_DEDVAR_MIN_BLOCKS ||
+				    bp->blocks > BLOCK_NX_DEDVAR_MAX_BLOCKS) {
+					why = "block size/count out of [4 GiB, 512 GiB]";
+				} else if (self_hits != 1U || overlaps) {
+					why = "GPT overlap or non-unique span on LUN 0";
+				}
+				if (why != NULL) {
+					print("ufs: nx789j: unixnu_var: writes REFUSED (%s)\n", why);
+				} else {
+					rp->media.read_only = 0U;
+					rp->bio.write_blocks = nx_bio_write_blocks;
+					rp->bio.flush_blocks = nx_bio_flush_blocks;
+					nx_unixnu_bio = &rp->bio;
+					nx_write_part_first = rp->start_lba;
+					nx_write_part_last = rp->end_lba;
+					nx_write_abs_first = rp->start_lba;
+					nx_write_abs_end = rp->end_lba + 1ULL;
+					block_write_part = (int)block_shared.parts;
+					block_write_first_lba = 0ULL;
+					block_write_end_lba = bp->blocks;
+					print("ufs: nx789j: unixnu_var (LUN0 LBA %d..%d, %d MiB): dedicated write window [0, %d) (unixnu RO)\n",
+					    rp->start_lba, rp->end_lba, (bp->blocks * 4096ULL) >> 20, block_write_end_lba);
+				}
+			} else if (block_write_requested && nx_unixnu_var_gpt_count == 0U &&
+			    nx_unixnu_gpt_count == 1U && unixnu_count == 1U &&
 			    str_eq(rp->name, "unixnu")) {
 				const char *why = NULL;
+				uint32_t self_hits = 0;
+				int overlaps = 0;
 
+				for (uint32_t j = 0; j < nx_lun0_gpt_used; j++) {
+					if (nx_lun0_gpt_first[j] == rp->start_lba && nx_lun0_gpt_last[j] == rp->end_lba) {
+						self_hits++;
+					} else if (rp->start_lba <= nx_lun0_gpt_last[j] && nx_lun0_gpt_first[j] <= rp->end_lba) {
+						overlaps = 1;
+					}
+				}
 				if (bb_efs_gate_check(rp->lun, 0xffffu, rp->name, (const uint8_t *)&rp->type_guid,
 				    rp->start_lba, BLOCK_NX_WRITE_FIRST, 1, BLOCK_OP_WRITE, "block_start_unixnu") != 0) {
 					why = "refused by baseband EFS hardware safety gate";
@@ -4919,12 +5081,18 @@ block_start(void)
 					why = "not on LUN 0";
 				} else if (memcmp(&rp->type_guid, &nx_type, sizeof(nx_type)) != 0) {
 					why = "type GUID mismatch";
-				} else if (memcmp(&rp->unique_guid, &nx_uniq, sizeof(nx_uniq)) != 0) {
-					why = "unique GUID mismatch";
-				} else if (rp->start_lba != BLOCK_NX_UNIXNU_FIRST || rp->end_lba != BLOCK_NX_UNIXNU_LAST) {
-					why = "start/end LBA mismatch";
-				} else if (bp->block_size != 4096U || bp->blocks != BLOCK_NX_UNIXNU_BLOCKS) {
-					why = "block size/count mismatch";
+				} else if (nx_lun0_userdata_last == 0ULL || rp->start_lba <= nx_lun0_userdata_last) {
+					why = "not strictly past Android userdata";
+				} else if (rp->start_lba < BLOCK_NX_DEDVAR_MIN_FIRST ||
+				    nx_lun0_last_usable == 0ULL || rp->end_lba > nx_lun0_last_usable ||
+				    rp->end_lba < rp->start_lba) {
+					why = "outside LUN 0 GPT safe usable range";
+				} else if (bp->block_size != 4096U ||
+				    bp->blocks < BLOCK_NX_WRITE_FIRST + BLOCK_NX_DEDVAR_MIN_BLOCKS ||
+				    (bp->blocks - BLOCK_NX_WRITE_FIRST) > BLOCK_NX_DEDVAR_MAX_BLOCKS) {
+					why = "block size/count out of [18 GiB, 526 GiB]";
+				} else if (self_hits != 1U || overlaps) {
+					why = "GPT overlap or non-unique span on LUN 0";
 				}
 				if (why != NULL) {
 					print("ufs: nx789j: unixnu: writes REFUSED (%s)\n", why);
@@ -4933,12 +5101,17 @@ block_start(void)
 					rp->bio.write_blocks = nx_bio_write_blocks;
 					rp->bio.flush_blocks = nx_bio_flush_blocks;
 					nx_unixnu_bio = &rp->bio;
+					nx_write_part_first = rp->start_lba;
+					nx_write_part_last = rp->end_lba;
+					nx_write_abs_first = rp->start_lba + BLOCK_NX_WRITE_FIRST;
+					nx_write_abs_end = rp->end_lba + 1ULL;
 					block_write_part = (int)block_shared.parts;
 					block_write_first_lba = BLOCK_NX_WRITE_FIRST;
-					block_write_end_lba = BLOCK_NX_WRITE_END;
-					print("ufs: nx789j: unixnu (LUN0 LBA %d..%d): safe write window [%d, %d) (abs [%d, %d))\n",
-					    rp->start_lba, rp->end_lba, block_write_first_lba, block_write_end_lba,
-					    BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END);
+					block_write_end_lba = bp->blocks;
+					print("ufs: nx789j: unixnu (LUN0 LBA %d..%d, %d MiB): safe write window [%d, %d) (abs [%d, %d))\n",
+					    rp->start_lba, rp->end_lba, (bp->blocks * 4096ULL) >> 20,
+					    block_write_first_lba, block_write_end_lba,
+					    nx_write_abs_first, nx_write_abs_end);
 				}
 			}
 			block_bios[block_shared.parts++] = &rp->bio;
@@ -6914,6 +7087,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_write_first_lba = 0;
 	block_write_end_lba = 0;
 	nx_unixnu_bio = NULL;
+	nx_write_part_first = 0;
+	nx_write_part_last = 0;
+	nx_write_abs_first = 0;
+	nx_write_abs_end = 0;
 	dsu_prefer_unixnu = 0;
 	/* v24 H1: default core0_idle=1 (Core 0 PSCI C4 + SGI 2 + CNTV 5s) on SM8750; override via core0_idle=0|1|2. */
 	core0_idle_requested = plat_is_sm8750(PLAT) ? 1u : 0u;

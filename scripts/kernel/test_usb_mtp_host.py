@@ -215,14 +215,17 @@ def test_static_invariants() -> None:
         "FORBIDDEN: standalone 12-byte MTP DATA header write risks DWC3 Bulk IN short-packet premature termination"
     )
 
-    # Validate LaunchDaemon plist schema
+    # Validate LaunchDaemon plist schema (Wave-58: RunAtLoad + SuccessfulExit=false, no PathState O_EVTONLY lock!)
     pl = plistlib.loads(MTPD_PLIST.read_bytes())
     assert pl["Label"] == "com.redwood.mtpd"
     assert pl["ProgramArguments"] == ["/redwood/bin/redwood_mtpd"]
-    assert pl["RunAtLoad"] is False
+    assert pl["RunAtLoad"] is True
     assert pl["EnablePressuredExit"] is False
-    assert pl["KeepAlive"]["PathState"]["/dev/redwood-mtp"] is True
+    assert pl["KeepAlive"] == {"SuccessfulExit": False}
+    assert "PathState" not in pl["KeepAlive"], "FORBIDDEN: launchd PathState O_EVTONLY holds /dev/redwood-mtp open"
     assert pl["UserName"] == "root"
+    assert "rwmtp_flags_need_exclusive(flags, FREAD | FWRITE)" in mtp_h_s
+    assert "(flags & (FREAD | FWRITE)) == 0" in USB_DATA_C.read_text(encoding="utf-8")
 
     # Packaging script syntax & integration audit
     py_compile.compile(str(PACK_PY), doraise=True)

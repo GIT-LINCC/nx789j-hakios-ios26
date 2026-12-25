@@ -277,9 +277,14 @@ static volatile bool ufs_write_busy;            /* a write of ours has this kern
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 
-/* Bounded /dev/ufs_var ([14, 32 GiB) of verified LUN 0 unixnu); never auto-mounted. */
+/* Bounded /dev/ufs_var (dedicated LUN 0 unixnu_var or legacy unixnu [14, 32 GiB)); never auto-mounted. */
 static uint32_t ufs_var_ready;
 static uint32_t ufs_var_bsize = 4096;
+static uint64_t ufs_var_rel_first;
+static uint64_t ufs_var_rel_end;
+static uint64_t ufs_var_abs_first;
+static uint64_t ufs_var_abs_end;
+static uint64_t ufs_var_bytes;
 static uint64_t ufs_var_reads, ufs_var_read_bytes, ufs_var_writes, ufs_var_write_bytes, ufs_var_syncs, ufs_var_errors;
 
 static bool
@@ -289,10 +294,16 @@ ufs_write_range_ok(uint64_t lba, uint64_t count, uint64_t first, uint64_t end)
 }
 
 static bool
+ufs_var_write_span_bounded(uint64_t offset, uint64_t len, uint64_t cap_bytes)
+{
+	return len != 0 && cap_bytes != 0 && (offset % 4096ULL) == 0 && (len % 4096ULL) == 0 &&
+	    offset < cap_bytes && len <= cap_bytes - offset;
+}
+
+static __attribute__((unused)) bool
 ufs_var_write_span_ok(uint64_t offset, uint64_t len)
 {
-	return len != 0 && (offset % 4096ULL) == 0 && (len % 4096ULL) == 0 &&
-	    offset < UFS_NX_VAR_BYTES && len <= UFS_NX_VAR_BYTES - offset;
+	return ufs_var_write_span_bounded(offset, len, UFS_NX_VAR_BYTES);
 }
 
 SYSCTL_DECL(_kern_redwood);
@@ -907,7 +918,7 @@ ufs_write_restore(void)
 	lck_mtx_unlock(&ufs_write_mtx);
 }
 
-/* ---- bounded writable /dev/ufs_var ([14, 32 GiB) of verified LUN 0 unixnu) ---- */
+/* ---- bounded writable /dev/ufs_var (dedicated LUN 0 unixnu_var or legacy unixnu [14, 32 GiB)) ---- */
 
 static void
 ufs_arm_native_var_window(void)
@@ -916,12 +927,13 @@ ufs_arm_native_var_window(void)
 		return;
 	}
 	if (ufs_lun[ufs_write_part] != 0 ||
-	    ufs_lun_offset[ufs_write_part] != UFS_NX_UNIXNU_FIRST * 4096ULL ||
-	    ufs_write_first_lba > UFS_NX_VAR_FIRST || ufs_write_end_lba < UFS_NX_VAR_END) {
+	    ufs_var_bytes == 0 || ufs_var_abs_first >= ufs_var_abs_end ||
+	    ufs_lun_offset[ufs_write_part] + (ufs_var_rel_first * 4096ULL) != ufs_var_abs_first * 4096ULL ||
+	    ufs_write_first_lba > ufs_var_rel_first || ufs_write_end_lba < ufs_var_rel_end) {
 		ufshc_disarm_write_window();
 		return;
 	}
-	(void)ufshc_set_write_window(0, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END);
+	(void)ufshc_set_write_window(0, ufs_var_abs_first, ufs_var_abs_end);
 }
 
 static int
@@ -929,16 +941,16 @@ ufs_var_read(uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	int error;
 
-	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
+	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0 || ufs_var_bytes == 0) {
 		return ENXIO;
 	}
-	if (offset > UFS_NX_VAR_BYTES || len > UFS_NX_VAR_BYTES - offset) {
+	if (offset > ufs_var_bytes || len > ufs_var_bytes - offset) {
 		return EINVAL;
 	}
 	if (len == 0) {
 		return 0;
 	}
-	error = ufs_read((uint32_t)ufs_write_part, UFS_NX_VAR_OFFSET + offset, dst, len);
+	error = ufs_read((uint32_t)ufs_write_part, (ufs_var_rel_first * 4096ULL) + offset, dst, len);
 	if (error == 0) {
 		os_atomic_inc(&ufs_var_reads, relaxed);
 		os_atomic_add(&ufs_var_read_bytes, len, relaxed);
@@ -961,21 +973,21 @@ ufs_var_write_mailbox(uint64_t offset, const uint8_t *src, uint64_t len)
 	bool switched_locally = false;
 	int error = 0;
 
-	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
+	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0 || ufs_var_bytes == 0) {
 		return ENXIO;
 	}
 	if (ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_WRITE,
-	    UFS_NX_VAR_FIRST + (offset / nbs), ufs_efs_gate_blocks(len), "ufs_var_write_mailbox") != 0) {
+	    ufs_var_rel_first + (offset / nbs), ufs_efs_gate_blocks(len), "ufs_var_write_mailbox") != 0) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
 		return EPERM;
 	}
-	if (!ufs_var_write_span_ok(offset, len)) {
+	if (!ufs_var_write_span_bounded(offset, len, ufs_var_bytes)) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
-		return (offset >= UFS_NX_VAR_BYTES || len > UFS_NX_VAR_BYTES - offset) ? EROFS : EINVAL;
+		return (offset >= ufs_var_bytes || len > ufs_var_bytes - offset) ? EROFS : EINVAL;
 	}
-	rel_lba = UFS_NX_VAR_FIRST + (offset / nbs);
+	rel_lba = ufs_var_rel_first + (offset / nbs);
 	blk_count = len / nbs;
-	if (!ufs_write_range_ok(rel_lba, blk_count, UFS_NX_VAR_FIRST, UFS_NX_VAR_END) ||
+	if (!ufs_write_range_ok(rel_lba, blk_count, ufs_var_rel_first, ufs_var_rel_end) ||
 	    !ufs_write_range_ok(rel_lba, blk_count, ufs_write_first_lba, ufs_write_end_lba)) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
 		return EROFS;
@@ -1025,25 +1037,25 @@ ufs_var_write(uint64_t offset, const uint8_t *src, uint64_t len)
 {
 	int error;
 
-	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
+	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0 || ufs_var_bytes == 0) {
 		return ENXIO;
 	}
 	if (ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_WRITE,
-	    UFS_NX_VAR_FIRST + (offset / 4096ULL), ufs_efs_gate_blocks(len), "ufs_var_write") != 0) {
+	    ufs_var_rel_first + (offset / 4096ULL), ufs_efs_gate_blocks(len), "ufs_var_write") != 0) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
 		return EPERM;
 	}
 	if (len == 0 || (offset % 4096ULL) != 0 || (len % 4096ULL) != 0) {
 		return EINVAL;
 	}
-	if (!ufs_var_write_span_ok(offset, len)) {
+	if (!ufs_var_write_span_bounded(offset, len, ufs_var_bytes)) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
 		return EROFS;
 	}
 	if (ufs_native_on && ufshc_write_armed() &&
 	    ufs_lun[ufs_write_part] == 0 &&
-	    ufs_lun_offset[ufs_write_part] == UFS_NX_UNIXNU_FIRST * 4096ULL) {
-		error = ufshc_write(0, UFSHC_NX_VAR_ABS_FIRST * 4096ULL + offset, src, len);
+	    ufs_lun_offset[ufs_write_part] + (ufs_var_rel_first * 4096ULL) == ufs_var_abs_first * 4096ULL) {
+		error = ufshc_write(0, ufs_var_abs_first * 4096ULL + offset, src, len);
 		if (error == 0) {
 			os_atomic_inc(&ufs_var_writes, relaxed);
 			os_atomic_add(&ufs_var_write_bytes, len, relaxed);
@@ -1073,7 +1085,7 @@ ufs_var_sync(void)
 		return ENXIO;
 	}
 	if (ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_FLUSH,
-	    UFS_NX_VAR_FIRST, 0, "ufs_var_sync") != 0) {
+	    ufs_var_rel_first, 0, "ufs_var_sync") != 0) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
 		return EPERM;
 	}
@@ -1215,12 +1227,12 @@ ufs_strategy(buf_t bp)
 	if (part == UFS_VAR_MINOR) {
 		uint64_t blk = (uint64_t)buf_blkno(bp);
 
-		if (!ufs_var_ready) {
+		if (!ufs_var_ready || ufs_var_bytes == 0) {
 			buf_seterror(bp, ENXIO);
 			buf_biodone(bp);
 			return;
 		}
-		if (buf_blkno(bp) < 0 || blk > UFS_NX_VAR_BYTES / ufs_var_bsize) {
+		if (buf_blkno(bp) < 0 || blk > ufs_var_bytes / ufs_var_bsize) {
 			buf_seterror(bp, (buf_flags(bp) & B_READ) ? EINVAL : EROFS);
 			buf_setresid(bp, buf_count(bp));
 			buf_biodone(bp);
@@ -1229,20 +1241,20 @@ ufs_strategy(buf_t bp)
 		offset = blk * ufs_var_bsize;
 		len = buf_count(bp);
 		if (buf_flags(bp) & B_READ) {
-			if (offset >= UFS_NX_VAR_BYTES) {
-				buf_seterror(bp, offset == UFS_NX_VAR_BYTES ? 0 : EINVAL);
+			if (offset >= ufs_var_bytes) {
+				buf_seterror(bp, offset == ufs_var_bytes ? 0 : EINVAL);
 				buf_setresid(bp, buf_count(bp));
 				buf_biodone(bp);
 				return;
 			}
-			if (len > UFS_NX_VAR_BYTES - offset) {
-				len = UFS_NX_VAR_BYTES - offset;
+			if (len > ufs_var_bytes - offset) {
+				len = ufs_var_bytes - offset;
 			}
 			error = ufs_strategy_io(bp, part, true, true, offset, len);
 		} else {
 			if (len == 0 || (offset % 4096ULL) != 0 || (len % 4096ULL) != 0) {
 				error = EINVAL;
-			} else if (offset >= UFS_NX_VAR_BYTES || len > UFS_NX_VAR_BYTES - offset) {
+			} else if (offset >= ufs_var_bytes || len > ufs_var_bytes - offset) {
 				os_atomic_inc(&ufs_write_refused, relaxed);
 				error = EROFS;
 			} else {
@@ -1324,7 +1336,7 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 			*(uint32_t *)data = 4096;
 			return 0;
 		case DKIOCGETBLOCKCOUNT:
-			*(uint64_t *)data = UFS_NX_VAR_BYTES / ufs_var_bsize;
+			*(uint64_t *)data = ufs_var_bytes / ufs_var_bsize;
 			return 0;
 		case DKIOCISWRITABLE:
 			*(uint32_t *)data = ufs_var_ready ? 1u : 0u;
@@ -1496,7 +1508,7 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 		    (uint64_t)uio_offset(uio) % 4096ULL != 0 || (uint64_t)uio_resid(uio) % 4096ULL != 0) {
 			return EINVAL;
 		}
-		if (!ufs_var_write_span_ok((uint64_t)uio_offset(uio), (uint64_t)uio_resid(uio))) {
+		if (!ufs_var_write_span_bounded((uint64_t)uio_offset(uio), (uint64_t)uio_resid(uio), ufs_var_bytes)) {
 			os_atomic_inc(&ufs_write_refused, relaxed);
 			return EROFS;
 		}
@@ -2235,14 +2247,16 @@ redwood_ufs_init(void)
 		uint32_t offered = ufs_page->write_part_plus_one;
 		uint64_t l_first = ufs_page->write_first;
 		uint64_t l_end = ufs_page->write_end;
-		uint32_t unixnu_count = 0, darwin_count = 0;
+		uint32_t unixnu_count = 0, unixnu_var_count = 0, darwin_count = 0;
 
 		/* Pre-count non-unit target partitions so duplicate names ALWAYS revoke write permission. */
 		for (uint32_t i = 0; i < ufs_parts; i++) {
 			if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
 				continue;
 			}
-			if (strncmp((const char *)ufs_page->part[i].name, "unixnu", 7) == 0) {
+			if (strncmp((const char *)ufs_page->part[i].name, "unixnu_var", 11) == 0) {
+				unixnu_var_count++;
+			} else if (strncmp((const char *)ufs_page->part[i].name, "unixnu", 7) == 0) {
 				unixnu_count++;
 			} else if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
 				darwin_count++;
@@ -2255,42 +2269,111 @@ redwood_ufs_init(void)
 		}
 		for (uint32_t i = 0; offered != 0 && offered <= ufs_parts && i < ufs_parts; i++) {
 			const char *why = NULL;
+			bool is_unixnu_var = (strncmp((const char *)ufs_page->part[i].name, "unixnu_var", 11) == 0);
 			bool is_unixnu = (strncmp((const char *)ufs_page->part[i].name, "unixnu", 7) == 0);
 			bool is_darwin = (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0);
 
-			if (!is_unixnu && !is_darwin) {
+			if (!is_unixnu_var && !is_unixnu && !is_darwin) {
 				continue;
 			}
 			if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
 				why = "it is a whole logical unit, not the partition";
 			} else if (ufs_efs_gate_part(i, HAKIOS_UFS_OP_WRITE, 0, 0, "redwood_ufs_init") != 0) {
 				why = "refused by baseband EFS hardware safety gate";
+			} else if (is_unixnu_var && unixnu_var_count != 1) {
+				why = "duplicate unixnu_var partition";
 			} else if (is_unixnu && unixnu_count != 1) {
 				why = "duplicate unixnu partition";
+			} else if (is_unixnu && unixnu_var_count != 0) {
+				why = "unixnu_var present; unixnu remains strictly read-only";
 			} else if (is_darwin && darwin_count != 1) {
 				why = "duplicate darwin partition";
 			} else if (i != offered - 1) {
 				why = "the loader offers another partition";
 			} else if (ufs_page->part[i].block_size != 4096) {
 				why = "its blocks are not 4096 bytes";
-			} else if (is_unixnu) {
-				uint64_t first = l_first > UFS_NX_WRITE_FIRST ? l_first : UFS_NX_WRITE_FIRST;
-				uint64_t end = (l_end != 0 && l_end < UFS_NX_WRITE_END) ? l_end : UFS_NX_WRITE_END;
+			} else if (is_unixnu_var) {
+				uint64_t p_start = ufs_page->part[i].start_lba;
+				uint64_t p_blks = ufs_page->part[i].blocks;
+				uint64_t p_end = p_start + p_blks;
+				bool overlaps = false;
 
-				if (ufs_page->part[i].unit != 0xffff && ufs_page->part[i].unit != 0) {
-					why = "unexpected unit index for unixnu";
-				} else if (ufs_page->part[i].start_lba != UFS_NX_UNIXNU_FIRST) {
-					why = "unixnu start LBA mismatch";
-				} else if (ufs_page->part[i].blocks != UFS_NX_UNIXNU_BLOCKS) {
-					why = "unixnu block count mismatch";
-				} else if (l_end == 0 || l_first < UFS_NX_WRITE_FIRST || l_end > UFS_NX_WRITE_END) {
-					why = "loader write window outside NX789J [14 GiB, 32 GiB) safe bounds";
-				} else if (first >= end || end > UFS_NX_UNIXNU_BLOCKS) {
+				if (ufs_page->part[i].lun != 0 ||
+				    (ufs_page->part[i].unit != 0xffff && ufs_page->part[i].unit != 0)) {
+					why = "unixnu_var not on LUN 0";
+				} else if (p_blks < UFSHC_NX_DEDVAR_MIN_BLOCKS || p_blks > UFSHC_NX_DEDVAR_MAX_BLOCKS) {
+					why = "unixnu_var size out of [4 GiB, 512 GiB] bounds";
+				} else if (p_start < UFSHC_NX_DEDVAR_MIN_FIRST || p_end < p_start ||
+				    p_end > 0xffffffffULL) {
+					why = "unixnu_var outside LUN 0 safe LBA bounds";
+				} else if (l_first != 0ULL || l_end != p_blks) {
+					why = "loader write window mismatch for unixnu_var";
+				} else {
+					for (uint32_t j = 0; j < ufs_parts; j++) {
+						uint64_t o_start, o_end;
+
+						if (j == i || (ufs_page->part[j].flags & BLOCK_PART_UNIT) ||
+						    ufs_page->part[j].lun != 0) {
+							continue;
+						}
+						o_start = ufs_page->part[j].start_lba;
+						o_end = o_start + ufs_page->part[j].blocks;
+						if (p_start < o_end && o_start < p_end) {
+							overlaps = true;
+							break;
+						}
+					}
+					if (overlaps) {
+						why = "unixnu_var overlaps another LUN 0 partition";
+					} else {
+						ufs_write_part = (int)i;
+						ufs_write_first_lba = 0ULL;
+						ufs_write_end_lba = p_blks;
+					}
+				}
+			} else if (is_unixnu) {
+				uint64_t p_start = ufs_page->part[i].start_lba;
+				uint64_t p_blks = ufs_page->part[i].blocks;
+				uint64_t p_end = p_start + p_blks;
+				uint64_t first = l_first > UFS_NX_WRITE_FIRST ? l_first : UFS_NX_WRITE_FIRST;
+				uint64_t end = (l_end != 0 && l_end <= p_blks) ? l_end : p_blks;
+				bool overlaps = false;
+
+				if (ufs_page->part[i].lun != 0 ||
+				    (ufs_page->part[i].unit != 0xffff && ufs_page->part[i].unit != 0)) {
+					why = "unexpected unit/LUN index for unixnu";
+				} else if (p_start < UFSHC_NX_DEDVAR_MIN_FIRST || p_end < p_start ||
+				    p_end > 0xffffffffULL) {
+					why = "unixnu outside LUN 0 safe LBA bounds";
+				} else if (p_blks < UFS_NX_WRITE_FIRST + UFSHC_NX_DEDVAR_MIN_BLOCKS ||
+				    (p_blks - UFS_NX_WRITE_FIRST) > UFSHC_NX_DEDVAR_MAX_BLOCKS) {
+					why = "unixnu size out of [18 GiB, 526 GiB] bounds";
+				} else if (l_end == 0 || l_first < UFS_NX_WRITE_FIRST || l_end > p_blks) {
+					why = "loader write window outside NX789J [14 GiB, end) safe bounds";
+				} else if (first >= end || end > p_blks) {
 					why = "empty intersected write window";
 				} else {
-					ufs_write_part = (int)i;
-					ufs_write_first_lba = first;
-					ufs_write_end_lba = end;
+					for (uint32_t j = 0; j < ufs_parts; j++) {
+						uint64_t o_start, o_end;
+
+						if (j == i || (ufs_page->part[j].flags & BLOCK_PART_UNIT) ||
+						    ufs_page->part[j].lun != 0) {
+							continue;
+						}
+						o_start = ufs_page->part[j].start_lba;
+						o_end = o_start + ufs_page->part[j].blocks;
+						if (p_start < o_end && o_start < p_end) {
+							overlaps = true;
+							break;
+						}
+					}
+					if (overlaps) {
+						why = "unixnu overlaps another LUN 0 partition";
+					} else {
+						ufs_write_part = (int)i;
+						ufs_write_first_lba = first;
+						ufs_write_end_lba = end;
+					}
 				}
 			} else {
 				uint64_t end = (l_end != 0 && l_end < UFS_DARWIN_BLOCKS) ? l_end : UFS_DARWIN_BLOCKS;
@@ -2321,22 +2404,50 @@ redwood_ufs_init(void)
 			    ufs_page->part[ufs_write_part].name, ufs_write_first_lba, ufs_write_end_lba,
 			    (ufs_write_end_lba - ufs_write_first_lba) * 4096ULL >> 20);
 			/*
-			 * Expose bounded writable /dev/ufs_var ONLY for verified unique LUN 0 unixnu
-			 * when the intersected write window covers the entire [14, 32 GiB) region.
+			 * Expose bounded writable /dev/ufs_var ONLY for verified unique LUN 0 unixnu_var
+			 * (priority 1, dedicated data partition) or legacy unixnu [14, 32 GiB).
 			 * Never auto-mounted; /dev/ufs_unixnu stays permanently read-only.
 			 */
-			if (strncmp((const char *)ufs_page->part[ufs_write_part].name, "unixnu", 7) == 0 &&
-			    ufs_page->part[ufs_write_part].start_lba == UFS_NX_UNIXNU_FIRST &&
-			    ufs_page->part[ufs_write_part].blocks == UFS_NX_UNIXNU_BLOCKS &&
-			    ufs_write_first_lba <= UFS_NX_VAR_FIRST && ufs_write_end_lba >= UFS_NX_VAR_END) {
+			if (strncmp((const char *)ufs_page->part[ufs_write_part].name, "unixnu_var", 11) == 0 &&
+			    ufs_write_first_lba == 0ULL &&
+			    ufs_write_end_lba == ufs_page->part[ufs_write_part].blocks) {
+				ufs_var_rel_first = 0ULL;
+				ufs_var_rel_end = ufs_write_end_lba;
+				ufs_var_abs_first = ufs_page->part[ufs_write_part].start_lba;
+				ufs_var_abs_end = ufs_var_abs_first + ufs_var_rel_end;
+				ufs_var_bytes = ufs_var_rel_end * 4096ULL;
 				if (devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK,
 				    UID_ROOT, GID_OPERATOR, 0640, "ufs_var") != NULL) {
 					(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR,
 					    UID_ROOT, GID_OPERATOR, 0640, "rufs_var");
 					ufs_var_ready = 1u;
-					printf("ufs: /dev/ufs_var (%llu MB, unixnu [14, 32 GiB), abs LBA [%llu, %llu)) "
+					printf("ufs: /dev/ufs_var (%llu MB, dedicated unixnu_var abs LBA [%llu, %llu)) "
 					    "ready (not auto-mounted; /dev/ufs_unixnu remains read-only)\n",
-					    UFS_NX_VAR_BYTES >> 20, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END);
+					    ufs_var_bytes >> 20, ufs_var_abs_first, ufs_var_abs_end);
+				}
+			} else if (strncmp((const char *)ufs_page->part[ufs_write_part].name, "unixnu", 7) == 0 &&
+			    ufs_write_first_lba >= UFS_NX_VAR_FIRST && ufs_write_end_lba > ufs_write_first_lba &&
+			    ufs_write_end_lba <= ufs_page->part[ufs_write_part].blocks) {
+				ufs_var_rel_first = ufs_write_first_lba;
+				ufs_var_rel_end = ufs_write_end_lba;
+				ufs_var_abs_first = ufs_page->part[ufs_write_part].start_lba + ufs_var_rel_first;
+				ufs_var_abs_end = ufs_page->part[ufs_write_part].start_lba + ufs_var_rel_end;
+				ufs_var_bytes = (ufs_var_rel_end - ufs_var_rel_first) * 4096ULL;
+				if (devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK,
+				    UID_ROOT, GID_OPERATOR, 0640, "ufs_var") != NULL) {
+					(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR,
+					    UID_ROOT, GID_OPERATOR, 0640, "rufs_var");
+					ufs_var_ready = 1u;
+					if (ufs_var_rel_end == UFS_NX_VAR_END) {
+						printf("ufs: /dev/ufs_var (%llu MB, unixnu [14, 32 GiB), abs LBA [%llu, %llu)) "
+						    "ready (not auto-mounted; /dev/ufs_unixnu remains read-only)\n",
+						    ufs_var_bytes >> 20, ufs_var_abs_first, ufs_var_abs_end);
+					} else {
+						printf("ufs: /dev/ufs_var (%llu MB, dynamic unixnu [14 GiB, %llu MiB), abs LBA [%llu, %llu)) "
+						    "ready (not auto-mounted; /dev/ufs_unixnu remains read-only)\n",
+						    ufs_var_bytes >> 20, (ufs_var_rel_end * 4096ULL) >> 20,
+						    ufs_var_abs_first, ufs_var_abs_end);
+					}
 				}
 			}
 		} else {

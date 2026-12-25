@@ -1,0 +1,67 @@
+--- a/src/compiler/nir/nir_lower_subgroups.c
++++ b/src/compiler/nir/nir_lower_subgroups.c
+@@ -1020,7 +1020,10 @@
+       ballot = nir_iand(b, ballot, mask);
+    }
+ 
+-   return all ? nir_ieq_imm(b, ballot, 0) : nir_ine_imm(b, ballot, 0);
++   nir_def *zero = nir_imm_zero(b, options->ballot_components,
++                                options->ballot_bit_size);
++   return all ? nir_ball_iequal(b, ballot, zero)
++              : nir_bany_inequal(b, ballot, zero);
+ }
+ 
+ static nir_def *
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1863,6 +1863,7 @@
+             .lower_rotate_to_shuffle = !compiler->has_shfl,
+             .lower_rotate_clustered_to_shuffle = true,
+             .lower_inverse_ballot = true,
++            .lower_quad_vote = true,
+             .lower_reduce = true,
+             .filter = ir3_nir_lower_subgroups_filter,
+             .filter_data = compiler,
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -211,6 +211,15 @@
+                                       mem_ctx, &nir);
+    if (result != VK_SUCCESS)
+       return NULL;
++
++   if (stage == MESA_SHADER_FRAGMENT) {
++      bool progress = false;
++      NIR_PASS(progress, nir, nir_lower_terminate_to_demote);
++      if (progress) {
++         NIR_PASS(_, nir, nir_lower_halt_to_return);
++         NIR_PASS(_, nir, nir_lower_returns);
++      }
++   }
+ 
+    /* ir3 uses num_ubos and num_ssbos to track the number of *bindful*
+     * UBOs/SSBOs, but spirv_to_nir sets them to the total number of objects
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -278,7 +278,9 @@
+       .KHR_shader_float_controls = true,
+       .KHR_shader_float_controls2 = tu_is_vk_1_1(device),
+       .KHR_shader_integer_dot_product = true,
++      .KHR_shader_maximal_reconvergence = device->info->props.has_getfiberid,
+       .KHR_shader_non_semantic_info = true,
++      .KHR_shader_quad_control = device->info->props.has_getfiberid,
+       .KHR_shader_relaxed_extended_instruction = true,
+       .KHR_shader_subgroup_extended_types = tu_is_vk_1_1(device),
+       .KHR_shader_subgroup_rotate = true,
+@@ -644,6 +646,12 @@
+    /* VK_KHR_shader_float_controls2 */
+    features->shaderFloatControls2 = true;
+ 
++   /* VK_KHR_shader_maximal_reconvergence */
++   features->shaderMaximalReconvergence = pdevice->info->props.has_getfiberid;
++
++   /* VK_KHR_shader_quad_control */
++   features->shaderQuadControl = pdevice->info->props.has_getfiberid;
++
+    /* VK_KHR_shader_subgroup_uniform_control_flow */
+    features->shaderSubgroupUniformControlFlow = true;
+ 

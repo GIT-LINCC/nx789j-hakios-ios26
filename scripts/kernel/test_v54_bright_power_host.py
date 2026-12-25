@@ -113,6 +113,8 @@ def test_static() -> None:
     assert 'TUNABLE(uint32_t, gVsyncIdleHz, "fb_vsync_idle_hz", 30)' in fb
     assert "nx789j_bright_power" in fb
     assert fb.count("fbVsyncKickFired(thread_call_param_t") == 1
+    assert "fb_present_is_active_motion_w58(" in fb, "Wave-58 low-rate overlay VSync filter missing"
+    assert "gFBLastActivePresentAbs" in fb
     print("  [1/2] static: C4 floors / CL5 prime-only / sched quiet-bright / VSync idle cadence wiring PASS")
 
 
@@ -346,6 +348,17 @@ static void test_vsync(void) {
 		t += fb_vsync_idle_period_ns(base, t - last_p, ~0ULL, 30u); n_clock++;
 	}
 	assert(n_clock >= 1199u && n_clock <= 1201u);
+	/* Wave-58: 1-4 Hz untouched overlay (even 2-frame CA commit pairs) allows ProMotion step-down; touch & >=4 consecutive >=4.5 Hz stay 120 Hz */
+	uint32_t st = 0u;
+	assert(!fb_present_is_active_motion_w58(500000000ULL, 3ULL * S, &st) && st == 0u);  /* 2 Hz untouched overlay */
+	assert(!fb_present_is_active_motion_w58(16000000ULL, 3ULL * S, &st) && st == 1u);   /* 2nd frame of CA commit pair */
+	assert(!fb_present_is_active_motion_w58(500000000ULL, 4ULL * S, &st) && st == 0u);  /* next 2 Hz tick resets streak */
+	assert(fb_present_is_active_motion_w58(500000000ULL, 1ULL * S, &st));               /* touched <2 s ago -> immediate */
+	st = 0u;
+	assert(!fb_present_is_active_motion_w58(33333333ULL, 10ULL * S, &st));
+	assert(!fb_present_is_active_motion_w58(33333333ULL, 10ULL * S, &st));
+	assert(!fb_present_is_active_motion_w58(33333333ULL, 10ULL * S, &st));
+	assert(fb_present_is_active_motion_w58(33333333ULL, 10ULL * S, &st));               /* 4th consecutive 30fps frame -> active */
 }
 
 int main(void) {
@@ -369,8 +382,9 @@ def test_c() -> None:
     sticky = between(idle, "/* V54_PRIME_STICKY_PURE_START */", "/* V54_PRIME_STICKY_PURE_END */")
     vs = between(fb, "/* ---- Pure VSync period helper", "/* ---- End pure VSync period helper")
     vs54 = between(fb, "/* ---- Pure v54 VSync idle-cadence helper", "/* ---- End pure v54 VSync idle-cadence helper")
+    vs58 = between(fb, "/* ---- Pure Wave-58 low-rate overlay VSync idle resilience", "/* ---- End pure Wave-58 low-rate overlay VSync idle resilience")
     src = (HARNESS.replace("@H1@", h1).replace("@ORYON@", oryon).replace("@STICKY@", sticky)
-           .replace("@VSYNC@", vs).replace("@VSYNC54@", vs54))
+           .replace("@VSYNC@", vs).replace("@VSYNC54@", vs54 + "\n" + vs58))
     cc = os.environ.get("CC", "/usr/bin/clang" if Path("/usr/bin/clang").is_file() else "clang")
     with tempfile.TemporaryDirectory(prefix="v54_bright_") as td:
         c = Path(td) / "t.c"

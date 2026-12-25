@@ -1211,6 +1211,7 @@ static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx, gpu_th
 
 static uint32_t gpu_last_requested_speed = 9;
 static uint64_t gpu_last_mid_ns, gpu_last_heavy_ns, gpu_last_burst_ns, gpu_r1_active_since_ns;
+static uint64_t gpu_last_slow_ring_ns[2];       /* Wave-58: per-ring last >=1.5ms submit timestamp (ns) */
 static uint64_t gpu_last_r1_submit_ns, gpu_last_r1_launch_ns;
 static lck_grp_t *gpu_speed_grp;
 static lck_mtx_t *gpu_speed_lock;
@@ -3263,6 +3264,45 @@ dada_gpu_worked_by(char *out, size_t size)
 	bzero(pid_times, sizeof(pid_times));
 }
 
+/* Pure-integer low-FPS / floating-overlay active-floor filter (v58, host-testable, FP_ARITH=0):
+ * - Prevents light untouched <=30 FPS menus/videos or ANY third-party 1-30 Hz floating overlay
+ *   (e.g. RE4 static 30 FPS menu with 4.8 ms Ring-1 + 3.0 ms Ring-0 submits every 33.3 ms = ~22% GPU)
+ *   from permanently overriding the governor's 342 MHz with 734 MHz / bus 8 (12.45 GB/s + ACV).
+ * - Preserves 100% of:
+ *     * Touch/scroll gestures (touch_recent=true -> full active_floor);
+ *     * 60-120 Hz UI/Liquid Glass/games & back-to-back Geekbench submits (slow_gap_ns < 22 ms);
+ *     * Heavy single draws (>= 6.0 ms Ring-0, >= 10.5 ms Ring-1, >= 15 ms tier-3 burst, or >= 30% duty). */
+#define DADA_GPU_LOW_FPS_GAP_NS_W58     22000000ull     /* >=22 ms between slow submits (<=45 Hz) */
+#define DADA_GPU_R0_HEAVY_TICKS_W58     115200ull       /* >=6.0 ms @ 19.2 MHz on Ring-0 always escalates */
+#define DADA_GPU_R1_HEAVY_TICKS_W58     201600ull       /* >=10.5 ms @ 19.2 MHz on Ring-1 always escalates (stops 389<->734 sawtooth on 30 FPS menus) */
+#define DADA_GPU_TOUCH_RECENT_NS_W58    1500000000ull   /* 1.5 s post-touch interactive window */
+
+static inline uint32_t
+dada_gpu_submit_floor_tier_w58(uint32_t raw_tier, uint32_t ring_idx, uint64_t eff_ticks,
+    uint64_t slow_gap_ns, bool touch_recent)
+{
+	if (raw_tier == 0u || raw_tier >= 3u || touch_recent) {
+		return raw_tier;
+	}
+	/* Continuous 60-120 Hz rendering or back-to-back compute submits (<22 ms apart): keep full floor. */
+	if (slow_gap_ns < DADA_GPU_LOW_FPS_GAP_NS_W58) {
+		return raw_tier;
+	}
+	uint64_t heavy_ticks = (ring_idx == 0u) ? DADA_GPU_R0_HEAVY_TICKS_W58 : DADA_GPU_R1_HEAVY_TICKS_W58;
+	if (eff_ticks >= heavy_ticks) {
+		return raw_tier;
+	}
+	/* Also keep floor if this single submit consumes >= 30% of the inter-submit frame interval:
+	 * eff_ns / slow_gap_ns >= 3/10  <=>  eff_ticks * 10000 / 192 >= slow_gap_ns * 3 / 10
+	 * Avoid overflow: eff_us = eff_ticks * 10 / 192; gap_us = slow_gap_ns / 1000; eff_us * 10 >= gap_us * 3. */
+	uint64_t eff_us = (eff_ticks * 10ull) / 192ull;
+	uint64_t gap_us = slow_gap_ns / 1000ull;
+	if (gap_us > 0ull && eff_us * 10ull >= gap_us * 3ull) {
+		return raw_tier;
+	}
+	return 0u;
+}
+
 static void
 time_taken(uint64_t ticks, uint32_t which, int32_t pid, uint32_t ring_idx, bool preempted,
     uint64_t r0_delta_ticks)
@@ -3307,17 +3347,39 @@ time_taken(uint64_t ticks, uint32_t which, int32_t pid, uint32_t ring_idx, bool 
 	timed_count++;
 	pid_add(pid, ticks);
 	/* Stamp slow-submission clocks (>=1.5 ms = 28800 ticks, >=3.0 ms = 57600 ticks @ 19.2 MHz)
-	 * so active UI scrolling/blur is never trapped at 342 MHz / bus 3 after touch-boost expires. */
+	 * while filtering light untouched <=30 FPS / floating-overlay submits (Wave-58). */
 	if (floor_tier >= 1u) {
+		extern uint64_t redwood_touch_last;
+		uint64_t now_abs = mach_absolute_time();
 		uint64_t now_ns = 0;
+		uint32_t ridx = (ring_idx < RINGS) ? ring_idx : 0u;
+		uint64_t prev_slow_ns = __atomic_load_n(&gpu_last_slow_ring_ns[ridx], __ATOMIC_RELAXED);
+		uint64_t slow_gap_ns = UINT64_MAX;
+		bool touch_recent = false;
 
-		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-		__atomic_store_n(&gpu_last_mid_ns, now_ns, __ATOMIC_RELEASE);
-		if (floor_tier >= 2u) {
-			__atomic_store_n(&gpu_last_heavy_ns, now_ns, __ATOMIC_RELEASE);
+		absolutetime_to_nanoseconds(now_abs, &now_ns);
+		if (prev_slow_ns != 0ull && now_ns >= prev_slow_ns) {
+			slow_gap_ns = now_ns - prev_slow_ns;
 		}
-		if (floor_tier >= 3u) {
-			__atomic_store_n(&gpu_last_burst_ns, now_ns, __ATOMIC_RELEASE);
+		__atomic_store_n(&gpu_last_slow_ring_ns[ridx], now_ns, __ATOMIC_RELEASE);
+		{
+			uint64_t lt = __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED);
+			if (lt != 0ull && now_abs >= lt) {
+				uint64_t t_ns = 0;
+				absolutetime_to_nanoseconds(now_abs - lt, &t_ns);
+				touch_recent = (t_ns < DADA_GPU_TOUCH_RECENT_NS_W58);
+			}
+		}
+		floor_tier = dada_gpu_submit_floor_tier_w58(floor_tier, ring_idx, eff_ticks,
+		    slow_gap_ns, touch_recent);
+		if (floor_tier >= 1u) {
+			__atomic_store_n(&gpu_last_mid_ns, now_ns, __ATOMIC_RELEASE);
+			if (floor_tier >= 2u) {
+				__atomic_store_n(&gpu_last_heavy_ns, now_ns, __ATOMIC_RELEASE);
+			}
+			if (floor_tier >= 3u) {
+				__atomic_store_n(&gpu_last_burst_ns, now_ns, __ATOMIC_RELEASE);
+			}
 		}
 	}
 }
@@ -6541,6 +6603,8 @@ hakios_dada_gpu_set_slumber(bool sleep)
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);   /* OOB GPU clear -> GMU collapses GX via IFPC */
 		__atomic_store_n(&gpu_last_mid_ns, 0ull, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_last_heavy_ns, 0ull, __ATOMIC_RELEASE);
+		__atomic_store_n(&gpu_last_slow_ring_ns[0], 0ull, __ATOMIC_RELEASE);
+		__atomic_store_n(&gpu_last_slow_ring_ns[1], 0ull, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_last_burst_ns, 0ull, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_last_r1_launch_ns, 0ull, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_r1_active_since_ns, 0ull, __ATOMIC_RELEASE);

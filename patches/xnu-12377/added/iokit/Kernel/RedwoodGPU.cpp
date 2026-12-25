@@ -266,13 +266,17 @@ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 static uint32_t gGPUFairMs;
 static TUNABLE(uint32_t, gGPURingSyncMs, "gpu_ring_sync_ms", 3);
 static TUNABLE(uint32_t, gGPURingSyncAdapt, "gpu_ring_sync_adapt", 1);
+static TUNABLE_WRITEABLE(uint32_t, gGPURingSyncFullscreenMs, "gpu_ring_sync_fs_ms", 100);
+static TUNABLE_WRITEABLE(uint32_t, gGPURingSyncFullscreenPx, "gpu_ring_sync_fs_px", 400000);
+static TUNABLE_WRITEABLE(uint32_t, gGPURingSyncTrace, "gpu_ring_sync_trace", 0);
 extern "C" void hakios_cputop_start(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
 static uint64_t gGPURingSyncWaits, gGPURingSyncWaited, gGPURingSyncSkipped;
+static uint64_t gGPURingSyncFsWaits, gGPURingSyncFsTimeouts;
 static uint32_t gGPURingSyncTimeoutStreak, gGPURingSyncSkipLeft, gGPURingSyncCleanStreak;
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static TUNABLE(uint32_t, gGPUWaitSpinUs, "gpu_wait_spin_us", 40);
-static TUNABLE(uint32_t, gGPUWaitSpinBrightUs, "gpu_wait_spin_bright_us", 120);
+static TUNABLE(uint32_t, gGPUWaitSpinBrightUs, "gpu_wait_spin_bright_us", 45);
 static TUNABLE_WRITEABLE(uint32_t, gGPUHostIocoher, "gpu_host_iocoher", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
 
@@ -308,6 +312,32 @@ redwood_ring_sync_budget_ms(uint32_t base_ms, bool adapt, uint32_t timeout_strea
 		*skip_left = timeout_streak >= 4u ? 3u : 1u;
 	}
 	return 1u;
+}
+
+/*
+ * Pure-integer fullscreen/large client IOSurface cross-ring sync guard (host-testable, FP_ARITH=0):
+ * small widgets/overlays keep the G8 3 ms adaptive backoff so 120 Hz desktop UI never stalls,
+ * while fullscreen/large client CAMetalLayer drawables (e.g. 1566x720 AAA 3D games) wait up to
+ * gpu_ring_sync_fs_ms (default 100 ms, capped <= 250 ms) with no skip backoff so Ring-0 hardware
+ * preemption never reads stale N-3 buffers or half-rendered tiles (temporal ping-pong twitching).
+ */
+static inline bool
+redwood_surface_is_fullscreen_client(uint32_t width, uint32_t height, uint32_t min_pixels)
+{
+	if (width == 0u || height == 0u || min_pixels == 0u) {
+		return false;
+	}
+	return (uint64_t) width * (uint64_t) height >= (uint64_t) min_pixels;
+}
+
+static inline uint32_t
+redwood_ring_sync_effective_budget_ms(uint32_t base_ms, uint32_t fs_ms, bool has_fullscreen,
+    bool adapt, uint32_t timeout_streak, uint32_t * skip_left)
+{
+	if (has_fullscreen && fs_ms != 0u) {
+		return fs_ms > 250u ? 250u : fs_ms;
+	}
+	return redwood_ring_sync_budget_ms(base_ms, adapt, timeout_streak, skip_left);
 }
 
 /* Progressive sleep interval (us) after bounded lock-free spin in gpuWait(): 50 -> 50 -> 100 -> 100 -> 150 us. */
@@ -1782,6 +1812,15 @@ static SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_stats,
 static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_host_iocoher,
     CTLFLAG_RW | CTLFLAG_LOCKED,
     &gGPUHostIocoher, 0, "RedwoodGPU hardware IO-coherency for RW_HOST buffers (1=on, 0=legacy dc civac)");
+static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_ring_sync_fs_ms,
+    CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gGPURingSyncFullscreenMs, 0, "RedwoodGPU Ring-0 sync budget (ms) for fullscreen/large Ring-1 IOSurfaces (0=legacy backoff, max 250)");
+static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_ring_sync_fs_px,
+    CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gGPURingSyncFullscreenPx, 0, "RedwoodGPU minimum pixel area (width*height) for fullscreen Ring-1 IOSurface sync");
+static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_ring_sync_trace,
+    CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gGPURingSyncTrace, 0, "RedwoodGPU countdown trace lines for fullscreen Ring-1/Ring-0 IOSurface ordering (0=off)");
 
 void
 RedwoodGPUStart(void)
@@ -3195,6 +3234,13 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again;
 	bool batchCacheFlush = false, didFlush = false;
+	uint32_t tr_r0_sid = 0, tr_r0_w = 0, tr_r0_h = 0, tr_r0_f1 = 0, tr_r0_fs_cnt = 0;
+	bool tr_r0_done_pre = true, tr_r0_synced = true;
+	uint64_t tr_r0_wait_us = 0;
+	uint32_t tr_fs_min_px = 0;
+	uint32_t tr_r1_sids[4] = { 0, 0, 0, 0 };
+	uint32_t tr_r1_cnt = 0, tr_r1_w = 0, tr_r1_h = 0, tr_r1_prev_f1 = 0;
+	bool tr_r1_prev_done = true;
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -3236,36 +3282,76 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	/*
 	 * Cross-ring compositor hazard guard: when Ring 0 (backboardd) composites an IOSurface whose
-	 * latest draw on Ring 1 (widgets/apps) is still in flight, briefly wait (<= gpu_ring_sync_ms)
-	 * so hardware preemption cannot read half-rendered tiles or stale surface contents.
+	 * latest draw on Ring 1 (widgets/apps) is still in flight, wait for Ring 1 before submitting
+	 * Ring 0 so hardware preemption cannot read half-rendered tiles or stale triple-buffered frames.
+	 * Small widgets/overlays use bounded adaptive gpu_ring_sync_ms (3 ms); fullscreen/large client
+	 * surfaces (>= gpu_ring_sync_fs_px pixels) use gpu_ring_sync_fs_ms (100 ms, no skip backoff).
 	 */
-	if (gGPURingSyncMs != 0 && !fYields && dada_gpu_rings()) {
+	if ((gGPURingSyncMs != 0 || __atomic_load_n(&gGPURingSyncFullscreenMs, __ATOMIC_RELAXED) != 0) &&
+	    !fYields && dada_gpu_rings()) {
 		uint32_t max_f1 = 0;
+		bool has_fullscreen = false;
+		uint32_t fs_ms = __atomic_load_n(&gGPURingSyncFullscreenMs, __ATOMIC_RELAXED);
+		uint32_t fs_min_px = __atomic_load_n(&gGPURingSyncFullscreenPx, __ATOMIC_RELAXED);
+		bool want_trace = __atomic_load_n(&gGPURingSyncTrace, __ATOMIC_RELAXED) != 0u;
 
 		for (uint32_t i = 0; i < request->nr_bos; i++) {
 			struct gpu_buffer * b = buffer(bos[i].handle);
 
 			if (b != NULL && b->surface != NULL) {
 				uint32_t f1 = b->surface->drawnOn[1];
+				bool is_fs = redwood_surface_is_fullscreen_client(b->surface->info.width,
+				    b->surface->info.height, fs_min_px);
+				bool f1_done = (f1 == 0) || redwood_gpu_done(f1);
 
-				if (f1 != 0 && !redwood_gpu_done(f1)) {
+				if (want_trace && is_fs && f1 != 0 &&
+				    !(b->surface->info.width == 1216u && b->surface->info.height == 2688u)) {
+					tr_r0_fs_cnt++;
+					if (tr_r0_sid == 0 || !f1_done) {
+						tr_r0_sid = b->surface->sid;
+						tr_r0_w = b->surface->info.width;
+						tr_r0_h = b->surface->info.height;
+						tr_r0_f1 = f1;
+						tr_r0_done_pre = f1_done;
+					}
+				}
+				if (f1 != 0 && !f1_done) {
 					uint32_t pair[2] = { max_f1, f1 };
 					max_f1 = redwood_newest_ring_fence(pair, 2u);
+					if (is_fs) {
+						has_fullscreen = true;
+					}
 				}
 			}
 		}
 		if (max_f1 != 0) {
-			uint32_t budgetMs = redwood_ring_sync_budget_ms(gGPURingSyncMs, gGPURingSyncAdapt != 0,
-			    gGPURingSyncTimeoutStreak, &gGPURingSyncSkipLeft);
+			uint32_t budgetMs = redwood_ring_sync_effective_budget_ms(gGPURingSyncMs, fs_ms,
+			    has_fullscreen, gGPURingSyncAdapt != 0, gGPURingSyncTimeoutStreak, &gGPURingSyncSkipLeft);
+			bool used_fs_budget = has_fullscreen && fs_ms != 0u;
 
 			gGPURingSyncCleanStreak = 0;
 			if (budgetMs != 0) {
 				uint64_t waited = mach_absolute_time();
 				bool synced = gpuWait(max_f1, budgetMs);
+				uint64_t wait_ticks = mach_absolute_time() - waited;
 
 				gGPURingSyncWaits++;
-				gGPURingSyncWaited += mach_absolute_time() - waited;
-				if (synced) {
+				gGPURingSyncWaited += wait_ticks;
+				if (want_trace && tr_r0_sid != 0) {
+					uint64_t wns = 0;
+					absolutetime_to_nanoseconds(wait_ticks, &wns);
+					tr_r0_wait_us = wns / NSEC_PER_USEC;
+					tr_r0_synced = synced;
+				}
+				if (used_fs_budget) {
+					gGPURingSyncFsWaits++;
+					if (synced) {
+						gGPURingSyncTimeoutStreak = 0;
+						gGPURingSyncSkipLeft = 0;
+					} else {
+						gGPURingSyncFsTimeouts++;
+					}
+				} else if (synced) {
 					gGPURingSyncTimeoutStreak = 0;
 					gGPURingSyncSkipLeft = 0;
 				} else if (gGPURingSyncTimeoutStreak < 255u) {
@@ -3273,6 +3359,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 				}
 			} else {
 				gGPURingSyncSkipped++;
+				tr_r0_synced = false;
 			}
 		} else if (gGPURingSyncTimeoutStreak != 0 || gGPURingSyncSkipLeft != 0) {
 			if (++gGPURingSyncCleanStreak >= 4u) {
@@ -3426,12 +3513,15 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	 * (freedreno names every buffer for reading and writing alike, so which it is cannot be
 	 * told; the last submission of a frame names the surface the frame is drawn into.)
 	 */
+	tr_fs_min_px = __atomic_load_n(&gGPURingSyncFullscreenPx, __ATOMIC_RELAXED);
+	tr_r1_cnt = 0;
 	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
 
 		if (b != NULL) {
 			b->fence = request->fence;
 			if (b->surface != NULL) {
+				uint32_t prev_f1 = b->surface->drawnOn[1];
 				b->surface->drawn = request->fence;
 				/*
 				 * (with two rings, also as the last of its ring: a surface named on both is drawn when both are done.
@@ -3440,8 +3530,45 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 				 */
 				if (dada_gpu_rings()) {
 					b->surface->drawnOn[request->fence & 1] = request->fence;
+					if (fYields && __atomic_load_n(&gGPURingSyncTrace, __ATOMIC_RELAXED) != 0u &&
+					    redwood_surface_is_fullscreen_client(b->surface->info.width,
+					        b->surface->info.height, tr_fs_min_px)) {
+						if (tr_r1_cnt == 0u) {
+							tr_r1_w = b->surface->info.width;
+							tr_r1_h = b->surface->info.height;
+							tr_r1_prev_f1 = prev_f1;
+							tr_r1_prev_done = (prev_f1 == 0 || redwood_gpu_done(prev_f1));
+						}
+						if (tr_r1_cnt < 4u) {
+							tr_r1_sids[tr_r1_cnt] = b->surface->sid;
+						}
+						tr_r1_cnt++;
+					}
 				}
 			}
+		}
+	}
+	if (fYields && request->fence != 0 && tr_r1_cnt > 0u) {
+		uint32_t rem = __atomic_load_n(&gGPURingSyncTrace, __ATOMIC_RELAXED);
+		if (rem > 0u) {
+			__atomic_store_n(&gGPURingSyncTrace, rem - 1u, __ATOMIC_RELAXED);
+			uint64_t tns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &tns);
+			IOLog("RedwoodGPU: [TR-R1] t=%llu f=%u cnt=%u sids=%u,%u,%u,%u %ux%u prev_f1=%u prev_done=%d\n",
+			    tns / NSEC_PER_USEC, request->fence, tr_r1_cnt,
+			    tr_r1_sids[0], tr_r1_sids[1], tr_r1_sids[2], tr_r1_sids[3],
+			    tr_r1_w, tr_r1_h, tr_r1_prev_f1, tr_r1_prev_done ? 1 : 0);
+		}
+	}
+	if (!fYields && request->fence != 0 && tr_r0_sid != 0) {
+		uint32_t rem = __atomic_load_n(&gGPURingSyncTrace, __ATOMIC_RELAXED);
+		if (rem > 0u) {
+			__atomic_store_n(&gGPURingSyncTrace, rem - 1u, __ATOMIC_RELAXED);
+			uint64_t tns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &tns);
+			IOLog("RedwoodGPU: [TR-R0] t=%llu f=%u cnt=%u sid=%u %ux%u f1=%u done_pre=%d wait_us=%llu synced=%d\n",
+			    tns / NSEC_PER_USEC, request->fence, tr_r0_fs_cnt, tr_r0_sid, tr_r0_w, tr_r0_h,
+			    tr_r0_f1, tr_r0_done_pre ? 1 : 0, tr_r0_wait_us, tr_r0_synced ? 1 : 0);
 		}
 	}
 	struct gpu_zpool_batch zbatch;
@@ -3519,12 +3646,15 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 				uint64_t synced;
 
 				absolutetime_to_nanoseconds(gGPURingSyncWaited, &synced);
-				IOLog("RedwoodGPU: %llu Ring-0 compositor submits synced Ring-1 surfaces (gpu_ring_sync_ms=%u, skipped=%llu), %llu us each\n",
-				    gGPURingSyncWaits, gGPURingSyncMs, gGPURingSyncSkipped,
+				IOLog("RedwoodGPU: %llu Ring-0 compositor submits synced Ring-1 surfaces (gpu_ring_sync_ms=%u, fs_ms=%u, fs=%llu, fs_to=%llu, skipped=%llu), %llu us each\n",
+				    gGPURingSyncWaits, gGPURingSyncMs,
+				    __atomic_load_n(&gGPURingSyncFullscreenMs, __ATOMIC_RELAXED),
+				    gGPURingSyncFsWaits, gGPURingSyncFsTimeouts, gGPURingSyncSkipped,
 				    gGPURingSyncWaits ? synced / 1000 / gGPURingSyncWaits : 0);
 				gLoggedRingSyncOnce = true;
 			}
 			gGPURingSyncWaits = gGPURingSyncWaited = gGPURingSyncSkipped = 0;
+			gGPURingSyncFsWaits = gGPURingSyncFsTimeouts = 0;
 		}
 		if (gpu_va != 0) {
 			/*

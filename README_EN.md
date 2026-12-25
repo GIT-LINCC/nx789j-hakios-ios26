@@ -20,6 +20,11 @@ The latest pre-built Release is **[`v77`](https://github.com/GIT-LINCC/nx789j-ha
   - **Phase C (Standalone Zero-VM APNs In Development)**: Standalone native APNs push currently still uses a one-time macOS VM / legacy Mac run in Stage 3 to mint a 1-year `apns_identity.p12` (the VM can be shut down permanently afterward); **a fully zero-VM on-device standalone APNs provisioning path is actively under development**.
   - Full guides, architecture diagrams, and cross-port checklists in **[docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)** and **[docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)**; reproducible dependency build script in [`scripts/userland/build_nacd_deps.sh`](scripts/userland/build_nacd_deps.sh).
 
+- **Route A+B Dynamic Partition Sizing, Lossless Expansion & Landscape Control/Notification Center Fix (`main`)**:
+  - **Route A+B Dynamic Partition Support (256 GB / 512 GB / 1 TB, Zero Rebuild, Zero Wasted Space)**: Removed the 512 GB / 32 GiB hardcoded LBA & unique-GUID lock across `loader/loader.c`, `redwood_ufs.c`, `redwood_ufshc.{h,c}`, and `userland/init.c` while keeping strict GPT CRC, `> userdata_last`, zero-overlap, `>= 4,350,760`, and LUN 5 isolation guards — **Route A (dual-partition)** supports `14 GiB` RO `unixnu` + custom `4–512 GiB` `unixnu_var` (100% compatible with legacy `32 GiB + N GiB`); **Route B (single-partition)** supports carving a single custom `18–526 GiB` `unixnu` (`[0, 14 GiB)` locked RO APFS, `[14 GiB, end)` automatically formatted as `/private/var`);
+  - On mounting an existing smaller HFSX volume, `init` automatically invokes `HFSIOC_RESIZE_VOLUME` (`hfs_extendfs`) online (live-verified `18 GiB -> 96 GiB` in 232 ms with **31.4 GB written / 35 GiB used**, 0 errors, preserving all apps/photos/iCloud/jailbreak data); see **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)** and [`scripts/host/nx789j_f2fs_resize.c`](scripts/host/nx789j_f2fs_resize.c);
+  - **Landscape Control Center & Notification Center Black-Band / Liquid Glass Fix**: Restored `caenv=CA_DISABLE_FILTER_MERGING=1` and disabled default `m2v-dyn-fb=1` in [pack_t155_full_platform.py](scripts/pack/pack_t155_full_platform.py), eliminating 448 px Turnip GMEM bin-seam horizontal black bands and cyan/green Liquid Glass refraction glitches across rotated `CABackdropLayer` overlays (zero benchmark impact).
+
 - **Stock iOS App Store Environment Parity (`v77`)**:
   - Improved kernel-level stock iOS sandbox and runtime environment parity strictly for App Store–signed third-party apps, resolving false-positive environment warnings on security-sensitive commercial and financial apps; live-verified on mainstream banking apps (e.g., ABC banking app) for normal launch and daily use (excluding hardware-SEP-only features like Apple Pay);
   - Strictly zero dylib injection and zero modification to third-party app binaries, leaving system services, SSH/Sileo, and GPU/camera hardware acceleration unaffected.
@@ -60,7 +65,7 @@ The latest pre-built Release is **[`v77`](https://github.com/GIT-LINCC/nx789j-ha
 | CPU & Cooling Fan | Working | 3 Oryon profiles (`hw.nx789j_cpu_profile`), Geekbench 5 2071 / 7375, PWM fan thermal control |
 | 5G/LTE Baseband & Calls | Working | 5G/LTE data, VoLTE calls, SMS, earpiece + `AMIC3` voice mic; `LUN 5` permanently read-only |
 | Wi-Fi 7 & Bluetooth 5.4 | Working | WCN7860 80 MHz 2SS (L1.1 power saving, instant toggle/scan & RDDM failover to 5G), QCC2072 BT & BT audio |
-| Storage & Persistence | Working | Read-only APFS `/` (7.72 GiB) + writable HFSX+Journal `/private/var` (5.5 GiB, FPFS `fsctl` & atomic `clonefile`) + full `/private/var/mobile` USB MTP + CJK font bundle |
+| Storage & Persistence | Working | Read-only APFS `/` (7.72 GiB) + writable HFSX+Journal `/private/var` (18.0 GiB default on `unixnu`, or custom `4–512 GiB` on dedicated `unixnu_var`, live-verified lossless 96 GiB expansion; FPFS `fsctl` & atomic `clonefile`) + full `/private/var/mobile` USB MTP + CJK font bundle |
 | Multi-Camera (4 Lenses) | Usable (Tuning) | Main / UW / 2x ISZ / Front UDC running stock MFNR/HDR libs; desk shots match stock closely, outdoor/night & `pLTMStats` still in progress |
 | Sensors, GNSS & NFC | Working | ADSP sensors, L1+L5 GNSS, ST21NFC, AW86927 linear haptics, mute slider HUD |
 | Apple ID, App Store & iCloud | Working (non-ADP, zero-VM) | Local `redwood_anisetted` (built-in pure-C++20 zero-VM FairPlay machine-authorization & `credential.bin` auto-enroll) + `redwood_nacd` (pure-`arm64` Unicorn W^X on-device NAC daemon, 180s idle JIT teardown) + full GSA/`*.icloud.com`/`cloudd` alignment & clean Settings Sign-Out + in-kernel `/dev/hakios_fp` page decryption + HFSX FPFS; zero Mac / VM required for Apple ID login, iCloud Storage/Notes/Drive, and stock App Store apps; standalone APNs runs VM-free after one-time `apns_identity.p12` minting (**fully zero-VM standalone APNs is under active development**) |
@@ -116,19 +121,23 @@ All build scripts, kernel patches, UEFI driver extraction tools, and host flashe
 
 ---
 
-## 4. `unixnu` (`sda13`, `32 GiB`) Layout & 4-Layer Write Lock
+## 4. `unixnu` (`sda13`) / `unixnu_var` (`sda14`) Layout & 4-Layer Write Lock
 
-All iOS 26 data stays inside `LUN 0 /dev/block/sda13` (`unixnu`, exact size `32.0 GiB` = `34,359,738,368 B`, standard start absolute 4K LBA `115,482,368`), never touching Android `userdata`, Slot B, or `LUN 5 (sdf)`:
+All iOS 26 data stays isolated at the tail of LUN 0 without touching Android `userdata`, Slot B, or `LUN 5 (sdf)`, supporting two backward-compatible layouts:
 
-| `unixnu` Region | Relative 4K LBA | LUN 0 Absolute 4K LBA | Hardware Access | Purpose |
+1. **Legacy Single-Partition `unixnu` (`sda13`, `32.0 GiB` = `34,359,738,368 B`, standard start 4K LBA `115,482,368`)**:
+   - When `unixnu_var` is absent, the trailing `18.0 GiB` (`[14, 32 GiB)`) serves as writable `/dev/ufs_var`;
+2. **Recommended Dual-Partition Expansion: `unixnu` (`sda13`, 100% RO System) + `unixnu_var` (`sda14`, Custom `4 GiB – 512 GiB`)**:
+   - Carve a dedicated Linux FS partition named `unixnu_var` between `userdata` and `115,482,368` at any user-chosen size (`64 / 96 / 128 / 256 GiB`, etc.). A single `unixnu_var`-enabled boot image auto-detects its GPT size with zero recompilation and formats or online-extends HFSX automatically, leaving `sda13` 100% read-only (keeping existing users' old 18 GiB volume as an offline backup). See **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)**.
+
+| Partition & Region | Relative 4K LBA | LUN 0 Absolute 4K LBA | Hardware Access | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `[0, 13.80 GiB)` (actual `7.720 GiB`) | `[0, 3,617,587)` | `[115,482,368, 119,099,955)` | **4-Layer HW RO** | Stock iOS 26.6.2 `system-full-t119.apfs` |
-| `[13.80 GiB, 14.00 GiB)` | `[3,617,587, 3,670,016)` | `[119,099,955, 119,152,384)` | **4-Layer HW RO** | Leading guard band (`6.280 GiB` margin) |
-| **`[14.00 GiB, 19.50 GiB)` (`5.50 GiB`)** | **`[3,670,016, 5,111,808)`** | **`[119,152,384, 120,594,176)`** | **Sole RW Window** | Native HFSX+Journal `/private/var` (`/dev/ufs_var`) |
-| `[19.50 GiB, 20.00 GiB)` | `[5,111,808, 5,242,880)` | `[120,594,176, 120,725,248)` | **4-Layer HW RO** | Trailing guard band (`512 MiB`) |
-| `[20.00 GiB, 20.073 GiB)` | `[5,242,880, ...)` | `[120,725,248, ...)` | **4-Layer HW RO** | `HKFONT01` CJK font bundle |
+| `unixnu_var` (`sda14`, optional `4–512 GiB`) | `[0, N GiB)` | `∈ [4,350,760, 115,482,368)` & `> userdata` | **Priority Sole RW** | Dedicated HFSX+Journal `/private/var` (`sda13` locked 100% RO) |
+| `unixnu` `[0, 13.80 GiB)` (actual `7.720 GiB`) | `[0, 3,617,587)` | `[115,482,368, 119,099,955)` | **4-Layer HW RO** | Stock iOS 26.6.2 `system-full-t119.apfs` |
+| `unixnu` `[13.80 GiB, 14.00 GiB)` | `[3,617,587, 3,670,016)` | `[119,099,955, 119,152,384)` | **4-Layer HW RO** | Leading guard band (`6.280 GiB` margin) |
+| `unixnu` **`[14.00 GiB, 32.00 GiB)` (`18.00 GiB`)** | **`[3,670,016, 8,388,608)`** | **`[119,152,384, 123,870,976)`** | **Fallback RW (no `sda14`)** | Default HFSX+Journal `/private/var` (locked RO as backup when `sda14` is active) |
 
-> **4-Layer Write Lock**: (1) UEFI `loader/loader.c` filters `WRITE(10)` absolute LBA; (2) XNU `redwood_ufs.c` rejects `< 14 GiB` write windows and returns `EROFS` on `/dev/ufs_unixnu`; (3) XNU `redwood_ufshc.{h,c}` verifies UCD before ringing the doorbell, allowing writes only to LUN 0 `[119152384, 120594176)`; (4) XNU `apfs_vfsops.c` mounts read-only with no `dev.write`.
+> **4-Layer Disjoint Two-Envelope Write Lock**: (1) UEFI `loader/loader.c` validates zero GPT overlap & strict `userdata` separation and filters `WRITE(10)` absolute LBA; (2) XNU `redwood_ufs.c` enforces the single armed partition bounds and returns `EROFS` on `/dev/ufs_unixnu`; (3) XNU `redwood_ufshc.{h,c}` verifies UCD before ringing the doorbell against the compile-time disjoint LUN 0 fence (keeping `[115,482,368, 119,152,384)` RO APFS, `< 4,350,760` system partitions, backup GPT, and all non-LUN 0 units incl. LUN 5 mathematically unreachable); (4) XNU `apfs_vfsops.c` mounts read-only with no `dev.write`.
 
 ---
 
@@ -207,7 +216,8 @@ adb shell "su -c 'readlink -f /dev/block/by-name/unixnu; blockdev --getsize64 /d
 # 34359738368
 ```
 
-> **LBA Check**: Pre-built boot images enforce the 4-layer hardware write lock against standard `unixnu` starting 4K LBA **`115,482,368`**. Check your starting LBA via `adb shell "su -c 'sgdisk --info=13 /dev/block/sda'"`. If your device's `unixnu` starts at a different LBA, update `ABS_WRITE_FIRST`/`ABS_WRITE_END` (`start_4k_lba + 3670016` / `+ 5111808`) in `loader/loader.c` and `patches/xnu-12377/added/bsd/dev/redwood_ufshc.h` and rebuild the loader & kernel per Section 6.
+> **Custom Partition Sizing (Zero Rebuild, Zero Wasted Space, 256 GB / 512 GB / 1 TB)**:
+> - `main` boot images support **Route A+B dynamic sizing**: fresh installers can either carve **one custom-sized `unixnu` (`≥ 18 GiB`, e.g., `128 GiB` -> 14 GiB RO system + 114 GiB data)** or **`14 GiB unixnu` + custom `4–512 GiB unixnu_var`** with zero wasted space and zero recompilation; existing `32 GiB` users can losslessly add `unixnu_var` and auto-extend online. See **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)** (legacy `v77` pre-built images still expect the 512 GB `32 GiB` `unixnu` start LBA `115,482,368`).
 
 ---
 
@@ -244,7 +254,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir .
 The script verifies Slot B against `./work/backup/`, writes `boot_a` + `vendor_boot_a` with full 96 MiB readback SHA-256 verification (skipping identical partitions), validates all 6 LUN GPT CRCs, arms `boot_a` for single-trial boot (`retries=1` so any failure automatically falls back to untouched **Android `_b`**), and reboots into iOS 26.
 
 **First-Boot Behavior**:
-- Reaches the iOS 26 Home Screen in `~35–45 s`. On first boot, `init` automatically formats `[14, 19.5 GiB)` as `5.5 GiB` **HFSX+Journal** and mounts `/private/var`; subsequent boots mount `/private/var` directly, preserving Wi-Fi, Bluetooth pairings, Photos, Sileo, and tweaks across reboots and upgrades.
+- Reaches the iOS 26 Home Screen in `~35–45 s`. On first boot, `init` automatically formats the data volume as native **HFSX+Journal** (`18.0 GiB` on legacy `unixnu [14, 32 GiB)`, or full `4–512 GiB` capacity / automatic online extend on dedicated `unixnu_var`) and mounts `/private/var`; subsequent boots mount `/private/var` directly, preserving Wi-Fi, Bluetooth pairings, Photos, Sileo, and tweaks across reboots and upgrades.
 
 ---
 

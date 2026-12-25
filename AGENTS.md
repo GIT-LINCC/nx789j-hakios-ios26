@@ -4,7 +4,7 @@
 
 ## 硬件与刷机红线（严禁触碰）
 - **严禁触碰**：`boot_b`（DualBoot v9）、`vendor_boot_b`、`LUN 5 (sdf)`、PMIC `0x1ee`/`s7i`（严格 `pmic_wr=0`）、USB2 `GUSB2PHYCFG.SUSPHY`/`ENBLSLPM`/`DCFG.LPM_CAP`、Android `userdata`、`/data/vendor/goodix/`。
-- **严禁 `git push`**，默认仅在本地提交并通过 `run_stage1_trial.py` 单次试跑模式（`retry=1`）验证 Slot A。
+- **严禁 `git push`**，默认仅在本地提交；所有真机试跑刷入统一使用唯一入口 `python H:\nx789j-hakios-sysopt\scripts\host\flash_trial.py --trial-dir <镜像目录> --wait-ios`（自动离线 `--dry-run`、自动从 iOS 切回安卓并调用 `run_stage1_trial.py` 以 Slot A `retry=1` 刷入，禁止手写重启/等待/刷机拼装脚本）。
 - **内核红线**：修改或新增的内核对象必须保证 `FP_ARITH=0`、`0 ___udivti3`、`0` 警告（`-Werror`）。
 - **用户态红线**：自研守护进程与注入库禁止静态链接 `PrivateFrameworks`（`otool -L` 校验通过），禁止空载轮询唤醒。
 

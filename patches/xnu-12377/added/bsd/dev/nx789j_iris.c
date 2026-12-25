@@ -390,6 +390,7 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		slot->is_10bit = dec_10bit;
 		slot->dec_prealloc_hint = iris_dec_should_prealloc_open(slot->codec_type,
 		    dec_10bit, params->fps);
+		slot->dec_decode_order = (params->color_full_range & IRIS_DEC_FLAG_DECODE_ORDER) != 0u;
 	}
 
 	g_iris.target_mc0_bw_kbps = iris_calc_active_mc0_bw_kbps_locked();

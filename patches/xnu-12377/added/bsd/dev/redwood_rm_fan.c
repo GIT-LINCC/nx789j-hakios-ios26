@@ -47,6 +47,7 @@ extern void loader_log_putc(char c);
 extern bool hakios_soc_is_sm8750(void);
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 extern int redwood_battery_temperature(void) __attribute__((weak));
+extern bool redwood_battery_is_high_power_charging(void) __attribute__((weak));
 extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
 extern struct sysctl_oid sysctl__kern_redwood_battery_soc __attribute__((weak));
 extern struct sysctl_oid sysctl__kern_redwood_battery_charger_present __attribute__((weak));
@@ -1102,6 +1103,96 @@ fan_acoustic_ramp_step_w11(int cur_duty, int target_duty, int auto_mode, int man
 }
 /* ---- End pure Wave-11 mode-aware acoustic slew-rate ramp ---- */
 
+/* ---- Pure Wave-58 boot-grace guard for stock-aligned Smart Auto default (FP_ARITH=0) ---- */
+/*
+ * Aligns out-of-box & post-reboot fan behavior with Stock Android 15 RedMagicOS (NBFan):
+ *   - Kernel arms Smart Auto (g_auto_mode = 2) at boot so thermal & fast-charge cooling work
+ *     automatically after every reboot without requiring a manual Control Center tap.
+ *   - Preserves 100% silent zero-HW-write cold boot (#262) AND gives SpringBoard (RedwoodCCFanSupport)
+ *     a 15 s window after boot to enforce a persisted explicit-OFF preference before any non-emergency
+ *     auto spin-up can touch SPMI/TLMM hardware (emergency heat >=44 C batt / >=86 C SoC always bypasses).
+ */
+#define FAN_BOOT_GRACE_NS_W58   15000000000ULL
+
+static inline bool __attribute__((unused))
+fan_boot_grace_suppress_w58(uint64_t uptime_ns, int manual_duty, bool emergency_heat)
+{
+	if (manual_duty > 0 || emergency_heat) {
+		return false;
+	}
+	return uptime_ns < FAN_BOOT_GRACE_NS_W58;
+}
+
+/*
+ * Wave-58 dark-screen power & true fast-charge fan policy (FP_ARITH=0):
+ *   - Distinguishes real high-power fast-charging (>=10W / >=7V / >=1.8A) from 5V/500mA
+ *     PC USB-C trickle (2.4W), where ADSP may still report CHGR_STATUS_1 in 3..5.
+ *   - Screen ON or real fast-charging: preserves 100% stock-aligned Smart Auto / Quiet curve.
+ *   - Screen OFF and NOT real fast-charging: uses passive-friendly thermal thresholds
+ *     (batt 40.0..44.0 C stop <=37.5 C, SoC 70.0..84.0 C stop <=62.0 C, min 35%) so post-game
+ *     cooldown and dark-screen 5V USB-C charging do not waste 400-800 mW spinning the fan at
+ *     35-39 C, while overheat safety (batt_health==2 / >=44 C / SoC >=86 C) stays 100% instant.
+ */
+static inline bool __attribute__((unused))
+fan_is_real_fast_charging_w58(int chgr_state, bool high_power_known, bool high_power_active)
+{
+	if (!fan_is_fast_charging_w6(chgr_state)) {
+		return false;
+	}
+	return high_power_known ? high_power_active : true;
+}
+
+static inline int __attribute__((unused))
+fan_adaptive_thermal_duty_w58(int mode, int batt_dc, int soc_dc,
+    bool panel_off, bool fast_charging, int batt_health,
+    bool *batt_active_io, bool *soc_active_io)
+{
+	int bd, sd;
+
+	if (!panel_off || fast_charging) {
+		return fan_adaptive_thermal_duty_w6(mode, batt_dc, soc_dc,
+		    fast_charging, batt_health, batt_active_io, soc_active_io);
+	}
+	if (mode != 1 && mode != 2) {
+		if (batt_active_io != NULL) {
+			*batt_active_io = false;
+		}
+		if (soc_active_io != NULL) {
+			*soc_active_io = false;
+		}
+		return 0;
+	}
+	if (batt_health == 2 && batt_dc > -2000 && batt_dc <= 1200) {
+		if (batt_active_io != NULL) {
+			*batt_active_io = true;
+		}
+		return 100;
+	}
+	bd = fan_adaptive_axis_duty_w6(batt_dc, -2000, 1200,
+	    400, 375, 440, 35, batt_active_io);
+	sd = fan_adaptive_axis_duty_w6(soc_dc, -200, 1300,
+	    700, 620, 840, 35, soc_active_io);
+	return (sd > bd) ? sd : bd;
+}
+
+static inline uint32_t __attribute__((unused))
+fan_loop_wait_ms_w58(bool panel_off, bool running, bool ramping,
+    int auto_mode, int manual, int batt_dc, int soc_dc, bool fast_charging)
+{
+	if (panel_off && !running && !ramping && auto_mode > 0 && manual <= 0 && !fast_charging) {
+		bool batt_ok = (batt_dc > -2000 && batt_dc <= 1200);
+		bool soc_ok = (soc_dc > -200 && soc_dc <= 1300);
+		if ((batt_ok || soc_ok) &&
+		    (!batt_ok || batt_dc <= 370) &&
+		    (!soc_ok || soc_dc <= 600)) {
+			return 10000u;
+		}
+	}
+	return fan_loop_wait_ms_w6(panel_off, running, ramping,
+	    auto_mode, manual, batt_dc, soc_dc, fast_charging);
+}
+/* ---- End pure Wave-58 boot-grace & dark-screen policy ---- */
+
 /* ---- Driver state & SPMI safety helpers ---------------------------------------------------------- */
 
 struct fan_periph {
@@ -1141,7 +1232,7 @@ static volatile bool     g_running;
 static volatile bool     g_paused_dark;
 static volatile bool     g_cfg_dirty;
 static volatile int      g_target_duty;         /* user requested 0..100, DEFAULT 0 (OFF) */
-static volatile int      g_auto_mode;           /* 0=manual/off (DEFAULT), 1=quiet curve, 2=perf curve */
+static volatile int      g_auto_mode = 2;       /* 0=explicit OFF/manual, 1=quiet curve, 2=Smart Auto (DEFAULT, stock-aligned) */
 static volatile int      g_auto_duty;           /* last computed thermal-curve duty 0..100 */
 static volatile int      g_auto_batt_duty;      /* independent battery hysteresis state */
 static volatile int      g_auto_soc_duty;       /* independent SoC TSENS hysteresis state */
@@ -1780,7 +1871,7 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 	}
 
 	g_ready = true;
-	say("rm-fan: ready (OFF at boot, 0 hw writes; pwm190=a%u/o%u lpg1eb=a%u/o%u/s%#x "
+	say("rm-fan: ready (Smart Auto armed, 0 hw writes at boot; pwm190=a%u/o%u lpg1eb=a%u/o%u/s%#x "
 	    "clk=%u div=%u m=%u max=%u period=%lluns; 0x1ee hard-skipped)\n",
 	    (unsigned)g_pwm_gpio.apid, (unsigned)g_pwm_gpio.owner,
 	    (unsigned)g_lpg.apid, (unsigned)g_lpg.owner, (unsigned)g_lpg.subtype,
@@ -1788,6 +1879,8 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 	    (unsigned)g_lpg_cfg.pre_div_exp, (unsigned)g_lpg_cfg.pwm_max,
 	    (unsigned long long)g_lpg_cfg.actual_period_ns);
 
+	uint64_t boot_ready_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &boot_ready_ns);
 	uint64_t run_start_ns = 0;
 	uint64_t last_stall_check_ns = 0;
 	uint64_t last_spin_acc_ns = 0;
@@ -1837,7 +1930,9 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 					temp_dc = tc * 10;
 				}
 			}
-			fast_chg = fan_is_fast_charging_w6(telem.chgr_state);
+			bool hp_known = (redwood_battery_is_high_power_charging != NULL);
+			bool hp_active = hp_known ? redwood_battery_is_high_power_charging() : false;
+			fast_chg = fan_is_real_fast_charging_w58(telem.chgr_state, hp_known, hp_active);
 			g_fast_charging = fast_chg;
 			g_last_batt_dc = temp_dc;
 			g_last_soc_dc = raw_soc_dc;
@@ -1858,8 +1953,8 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 				g_auto_soc_duty = sd_leg;
 			}
 
-			auto_duty = fan_adaptive_thermal_duty_w6(auto_mode, batt_ema, soc_ema,
-			    fast_chg, telem.batt_health, &ba, &sa);
+			auto_duty = fan_adaptive_thermal_duty_w58(auto_mode, batt_ema, soc_ema,
+			    panel_off, fast_chg, telem.batt_health, &ba, &sa);
 			g_auto_batt_active = ba;
 			g_auto_soc_active = sa;
 			emergency_heat = (temp_dc >= 440) || (raw_soc_dc >= 860) ||
@@ -1890,6 +1985,15 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 		}
 		g_auto_duty = auto_duty;
 		g_paused_dark = false;
+		{
+			uint64_t loop_now_ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &loop_now_ns);
+			uint64_t boot_elapsed_ns = (loop_now_ns >= boot_ready_ns) ? (loop_now_ns - boot_ready_ns) : 0ULL;
+			if (fan_boot_grace_suppress_w58(boot_elapsed_ns, manual, emergency_heat)) {
+				auto_duty = 0;
+				g_auto_duty = 0;
+			}
+		}
 		want_duty = g_stall.stalled ? 0 : fan_effective_duty_v54(manual, auto_mode, auto_duty);
 		if (g_stall.kicking && !immediate_stop && !g_stall.stalled) {
 			/* Hold 100% torque during bounded 1.5 s post-kick verification window. */
@@ -2023,7 +2127,7 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 				}
 			}
 			if (g_running && !g_leaving) {
-				uint32_t wait_ms_next = fan_loop_wait_ms_w6(panel_off, true, ramping,
+				uint32_t wait_ms_next = fan_loop_wait_ms_w58(panel_off, true, ramping,
 				    auto_mode, manual, batt_dc, soc_dc, fast_chg);
 				if ((g_stall.kicking || g_stall.zero_streak > 0u) && wait_ms_next > 1500u) {
 					wait_ms_next = 1500u;
@@ -2038,9 +2142,9 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 			if (!g_stall.stalled) {
 				fan_stall_reset_w7(&g_stall, false);
 			}
-			/* OFF or stall-latched: 10s deep sleep; cool dark auto: 10s; warm dark auto: 5s; bright: 1s. */
+			/* OFF or stall-latched: 10s deep sleep; dark passive standby <=37C/60C: 10s; warm: 5s; bright: 1s. */
 			fan_wait_interruptible(g_stall.stalled ? 10000u :
-			    fan_loop_wait_ms_w6(panel_off, false, false,
+			    fan_loop_wait_ms_w58(panel_off, false, false,
 			        auto_mode, manual, batt_dc, soc_dc, fast_chg));
 		}
 	}
@@ -2197,7 +2301,9 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 			batt_dc = batt_c * 10;
 		}
 		if (telem.chgr_state >= 0) {
-			chgr_fast = fan_is_fast_charging_w6(telem.chgr_state) ? 1 : 0;
+			bool hp_known = (redwood_battery_is_high_power_charging != NULL);
+			bool hp_active = hp_known ? redwood_battery_is_high_power_charging() : false;
+			chgr_fast = fan_is_real_fast_charging_w58(telem.chgr_state, hp_known, hp_active) ? 1 : 0;
 		}
 	}
 	int want_now = g_want_duty;

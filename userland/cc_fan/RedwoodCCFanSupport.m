@@ -40,6 +40,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 static NSString *const kRWFanModuleIdentifier = @"com.redwood.control-center.FanModule";
@@ -298,6 +299,84 @@ rw_ccfan_on_image_added(const struct mach_header *mh, intptr_t slide)
 	rw_ccfan_install_hooks_if_ready();
 }
 
+static void
+rw_ccfan_write_sysctl_int(const char *name, int val)
+{
+	(void)sysctlbyname(name, NULL, NULL, &val, sizeof(val));
+}
+
+static int
+rw_ccfan_read_sysctl_int(const char *name, int fallback)
+{
+	int val = fallback;
+	size_t sz = sizeof(val);
+	if (sysctlbyname(name, &val, &sz, NULL, 0) == 0 && sz == sizeof(val)) {
+		return val;
+	}
+	return fallback;
+}
+
+/*
+ * One-shot startup restore aligned with Stock Android 15 RedMagicOS (FanControllerImpl):
+ *   - Persisted explicit OFF (activeMode == 0): enforces auto=0, duty=0 so user's hard-OFF
+ *     stays OFF across reboots and resprings.
+ *   - Persisted Quiet Auto (activeMode == 1): enforces auto=1, duty=0.
+ *   - Unset or Smart Auto (activeMode == 2): kernel boots in auto=2; on respring restores auto=2
+ *     only if not already running a manual duty.
+ *   - Temporary manual constant speed (3/5/6): preserved across resprings (target_duty > 0),
+ *     while a cold reboot (target_duty == 0) safely stays in Smart Auto (auto=2) matching stock
+ *     resetManualFanSwitchState().
+ * Zero timers, zero PrivateFrameworks, zero background wakeups.
+ */
+static void
+rw_ccfan_restore_persisted_mode(void)
+{
+	NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:kRWFanPrefsPath];
+	if (![dict isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	id val = dict[@"activeMode"];
+	if (![val isKindOfClass:[NSNumber class]]) {
+		return;
+	}
+	int saved = [val intValue];
+	int cur_auto = rw_ccfan_read_sysctl_int("hw.nx789j_fan_auto", -1);
+	int cur_duty = rw_ccfan_read_sysctl_int("hw.nx789j_fan_duty", -1);
+	if (cur_auto < 0 || cur_duty < 0) {
+		return;
+	}
+	if (saved == 0) {
+		if (cur_auto != 0 || cur_duty != 0) {
+			rw_ccfan_write_sysctl_int("hw.nx789j_fan_auto", 0);
+			rw_ccfan_write_sysctl_int("hw.nx789j_fan_duty", 0);
+			rw_ccfan_log("[cc-fan] restored persisted explicit OFF (was auto=%d duty=%d)\n",
+			    cur_auto, cur_duty);
+		}
+	} else if (saved == 1) {
+		if (cur_auto != 1 || cur_duty != 0) {
+			rw_ccfan_write_sysctl_int("hw.nx789j_fan_auto", 1);
+			rw_ccfan_write_sysctl_int("hw.nx789j_fan_duty", 0);
+			rw_ccfan_log("[cc-fan] restored persisted Quiet Auto\n");
+		}
+	} else if (saved == 2) {
+		if (cur_duty == 0 && cur_auto != 2) {
+			rw_ccfan_write_sysctl_int("hw.nx789j_fan_auto", 2);
+			rw_ccfan_log("[cc-fan] restored persisted Smart Auto\n");
+		}
+	} else if (saved == 3 || saved == 5 || saved == 6) {
+		if (cur_duty == 0) {
+			/* Cold reboot cleared temporary manual force-ON: normalize activeMode to Smart Auto. */
+			if (cur_auto != 2) {
+				rw_ccfan_write_sysctl_int("hw.nx789j_fan_auto", 2);
+			}
+			NSMutableDictionary *mut = [dict mutableCopy];
+			mut[@"activeMode"] = @(2);
+			[mut writeToFile:kRWFanPrefsPath atomically:YES];
+			rw_ccfan_log("[cc-fan] cold boot normalized manual mode %d -> Smart Auto\n", saved);
+		}
+	}
+}
+
 __attribute__((constructor))
 static void
 rw_ccfan_support_init(void)
@@ -317,5 +396,11 @@ rw_ccfan_support_init(void)
 		}
 		rw_ccfan_install_hooks_if_ready();
 		_dyld_register_func_for_add_image(rw_ccfan_on_image_added);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500LL * NSEC_PER_MSEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			    @autoreleasepool {
+				    rw_ccfan_restore_persisted_mode();
+			    }
+		    });
 	}
 }

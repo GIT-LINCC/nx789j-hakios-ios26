@@ -24,6 +24,15 @@
 #define UFSHC_NX_VAR_BLOCKS        (UFSHC_NX_VAR_ABS_END - UFSHC_NX_VAR_ABS_FIRST)
 #define UFSHC_NX_VAR_BYTES         (UFSHC_NX_VAR_BLOCKS * 4096ULL)
 
+/*
+ * Dedicated LUN 0 "unixnu_var" compile-time envelope (strictly past system/persist/
+ * super/metadata/rawdump LBA < 4,350,760 and strictly before RO unixnu [115,482,368..)):
+ * keeps [115,482,368, 119,152,384) (system-full.apfs) permanently unwritable in all modes.
+ */
+#define UFSHC_NX_DEDVAR_MIN_FIRST  4350760ULL
+#define UFSHC_NX_DEDVAR_MIN_BLOCKS 1048576ULL          /* 4.0 GiB minimum */
+#define UFSHC_NX_DEDVAR_MAX_BLOCKS 134217728ULL        /* 512.0 GiB maximum */
+
 /* what the loader's page says about it (struct loader_block's native sections) */
 struct ufshc_loader {
 	uint64_t hc_pa;                         /* the controller's registers; 0: not offered */

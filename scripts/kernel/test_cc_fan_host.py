@@ -4563,6 +4563,8 @@ def run_static_audits() -> None:
     assert "com.apple.springboard" in sup_src and "SpringBoard" in sup_src
     assert ".ccfan_disabled" in sup_src, "Kill-switch sentinel missing"
     assert "didAutoAddOnce" in sup_src, "Idempotent one-shot auto-add guard missing"
+    assert "rw_ccfan_restore_persisted_mode" in sup_src, "Persisted fan mode startup restore missing"
+    assert "rw_fan_save_active_mode" in mod_src, "activeMode persistence missing in RedwoodFanModule.m"
     assert "^(BOOL success, NSError *error)" in sup_src
     print("[PASS] RedwoodCCFanSupport.m safety & isolation audit")
 

@@ -1,0 +1,1125 @@
+--- a/rotate_surface.ll
++++ b/rotate_surface.ll
+@@ -1,9 +1,9 @@
+ ; SPDX-License-Identifier: MIT
+-; GPU rotation compute kernel for rotated framebuffer-only IOSurfaces (iOS 26 QuartzCore landscape rotation).
+-;   kernel void rotate_surface(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
+-;                              constant uint *p [[buffer(2)]], uint2 gid [[thread_position_in_grid]])
+-; p[0..8]: width, height, logical_stride_words, stored_stride_words, rotation (1..4), dir (0=store, 1=load),
+-;          words_per_texel (1 or 2), plane_offset_words.
++; GPU rotation shaders for rotated IOSurfaces (iOS 26 QuartzCore landscape rotation).
++;   1. `@rotate_surface` (legacy compute kernel kept for existing partition-probe tests).
++;   2. `@rotate_turn_vertex` + `@rotate_turn_fragment` (G56 direct texture-to-texture render pass
++;      matching Apple M4 rotated-framebuffer semantics: render attachments draw into logical twin,
++;      shader reads/blits see the physical IOSurface plane).
+ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+ target triple = "air64_v28-apple-macosx26.0.0"
+ 
+@@ -84,10 +84,80 @@
+   ret void
+ }
+ 
++; Full-screen triangle vertex shader: vid=0 -> (-1,-1), vid=1 -> (3,-1), vid=2 -> (-1,3).
++define <4 x float> @rotate_turn_vertex(i32 noundef %vid) local_unnamed_addr #1 {
++entry:
++  %sh = shl i32 %vid, 1
++  %xi = and i32 %sh, 2
++  %yi = and i32 %vid, 2
++  %xf = uitofp i32 %xi to float
++  %yf = uitofp i32 %yi to float
++  %x2 = fmul float %xf, 2.000000e+00
++  %y2 = fmul float %yf, 2.000000e+00
++  %xn = fadd float %x2, -1.000000e+00
++  %yn = fadd float %y2, -1.000000e+00
++  %v0 = insertelement <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, float %xn, i64 0
++  %v1 = insertelement <4 x float> %v0, float %yn, i64 1
++  ret <4 x float> %v1
++}
++
++; Direct texture-to-texture rotation fragment shader (exact Apple M4 quarter-turn mapping).
++; rot == 1: t = (sy, h - 1 - sx)
++; rot == 3: t = (w - 1 - sy, sx)
++; rot == 2: t = (w - 1 - sx, h - 1 - sy)
++; else:     t = (sx, sy)
++define <4 x float> @rotate_turn_fragment(<4 x float> %pos, ptr addrspace(1) nocapture readonly %drawn, ptr addrspace(2) noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %prot) local_unnamed_addr #2 {
++entry:
++  %pxf = extractelement <4 x float> %pos, i64 0
++  %pyf = extractelement <4 x float> %pos, i64 1
++  %sx = fptoui float %pxf to i32
++  %sy = fptoui float %pyf to i32
++  %w = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) nocapture readonly %drawn, i32 0) #3
++  %h = tail call i32 @air.get_height_texture_2d(ptr addrspace(1) nocapture readonly %drawn, i32 0) #3
++  %rot = load i32, ptr addrspace(2) %prot, align 4
++  %wm1 = add i32 %w, -1
++  %hm1 = add i32 %h, -1
++  %wm1_sx = sub i32 %wm1, %sx
++  %wm1_sy = sub i32 %wm1, %sy
++  %hm1_sx = sub i32 %hm1, %sx
++  %hm1_sy = sub i32 %hm1, %sy
++  %is_r1 = icmp eq i32 %rot, 1
++  %is_r2 = icmp eq i32 %rot, 2
++  %is_r3 = icmp eq i32 %rot, 3
++  %tx_2 = select i1 %is_r2, i32 %wm1_sx, i32 %sx
++  %tx_3 = select i1 %is_r3, i32 %wm1_sy, i32 %tx_2
++  %tx_raw = select i1 %is_r1, i32 %sy, i32 %tx_3
++  %ty_2 = select i1 %is_r2, i32 %hm1_sy, i32 %sy
++  %ty_3 = select i1 %is_r3, i32 %sx, i32 %ty_2
++  %ty_raw = select i1 %is_r1, i32 %hm1_sx, i32 %ty_3
++  %tx_lt = icmp ult i32 %tx_raw, %wm1
++  %tx = select i1 %tx_lt, i32 %tx_raw, i32 %wm1
++  %ty_lt = icmp ult i32 %ty_raw, %hm1
++  %ty = select i1 %ty_lt, i32 %ty_raw, i32 %hm1
++  %c0 = insertelement <2 x i32> poison, i32 %tx, i64 0
++  %coord = insertelement <2 x i32> %c0, i32 %ty, i64 1
++  %samp = tail call ptr addrspace(2) @air.get_read_sampler() #4
++  %texel = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) nocapture readonly %drawn, ptr addrspace(2) %samp, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1) #5
++  %rgba = extractvalue { <4 x float>, i8 } %texel, 0
++  ret <4 x float> %rgba
++}
++
++declare i32 @air.get_width_texture_2d(ptr addrspace(1) nocapture readonly, i32) local_unnamed_addr #3
++declare i32 @air.get_height_texture_2d(ptr addrspace(1) nocapture readonly, i32) local_unnamed_addr #3
++declare ptr addrspace(2) @air.get_read_sampler() local_unnamed_addr #4
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) nocapture readonly, ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32) local_unnamed_addr #5
++
+ attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
++attributes #1 = { mustprogress nofree norecurse nosync nounwind readnone willreturn "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
++attributes #2 = { mustprogress nofree nounwind readonly willreturn "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
++attributes #3 = { mustprogress nofree nounwind readonly willreturn }
++attributes #4 = { inaccessiblememonly mustprogress nofree nounwind readonly willreturn }
++attributes #5 = { argmemonly mustprogress nofree nounwind readonly willreturn }
+ 
+ !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+ !air.kernel = !{!9}
++!air.vertex = !{!21}
++!air.fragment = !{!25}
+ !air.compile_options = !{!16, !17}
+ !llvm.ident = !{!18}
+ !air.version = !{!19}
+@@ -114,3 +184,15 @@
+ !18 = !{!"Apple metal version 32023.921 (metalfe-32023.921.6)"}
+ !19 = !{i32 2, i32 8, i32 0}
+ !20 = !{!"Metal", i32 4, i32 0, i32 0}
++!21 = !{ptr @rotate_turn_vertex, !22, !24}
++!22 = !{!23}
++!23 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!24 = !{!31}
++!25 = !{ptr @rotate_turn_fragment, !26, !28}
++!26 = !{!27}
++!27 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!28 = !{!29, !30, !32}
++!29 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!30 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"drawn"}
++!31 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
++!32 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"rotation"}
+--- a/NativeMetalRotation.rs
++++ b/NativeMetalRotation.rs
+@@ -3,22 +3,38 @@
+ //!
+ //! On iOS 26 (23G90), QuartzCore `CA::OGL::MetalContext::set_destination_iosurface` wraps a
+ //! portrait display IOSurface (e.g. 1216x2688, bytesPerRow = 4864) with a swapped landscape
+-//! descriptor (`2688x1216`, `framebufferOnly = YES`, `rotation = 3`). Upstream runtime v2 does
+-//! not implement Metal's `rotation` SPI, so this module backs rotated framebuffer textures with
+-//! an unrotated private twin texture of logical extent `W x H` and turns texels between the twin
+-//! and the underlying IOSurface buffer on GPU via the `rotate_surface` compute kernel in the
+-//! same command buffer.
++//! descriptor (`2688x1216`, `framebufferOnly = YES`, `rotation = 3`).
++//!
++//! Exact Apple M4 Metal semantics (G56/v82):
++//! - The returned `Texture`'s `raw` is the PHYSICAL IOSurface texture (`1216x2688 @ 4864 B`),
++//!   while its Metal metadata (`descriptor`) reports the logical dimensions (`2688x1216`) and
++//!   `rotation`.
++//! - Any shader reading the texture (e.g. CoreAnimation Liquid Glass `CABackdropLayer` blur/refract),
++//!   texture view, blit, or second alias texture over the same IOSurface sees the physical portrait
++//!   plane (`1216x2688`) and rotated pixels in the exact same command buffer.
++//! - Render passes substitute the private logical drawing target (`twin`, `2688x1216`) ONLY for
++//!   color and resolve attachments, running a single full-screen triangle render pass
++//!   (`rotate_turn_vertex` + `rotate_turn_fragment`) on `Load` (inverse turn `4 - r`: physical ->
++//!   twin) and on `Store`/resolve (forward turn `r`: twin -> physical), respecting late
++//!   `setColorStoreAction:atIndex:` updates.
+ 
+ use crate::library::Library;
+-use crate::pipelines::ComputePipelineState;
+-use crate::resources::{Buffer, ResourceOptions};
++use crate::pipelines::RenderPipelineState;
+ use crate::texture::TextureDescriptor;
+-use metal2vulkan::metal::{PixelFormat, TextureType};
+-use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
+-use metal2vulkan_runtime as rt;
++use metal2vulkan::metal::{
++    PixelFormat, PrimitiveType, TextureSwizzleChannels, TextureType, TextureUsage,
++};
++use metal2vulkan::pipeline::{
++    ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource,
++};
++use metal2vulkan_runtime::{
++    self as rt, LoadAction, RenderPassDescriptor, StoreAction,
++};
++use std::collections::HashMap;
++use std::ops::Range;
+ use std::sync::{Arc, Mutex};
+ 
+-/// Assembled AIR bitcode of `shaders/rotate_surface.ll`.
++/// Assembled AIR bitcode of `shaders/rotate_surface.ll` (compute + vertex/fragment turn shaders).
+ static ROTATE_SURFACE_AIR: &[u8] = include_bytes!(env!("NMB_ROTATE_AIR"));
+ 
+ /// Metal's linear plane alignment for rotated IOSurfaces (16 bytes).
+@@ -37,13 +53,42 @@
+     pub bytes_per_row: u64,
+     pub stored_end: u64,
+     /// True when `bytes_per_row < logical_width * bytes_per_pixel` (iOS quarter-turn landscape
+-    /// framebuffer over portrait IOSurface); direct CPU/blit row access must be refused.
++    /// framebuffer over portrait IOSurface).
+     pub row_pitch_short: bool,
+ }
+ 
+ /// Whether `rotation` is a quarter turn (90/270 deg), swapping stored width and height.
+ pub fn is_quarter_turn(rotation: u8) -> bool {
+     matches!(rotation, 1 | 3 | 4)
++}
++
++/// Normalize quarter-turn code into Apple Metal's 1..=3 turn ring (legacy 4 maps to 1).
++pub fn turn_code(rotation: u8) -> u32 {
++    match rotation {
++        1 | 4 => 1,
++        2 => 2,
++        3 => 3,
++        _ => 0,
++    }
++}
++
++/// Exact inverse turn code for `LoadAction::Load` (physical -> logical).
++pub fn inverse_turn_code(rotation: u8) -> u32 {
++    let r = turn_code(rotation);
++    if r == 0 { 0 } else { 4 - r }
++}
++
++/// Pure pixel-coordinate mapping used by `rotate_turn_fragment` (host-testable).
++pub fn map_turn_coord(sx: u32, sy: u32, src_w: u32, src_h: u32, turn_rot: u32) -> (u32, u32) {
++    let wm1 = src_w.saturating_sub(1);
++    let hm1 = src_h.saturating_sub(1);
++    let (tx, ty) = match turn_rot {
++        1 => (sy, hm1.saturating_sub(sx)),
++        3 => (wm1.saturating_sub(sy), sx),
++        2 => (wm1.saturating_sub(sx), hm1.saturating_sub(sy)),
++        _ => (sx, sy),
++    };
++    (tx.min(wm1), ty.min(hm1))
+ }
+ 
+ /// Extent stored in the underlying IOSurface plane for logical `[width, height]` at `rotation`.
+@@ -55,7 +100,7 @@
+     }
+ }
+ 
+-/// Supported texel byte width (4 or 8 bytes) for GPU `rotate_surface` word transfers.
++/// Supported texel byte width (4 or 8 bytes) for rotated IOSurface validation.
+ pub fn rotated_bpp(format: PixelFormat) -> Option<u64> {
+     match format {
+         PixelFormat::BGRA8Unorm
+@@ -76,11 +121,9 @@
+ 
+ /// Validate a rotated IOSurface plane texture.
+ ///
++/// Both `framebufferOnly = true` and `framebufferOnly = false` are accepted (matching Apple M4).
+ /// When `allow_stored_row_pitch` is true (iOS), `bytes_per_row` is validated against the stored
+-/// extent (`stored_w * bpp`) rather than the pre-rotation logical width (`logical_w * bpp`),
+-/// allowing iOS 26 QuartzCore's `2688x1216 rotation=3` framebuffer over a `1216x2688` IOSurface
+-/// while still rejecting short stored pitches, unaligned pitches, 180-degree short pitches, and
+-/// truncated buffers.
++/// extent (`stored_w * bpp`) rather than the pre-rotation logical width (`logical_w * bpp`).
+ pub fn plan_rotated_surface(
+     desc: &TextureDescriptor,
+     offset: u64,
+@@ -92,9 +135,6 @@
+         .ok()
+         .filter(|&r| (1..=4).contains(&r))
+         .ok_or_else(|| format!("invalid rotated texture rotation {}", desc.rotation))?;
+-    if !desc.framebuffer_only {
+-        return Err("rotated texture must be framebufferOnly".into());
+-    }
+     if desc.texture_type != TextureType::Type2D
+         || desc.depth != 1
+         || desc.mipmap_level_count != 1
+@@ -163,9 +203,10 @@
+     })
+ }
+ 
+-/// Lazily compiled `rotate_surface` compute pipeline cached per device.
++/// Lazily compiled `rotate_turn_vertex` + `rotate_turn_fragment` render pipelines cached per format.
+ pub struct Rotator {
+-    pipeline: Mutex<Option<ComputePipelineState>>,
++    library: Mutex<Option<Arc<Library>>>,
++    pipelines: Mutex<HashMap<PixelFormat, RenderPipelineState>>,
+ }
+ 
+ impl Default for Rotator {
+@@ -177,177 +218,209 @@
+ impl Rotator {
+     pub fn new() -> Self {
+         Self {
+-            pipeline: Mutex::new(None),
++            library: Mutex::new(None),
++            pipelines: Mutex::new(HashMap::new()),
+         }
+     }
+ 
+-    pub fn pipeline(&self, device: &rt::Device) -> Result<ComputePipelineState, String> {
+-        let mut guard = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+-        if let Some(ref p) = *guard {
+-            return Ok(p.clone());
++    fn library(&self) -> Result<Arc<Library>, String> {
++        {
++            let guard = self.library.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(ref lib) = *guard {
++                return Ok(Arc::clone(lib));
++            }
+         }
+-        let library = Library::from_air(ROTATE_SURFACE_AIR)
+-            .map_err(|e| format!("rotate_surface air: {e:?}"))?;
+-        let function = library
+-            .new_function_with_name("rotate_surface")
+-            .map_err(|e| format!("rotate_surface fn: {e:?}"))?;
+-        let descriptor =
+-            ComputePipelineDescriptor::new(StageSource::Function(function.function_descriptor()));
+-        let state = crate::pipelines::compute(device, &descriptor)?;
+-        *guard = Some(state.clone());
+-        Ok(state)
+-    }
+-}
+-
+-/// Underlying IOSurface buffer + private staging buffer bound to a rotated twin texture.
++        let lib = Arc::new(
++            Library::from_air(ROTATE_SURFACE_AIR)
++                .map_err(|e| format!("rotate_surface air: {e:?}"))?,
++        );
++        let mut guard = self.library.lock().unwrap_or_else(|e| e.into_inner());
++        Ok(Arc::clone(guard.get_or_insert_with(|| Arc::clone(&lib))))
++    }
++
++    pub fn render_pipeline(
++        &self,
++        device: &rt::Device,
++        format: PixelFormat,
++    ) -> Result<RenderPipelineState, String> {
++        {
++            let guard = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(p) = guard.get(&format) {
++                return Ok(p.clone());
++            }
++        }
++        let lib = self.library()?;
++        let vfn = lib
++            .new_function_with_name("rotate_turn_vertex")
++            .map_err(|e| format!("rotate_turn_vertex fn: {e:?}"))?;
++        let ffn = lib
++            .new_function_with_name("rotate_turn_fragment")
++            .map_err(|e| format!("rotate_turn_fragment fn: {e:?}"))?;
++        let mut desc = RenderPipelineDescriptor::new(StageSource::Function(vfn.function_descriptor()));
++        desc.fragment = Some(StageSource::Function(ffn.function_descriptor()));
++        desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
++        // Compile outside the mutex so concurrent threads or Registry hooks never deadlock.
++        let state = crate::pipelines::render(device, &desc)?;
++        let mut guard = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
++        Ok(guard.entry(format).or_insert_with(|| state.clone()).clone())
++    }
++}
++
++/// Private logical drawing target (`twin`) paired with a rotated IOSurface physical texture.
++///
++/// The physical IOSurface texture lives directly in `Texture::raw`; `RotatedSurface::twin` is
++/// substituted ONLY when the texture is attached as a render pass color or resolve target.
+ pub struct RotatedSurface {
+-    pub surface_buffer: Buffer,
+-    pub staging_buffer: Buffer,
++    pub twin: rt::Texture,
+     pub plan: RotatedPlan,
++    _twin_owner: Arc<crate::ownership::Ownership>,
+ }
+ 
+ impl RotatedSurface {
+-    pub fn new(device: &rt::Device, surface_buffer: Buffer, plan: RotatedPlan) -> Result<Self, String> {
+-        let logical_bytes = u64::from(plan.logical_width)
+-            .checked_mul(u64::from(plan.logical_height))
+-            .and_then(|px| px.checked_mul(plan.bytes_per_pixel))
+-            .ok_or_else(|| "rotated staging buffer size overflow".to_owned())?;
+-        let staging_buffer = Buffer::allocate(device, logical_bytes, ResourceOptions::private(), None)?;
++    pub fn new(
++        device: &rt::Device,
++        twin_desc: &TextureDescriptor,
++        plan: RotatedPlan,
++    ) -> Result<Self, String> {
++        let mut d = twin_desc.clone();
++        d.rotation = 0;
++        d.framebuffer_only = false;
++        d.width = u64::from(plan.logical_width);
++        d.height = u64::from(plan.logical_height);
++        d.resource_options = crate::resources::ResourceOptions::private();
++        d.usage = TextureUsage::RENDER_TARGET
++            | TextureUsage::SHADER_READ
++            | TextureUsage::PIXEL_FORMAT_VIEW;
++        let runtime = d.runtime()?;
++        let index = crate::ownership::reserve(device, rt::IndexClass::Texture)?;
++        let twin = device
++            .new_texture(&runtime, Some(index.index()))
++            .map_err(|e| format!("rotated twin texture: {e:?}"))?;
+         Ok(Self {
+-            surface_buffer,
+-            staging_buffer,
++            twin,
+             plan,
++            _twin_owner: crate::ownership::Ownership::new(vec![index.owner()]),
+         })
+     }
+ 
+-    fn dispatch_kernel(
++    /// Mirror a texture view onto the private logical drawing target so views of rotated
++    /// framebuffers can also act as render attachments and be read by `rotate_turn_fragment`.
++    pub fn make_view(
++        &self,
++        device: &rt::Device,
++        format: PixelFormat,
++        kind: TextureType,
++        levels: Range<u32>,
++        slices: Range<u32>,
++        swizzle: TextureSwizzleChannels,
++    ) -> Result<Self, String> {
++        let index = crate::ownership::reserve(device, rt::IndexClass::Texture)?;
++        let twin = self
++            .twin
++            .new_texture_view_with_swizzle(
++                format,
++                kind,
++                levels,
++                slices,
++                swizzle,
++                Some(index.index()),
++            )
++            .map_err(|e| format!("rotated twin view: {e:?}"))?;
++        let mut plan = self.plan;
++        let td = twin.descriptor();
++        plan.logical_width = td.width;
++        plan.logical_height = td.height;
++        Ok(Self {
++            twin,
++            plan,
++            _twin_owner: crate::ownership::Ownership::new(vec![index.owner()]),
++        })
++    }
++
++    fn encode_turn(
+         &self,
+         cb: &rt::CommandBuffer,
+         device: &rt::Device,
+-        dir: u32,
++        physical: &rt::Texture,
++        load: bool,
+     ) -> Result<(), String> {
++        let (src, dst) = if load {
++            (physical, &self.twin)
++        } else {
++            (&self.twin, physical)
++        };
++        let format = dst.descriptor().pixel_format;
+         let registry = crate::archive::Registry::for_device(device)?;
+-        let pipeline = registry.rotator.pipeline(device)?;
+-        let wpt = (self.plan.bytes_per_pixel / 4) as u32;
+-        let logical_stride = self
+-            .plan
+-            .logical_width
+-            .checked_mul(wpt)
+-            .ok_or_else(|| "rotated logical stride overflow".to_owned())?;
+-        let stored_stride = u32::try_from(self.plan.bytes_per_row / 4)
+-            .map_err(|_| "rotated stored stride exceeds u32".to_owned())?;
+-        let plane_off = u32::try_from(self.plan.offset / 4)
+-            .map_err(|_| "rotated plane offset exceeds u32".to_owned())?;
+-        let params: [u32; 8] = [
+-            self.plan.logical_width,
+-            self.plan.logical_height,
+-            logical_stride,
+-            stored_stride,
+-            u32::from(self.plan.rotation),
+-            dir,
+-            wpt,
+-            plane_off,
+-        ];
+-        let mut param_bytes = [0u8; 32];
+-        for (i, word) in params.iter().enumerate() {
+-            param_bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+-        }
++        let pipeline = registry.rotator.render_pipeline(device, format)?;
++        let rot_word = if load {
++            inverse_turn_code(self.plan.rotation)
++        } else {
++            turn_code(self.plan.rotation)
++        };
++        let mut pass = RenderPassDescriptor::default();
++        pass.color_attachments[0].texture = Some(dst.clone());
++        pass.color_attachments[0].load_action = LoadAction::DontCare;
++        pass.color_attachments[0].store_action = StoreAction::Store;
+         let mut enc = cb
+-            .compute_command_encoder(rt::DispatchType::Serial)
+-            .map_err(|e| format!("rotate compute encoder: {e:?}"))?;
+-        enc.set_compute_pipeline_state(&pipeline)
+-            .map_err(|e| format!("rotate set pipeline: {e:?}"))?;
+-        if dir == 0 {
+-            enc.set_buffer(Some(&self.staging_buffer), 0, 0)
+-                .map_err(|e| format!("rotate set src: {e:?}"))?;
+-            enc.set_buffer(Some(&self.surface_buffer), 0, 1)
+-                .map_err(|e| format!("rotate set dst: {e:?}"))?;
+-        } else {
+-            enc.set_buffer(Some(&self.surface_buffer), 0, 0)
+-                .map_err(|e| format!("rotate set src: {e:?}"))?;
+-            enc.set_buffer(Some(&self.staging_buffer), 0, 1)
+-                .map_err(|e| format!("rotate set dst: {e:?}"))?;
+-        }
+-        enc.set_bytes(&param_bytes, 2)
+-            .map_err(|e| format!("rotate set params: {e:?}"))?;
+-        enc.dispatch_threads(
+-            [self.plan.logical_width, self.plan.logical_height, 1],
+-            [16, 16, 1],
+-        )
+-        .map_err(|e| format!("rotate dispatch: {e:?}"))?;
++            .render_command_encoder(&pass)
++            .map_err(|e| format!("rotate turn render encoder: {e:?}"))?;
++        enc.set_render_pipeline_state(&pipeline)
++            .map_err(|e| format!("rotate turn set pipeline: {e:?}"))?;
++        enc.set_fragment_texture(Some(src), 0)
++            .map_err(|e| format!("rotate turn set texture: {e:?}"))?;
++        enc.set_fragment_bytes(&rot_word.to_le_bytes(), 0)
++            .map_err(|e| format!("rotate turn set rotation: {e:?}"))?;
++        enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++            .map_err(|e| format!("rotate turn draw: {e:?}"))?;
+         enc.end_encoding();
+         Ok(())
+     }
+ 
+-    /// Before a render pass with `LoadAction::Load`: rotate IOSurface plane -> staging -> twin.
++    /// Before a render pass with `LoadAction::Load`: inverse-turn physical IOSurface -> logical twin.
+     pub fn encode_load(
+         &self,
+         cb: &rt::CommandBuffer,
+         device: &rt::Device,
+-        twin: &rt::Texture,
++        physical: &rt::Texture,
+     ) -> Result<(), String> {
+-        self.dispatch_kernel(cb, device, 1)?;
+-        let row_bytes = u64::from(self.plan.logical_width) * self.plan.bytes_per_pixel;
+-        let mut blit = cb
+-            .blit_command_encoder()
+-            .map_err(|e| format!("rotate load blit encoder: {e:?}"))?;
+-        blit.copy_from_buffer(
+-            &self.staging_buffer,
+-            rt::BufferLayout {
+-                offset: 0,
+-                bytes_per_row: row_bytes,
+-                bytes_per_image: 0,
+-            },
+-            [self.plan.logical_width, self.plan.logical_height, 1],
+-            twin,
+-            rt::TexturePlace {
+-                slice: 0,
+-                level: 0,
+-                origin: [0, 0, 0],
+-            },
+-        )
+-        .map_err(|e| format!("rotate load blit: {e:?}"))?;
+-        blit.end_encoding();
+-        Ok(())
+-    }
+-
+-    /// After a render pass with `StoreAction::Store`: copy twin -> staging, then rotate into IOSurface.
++        self.encode_turn(cb, device, physical, true)
++    }
++
++    /// After a render pass with `StoreAction::Store` or resolve: turn logical twin -> physical IOSurface.
+     pub fn encode_store(
+         &self,
+         cb: &rt::CommandBuffer,
+         device: &rt::Device,
+-        twin: &rt::Texture,
++        physical: &rt::Texture,
+     ) -> Result<(), String> {
+-        let row_bytes = u64::from(self.plan.logical_width) * self.plan.bytes_per_pixel;
+-        let mut blit = cb
+-            .blit_command_encoder()
+-            .map_err(|e| format!("rotate store blit encoder: {e:?}"))?;
+-        blit.copy_from_texture_to_buffer(
+-            twin,
+-            rt::TexturePlace {
+-                slice: 0,
+-                level: 0,
+-                origin: [0, 0, 0],
+-            },
+-            [self.plan.logical_width, self.plan.logical_height, 1],
+-            &self.staging_buffer,
+-            rt::BufferLayout {
+-                offset: 0,
+-                bytes_per_row: row_bytes,
+-                bytes_per_image: 0,
+-            },
+-        )
+-        .map_err(|e| format!("rotate store blit: {e:?}"))?;
+-        blit.end_encoding();
+-        self.dispatch_kernel(cb, device, 0)?;
+-        Ok(())
+-    }
+-}
+-
+-/// Pending post-render-pass rotation to emit when the render encoder ends.
+-pub struct PendingRotate {
+-    pub surface: Arc<RotatedSurface>,
+-    pub twin: rt::Texture,
++        self.encode_turn(cb, device, physical, false)
++    }
++}
++
++/// Per-color-attachment slot tracked across a render encoder so late `setColorStoreAction:atIndex:`
++/// calls (e.g. `StoreAction::Unknown -> StoreAction::Store`) decide whether to emit `encode_store`.
++pub struct PendingRotateSlot {
++    pub color: Option<(Arc<RotatedSurface>, rt::Texture)>,
++    pub resolve: Option<(Arc<RotatedSurface>, rt::Texture)>,
++    pub store: StoreAction,
++}
++
++impl PendingRotateSlot {
++    pub fn should_store_color(&self) -> bool {
++        self.color.is_some()
++            && matches!(
++                self.store,
++                StoreAction::Store | StoreAction::StoreAndMultisampleResolve
++            )
++    }
++
++    pub fn should_store_resolve(&self) -> bool {
++        self.resolve.is_some()
++            && matches!(
++                self.store,
++                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
++            )
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -358,7 +431,7 @@
+         let mut d = TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, 2688, 1216, false);
+         d.framebuffer_only = true;
+         d.rotation = rotation;
+-        d.usage = metal2vulkan::metal::TextureUsage::RENDER_TARGET;
++        d.usage = TextureUsage::RENDER_TARGET;
+         d
+     }
+ 
+@@ -383,6 +456,11 @@
+             assert!(plan.row_pitch_short);
+         }
+ 
++        // G56: non-framebufferOnly rotated surfaces are also accepted (matching Apple M4).
++        let mut non_fb = landscape_fb(3);
++        non_fb.framebuffer_only = false;
++        assert!(plan_rotated_surface(&non_fb, 0, portrait_bpr, alloc_len, true).is_ok());
++
+         // 180-degree rotation (2) stores 2688x1216 (row = 10752 > 4864) -> still refused!
+         assert!(plan_rotated_surface(&landscape_fb(2), 0, portrait_bpr, alloc_len, true).is_err());
+ 
+@@ -395,26 +473,54 @@
+         // Buffer shorter than stored 1216x2688 frame -> refused!
+         assert!(plan_rotated_surface(&landscape_fb(3), 0, portrait_bpr, alloc_len - 4096, true).is_err());
+ 
+-        // Non-framebufferOnly -> refused!
+-        let mut non_fb = landscape_fb(3);
+-        non_fb.framebuffer_only = false;
+-        assert!(plan_rotated_surface(&non_fb, 0, portrait_bpr, alloc_len, true).is_err());
+-
+         // Rotation > 4 -> refused!
+         assert!(plan_rotated_surface(&landscape_fb(5), 0, portrait_bpr, alloc_len, true).is_err());
+     }
+ 
+     #[test]
+-    fn rotate_surface_air_translates_to_valid_spirv() {
++    fn apple_m4_rotation_mapping_exact_and_invertible_all_orientations() {
++        // Matches tiann/iDroid PR #976 metalsurf.m Apple M4 ground-truth formula on 64x96 portrait.
++        let (pw, ph) = (64u32, 96u32);
++        for r in [1u8, 2, 3] {
++            let [lw, lh] = stored_extent(r, [pw, ph]);
++            let fwd = turn_code(r);
++            let inv = inverse_turn_code(r);
++            for py in 0..ph {
++                for px in 0..pw {
++                    let (u, v) = map_turn_coord(px, py, lw, lh, fwd);
++                    let want_u = match r {
++                        1 => py,
++                        2 => pw - 1 - px,
++                        3 => ph - 1 - py,
++                        _ => unreachable!(),
++                    };
++                    let want_v = match r {
++                        1 => pw - 1 - px,
++                        2 => ph - 1 - py,
++                        3 => px,
++                        _ => unreachable!(),
++                    };
++                    assert_eq!((u, v), (want_u, want_v), "store mismatch r={r} at ({px},{py})");
++                    let (px2, py2) = map_turn_coord(u, v, pw, ph, inv);
++                    assert_eq!((px2, py2), (px, py), "load inverse mismatch r={r} at ({px},{py})");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn rotate_turn_vertex_and_fragment_air_translate_to_valid_spirv() {
+         let lib = Library::from_air(ROTATE_SURFACE_AIR)
+             .expect("rotate_surface.air must decode as valid AIR");
+         let names = lib.function_names();
+         assert!(names.iter().any(|n| n == "rotate_surface"), "functions={names:?}");
+-        let func = lib.new_function_with_name("rotate_surface").unwrap();
++        assert!(names.iter().any(|n| n == "rotate_turn_vertex"), "functions={names:?}");
++        assert!(names.iter().any(|n| n == "rotate_turn_fragment"), "functions={names:?}");
++
+         let profile_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+             .join("../metal2vulkan/crates/metal2vulkan-validation/profiles/runtime-floor.json");
+         let json = std::fs::read_to_string(&profile_path)
+-            .unwrap_or_else(|e| panic!("read {}: {e}", profile_path.display()));
++            .expect("read runtime-floor.json profile");
+         let desc_vk = metal2vulkan::device::DeviceDescription::from_khronos_json(&json, None)
+             .expect("runtime-floor profile parses");
+         let dev = metal2vulkan::device::Device::from_queries(
+@@ -422,10 +528,37 @@
+             metal2vulkan::device::DevicePolicy::default(),
+         )
+         .expect("runtime-floor device derives");
+-        let desc = ComputePipelineDescriptor::new(StageSource::Function(func.function_descriptor()));
+-        let compiled = dev
+-            .compile_compute_pipeline(&desc, &metal2vulkan::Budget::default())
++
++        // Verify legacy compute kernel still translates cleanly.
++        let kfn = lib.new_function_with_name("rotate_surface").unwrap();
++        let cdesc = metal2vulkan::pipeline::ComputePipelineDescriptor::new(
++            StageSource::Function(kfn.function_descriptor()),
++        );
++        let ccompiled = dev
++            .compile_compute_pipeline(&cdesc, &metal2vulkan::Budget::default())
+             .expect("rotate_surface must translate cleanly to SPIR-V");
+-        assert!(!compiled.stage.spirv.is_empty());
+-    }
+-}
++        assert!(!ccompiled.stage.spirv.is_empty());
++
++        // Verify G56 vertex+fragment turn pipeline translates cleanly across iOS display formats.
++        let vfn = lib.new_function_with_name("rotate_turn_vertex").unwrap();
++        let ffn = lib.new_function_with_name("rotate_turn_fragment").unwrap();
++        for fmt in [
++            PixelFormat::BGRA8Unorm,
++            PixelFormat::BGRA8UnormSRGB,
++            PixelFormat::RGBA8Unorm,
++            PixelFormat::RGBA16Float,
++            PixelFormat::RGB10A2Unorm,
++        ] {
++            let mut rdesc = RenderPipelineDescriptor::new(
++                StageSource::Function(vfn.function_descriptor()),
++            );
++            rdesc.fragment = Some(StageSource::Function(ffn.function_descriptor()));
++            rdesc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(fmt));
++            let rcompiled = dev
++                .compile_render_pipeline(&rdesc, &metal2vulkan::Budget::default())
++                .unwrap_or_else(|e| panic!("rotate_turn render compile failed for {fmt:?}: {e:?}"));
++            assert_eq!(rcompiled.stages.len(), 2, "expected vertex + fragment stages for {fmt:?}");
++            assert!(rcompiled.stages.iter().all(|s| !s.spirv.is_empty()));
++        }
++    }
++}
+--- a/NativeMetalTexture.rs
++++ b/NativeMetalTexture.rs
+@@ -266,31 +266,38 @@
+                 buffer.length(),
+                 cfg!(target_os = "ios"),
+             )?;
+-            let mut twin_desc = descriptor.clone();
+-            twin_desc.rotation = 0;
+-            twin_desc.framebuffer_only = false;
+-            twin_desc.resource_options = ResourceOptions::private();
+-            twin_desc.usage |= TextureUsage::RENDER_TARGET;
+-            let runtime = twin_desc.runtime()?;
+-            let index = if texture_needs_index(runtime.pixel_format, runtime.usage) {
+-                Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
+-            } else {
+-                None
+-            };
+-            let raw = device
+-                .new_texture(&runtime, index.as_ref().map(|r| r.index()))
+-                .map_err(|e| format!("rotated twin texture: {e:?}"))?;
++            // G56/v82 (Apple M4 rotated-framebuffer semantics): `self.raw` is the PHYSICAL
++            // stored IOSurface texture (`stored_width x stored_height`, e.g. 1216x2688 @ 4864 B)
++            // so fragment shaders / Liquid Glass backdrops / views / blits sample the physical
++            // plane, while `rotated.twin` holds the private logical render target (`2688x1216`).
++            let mut phys_desc = descriptor.clone();
++            phys_desc.rotation = 0;
++            phys_desc.width = u64::from(plan.stored_width);
++            phys_desc.height = u64::from(plan.stored_height);
++            phys_desc.framebuffer_only = false;
++            if !phys_desc.usage.is_empty() {
++                phys_desc.usage |= TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++            }
++            let phys_runtime = phys_desc.runtime()?;
++            let index = Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?);
++            let raw = (**buffer)
++                .new_texture(
++                    &phys_runtime,
++                    index.as_ref().map(|r| r.index()),
++                    offset,
++                    bytes_per_row,
++                )
++                .map_err(|e| format!("rotated physical texture over buffer: {e:?}"))?;
+             let rotated = Arc::new(crate::rotation::RotatedSurface::new(
+                 device,
+-                buffer.clone(),
++                descriptor,
+                 plan,
+             )?);
+-            let mut owners: Vec<crate::ownership::Owner> = Vec::with_capacity(3);
++            let mut owners: Vec<crate::ownership::Owner> = Vec::with_capacity(2);
+             if let Some(index) = index {
+                 owners.push(index.owner());
+             }
+             owners.push(buffer.ownership.clone());
+-            owners.push(rotated.staging_buffer.ownership.clone());
+             return Ok(Self {
+                 raw,
+                 descriptor: descriptor.clone(),
+@@ -411,6 +418,18 @@
+                 index.as_ref().map(|r| r.index()),
+             )
+             .map_err(|e| format!("texture view ({:?} -> {:?}): {e:?}", self.raw.descriptor().texture_type, kind))?;
++        let rotated = if let Some(ref rot) = self.rotated {
++            Some(Arc::new(rot.make_view(
++                &self.device,
++                runtime_format,
++                kind,
++                narrow(levels.start)?..narrow(levels.end)?,
++                narrow(slices.start)?..narrow(slices.end)?,
++                swizzle,
++            )?))
++        } else {
++            None
++        };
+         let runtime = raw.descriptor();
+         let mut descriptor = self.descriptor.clone();
+         descriptor.texture_type = runtime.texture_type;
+@@ -420,8 +439,14 @@
+         } else {
+             runtime.pixel_format
+         };
+-        descriptor.width = runtime.width as u64;
+-        descriptor.height = runtime.height as u64;
++        if let Some(ref rot) = rotated {
++            let td = rot.twin.descriptor();
++            descriptor.width = td.width as u64;
++            descriptor.height = td.height as u64;
++        } else {
++            descriptor.width = runtime.width as u64;
++            descriptor.height = runtime.height as u64;
++        }
+         descriptor.depth = runtime.depth as u64;
+         descriptor.array_length = runtime.array_length as u64;
+         descriptor.mipmap_level_count = runtime.mipmap_level_count as u64;
+@@ -441,7 +466,7 @@
+             backing_size: self.backing_size,
+             lease: self.lease.clone(),
+             ycbcr: self.ycbcr.clone(),
+-            rotated: self.rotated.clone(),
++            rotated,
+         })
+     }
+     pub fn texture_type(&self) -> TextureType {
+--- a/NativeMetalObjects.rs
++++ b/NativeMetalObjects.rs
+@@ -3384,7 +3384,7 @@
+     command_buffer_id: u64,
+     kind: NmbEncoderKind,
+     post_rotate_cb: Option<(CommandBuffer, Device)>,
+-    post_rotates: Vec<crate::rotation::PendingRotate>,
++    rot_slots: [Option<crate::rotation::PendingRotateSlot>; 8],
+     separated_depth_stencil: Option<crate::depth_stencil::Emulation>,
+ }
+ 
+@@ -3412,7 +3412,7 @@
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
+             post_rotate_cb: None,
+-            post_rotates: Vec::new(),
++            rot_slots: std::array::from_fn(|_| None),
+             separated_depth_stencil: None,
+         }))
+     })
+@@ -3426,7 +3426,7 @@
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
+             post_rotate_cb: None,
+-            post_rotates: Vec::new(),
++            rot_slots: std::array::from_fn(|_| None),
+             separated_depth_stencil: None,
+         }))
+     })
+@@ -3533,34 +3533,38 @@
+             pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
+         }
+         let cb = get(command_buffer)?;
+-        let mut post_rotates: Vec<crate::rotation::PendingRotate> = Vec::new();
+-        for a in d.colors.iter() {
++        let mut rot_slots: [Option<crate::rotation::PendingRotateSlot>; 8] =
++            std::array::from_fn(|_| None);
++        let mut has_rot_slot = false;
++        for (idx, (slot, a)) in pass.color_attachments.iter_mut().zip(d.colors.iter()).enumerate() {
+             let load = LoadAction::from_raw(a.load).map_err(e("load action"))?;
+             let store = StoreAction::from_raw(a.store).map_err(e("store action"))?;
++            let mut color_rot = None;
++            let mut resolve_rot = None;
+             if !a.texture.is_null() {
+                 let tex = get(a.texture)?.0.live()?;
+                 if let Some(rot) = tex.rotated_surface() {
+                     if load == LoadAction::Load {
+                         rot.encode_load(&cb.0, &cb.1, &*tex)?;
+                     }
+-                    if matches!(store, StoreAction::Store | StoreAction::StoreAndMultisampleResolve) {
+-                        post_rotates.push(crate::rotation::PendingRotate {
+-                            surface: Arc::clone(rot),
+-                            twin: (**tex).clone(),
+-                        });
+-                    }
++                    slot.texture = Some(rot.twin.clone());
++                    color_rot = Some((Arc::clone(rot), (**tex).clone()));
+                 }
+             }
+             if !a.resolve_texture.is_null() {
+                 let rtex = get(a.resolve_texture)?.0.live()?;
+                 if let Some(rot) = rtex.rotated_surface() {
+-                    if matches!(store, StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve) {
+-                        post_rotates.push(crate::rotation::PendingRotate {
+-                            surface: Arc::clone(rot),
+-                            twin: (**rtex).clone(),
+-                        });
+-                    }
++                    slot.resolve_texture = Some(rot.twin.clone());
++                    resolve_rot = Some((Arc::clone(rot), (**rtex).clone()));
+                 }
++            }
++            if color_rot.is_some() || resolve_rot.is_some() {
++                rot_slots[idx] = Some(crate::rotation::PendingRotateSlot {
++                    color: color_rot,
++                    resolve: resolve_rot,
++                    store,
++                });
++                has_rot_slot = true;
+             }
+         }
+         let mut separated_depth_stencil = None;
+@@ -3584,16 +3588,16 @@
+             }
+             Err(error) => return Err(format!("render encoder: {error:?}")),
+         };
+-        let post_rotate_cb = if post_rotates.is_empty() {
++        let post_rotate_cb = if has_rot_slot {
++            Some((cb.0.clone(), cb.1.clone()))
++        } else {
+             None
+-        } else {
+-            Some((cb.0.clone(), cb.1.clone()))
+         };
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Render(encoder),
+             post_rotate_cb,
+-            post_rotates,
++            rot_slots,
+             separated_depth_stencil,
+         }))
+     })
+@@ -3607,7 +3611,7 @@
+         }
+         // SAFETY: from `boxed`; ending releases it.
+         let encoder = unsafe { Box::from_raw(encoder) };
+-        let NmbEncoder { kind, post_rotate_cb, post_rotates, separated_depth_stencil, .. } = *encoder;
++        let NmbEncoder { kind, post_rotate_cb, rot_slots, separated_depth_stencil, .. } = *encoder;
+         match kind {
+             NmbEncoderKind::Compute(c) => c.end_encoding(),
+             NmbEncoderKind::Render(r) => r.end_encoding(),
+@@ -3617,8 +3621,19 @@
+             separated.finish()?;
+         }
+         if let Some((cb, dev)) = post_rotate_cb {
+-            for pending in post_rotates {
+-                pending.surface.encode_store(&cb, &dev, &pending.twin)?;
++            for slot in rot_slots.into_iter().flatten() {
++                let store_color = slot.should_store_color();
++                let store_resolve = slot.should_store_resolve();
++                if store_color {
++                    if let Some((rot, phys)) = slot.color {
++                        rot.encode_store(&cb, &dev, &phys)?;
++                    }
++                }
++                if store_resolve {
++                    if let Some((rrot, rphys)) = slot.resolve {
++                        rrot.encode_store(&cb, &dev, &rphys)?;
++                    }
++                }
+             }
+         }
+         Ok(true)
+@@ -3987,9 +4002,16 @@
+ pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
+     guard(false, || {
+         let action = StoreAction::from_raw(action).map_err(e("store action"))?;
+-        render(encoder)?
+-            .set_color_store_action(action, index as usize)
+-            .map_err(e("color store action"))?;
++        let enc = get_mut(encoder)?;
++        match &mut enc.kind {
++            NmbEncoderKind::Render(r) => r
++                .set_color_store_action(action, index as usize)
++                .map_err(e("color store action"))?,
++            _ => return Err("not a render encoder".into()),
++        }
++        if let Some(slot) = enc.rot_slots.get_mut(index as usize).and_then(Option::as_mut) {
++            slot.store = action;
++        }
+         Ok(true)
+     })
+ }
+@@ -4206,14 +4228,61 @@
+         let src = get(source)?.0.live()?;
+         src.refresh_ycbcr_for_use(use_tag)?;
+         let dst = get(destination)?.0.live()?;
+-        if src.is_rotated_row_pitch_short() || dst.is_rotated_row_pitch_short() {
+-            return Err("rotated texture direct blit refused".into());
+-        }
+         blit(encoder)?.copy_from_texture(&*src,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
+             size(extent)?, &*dst,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(destination_slice)?, level: narrow(destination_level)?, origin: origin(destination_origin)? })
+             .map_err(e("texture copy"))?;
++        Ok(true)
++    })
++}
++
++/// G56: Single-sample MSAA resolve copy helper. When `destination` is a rotated IOSurface texture
++/// and `source` is an unrotated logical-extent texture, copy into `dst.rot.twin` and turn into the
++/// physical IOSurface in the same command buffer; otherwise perform a normal physical blit.
++#[unsafe(no_mangle)]
++#[allow(clippy::too_many_arguments)]
++pub extern "C" fn nmb_single_sample_resolve_copy(
++    command_buffer: *mut NmbCommandBuffer,
++    source: *mut NmbTexture,
++    source_slice: u64,
++    source_level: u64,
++    source_origin: *const u64,
++    extent: *const u64,
++    destination: *mut NmbTexture,
++    destination_slice: u64,
++    destination_level: u64,
++    destination_origin: *const u64,
++) -> bool {
++    guard(false, || {
++        let cb = get(command_buffer)?;
++        let src = get(source)?.0.live()?;
++        src.refresh_ycbcr_for_use(cb.2)?;
++        let dst = get(destination)?.0.live()?;
++        let src_place = metal2vulkan_runtime::TexturePlace {
++            slice: narrow(source_slice)?,
++            level: narrow(source_level)?,
++            origin: origin(source_origin)?,
++        };
++        let dst_place = metal2vulkan_runtime::TexturePlace {
++            slice: narrow(destination_slice)?,
++            level: narrow(destination_level)?,
++            origin: origin(destination_origin)?,
++        };
++        let copy_size = size(extent)?;
++        if let Some(rot) = dst.rotated_surface() {
++            let src_raw = src.rotated_surface().map(|r| &r.twin).unwrap_or(&*src);
++            let mut blit = cb.0.blit_command_encoder().map_err(e("single-sample resolve blit"))?;
++            blit.copy_from_texture(src_raw, src_place, copy_size, &rot.twin, dst_place)
++                .map_err(e("single-sample rotated resolve copy"))?;
++            blit.end_encoding();
++            rot.encode_store(&cb.0, &cb.1, &*dst)?;
++        } else {
++            let mut blit = cb.0.blit_command_encoder().map_err(e("single-sample resolve blit"))?;
++            blit.copy_from_texture(&*src, src_place, copy_size, &*dst, dst_place)
++                .map_err(e("single-sample resolve copy"))?;
++            blit.end_encoding();
++        }
+         Ok(true)
+     })
+ }
+@@ -4235,9 +4304,6 @@
+     guard(false, || {
+         let option = blit_option(options)?;
+         let dst = get(destination)?.0.live()?;
+-        if dst.is_rotated_row_pitch_short() {
+-            return Err("rotated texture direct buffer-to-texture blit refused".into());
+-        }
+         blit(encoder)?.copy_from_buffer_with_options(&*get(source)?.0.live()?,
+             metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*dst,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? },
+@@ -4264,9 +4330,6 @@
+         let option = blit_option(options)?;
+         let use_tag = get(encoder)?.command_buffer_id;
+         let src = get(source)?.0.live()?;
+-        if src.is_rotated_row_pitch_short() {
+-            return Err("rotated texture direct texture-to-buffer blit refused".into());
+-        }
+         src.refresh_ycbcr_for_use(use_tag)?;
+         blit(encoder)?.copy_from_texture_to_buffer_with_options(&*src,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+--- a/NativeMetalObjects.h
++++ b/NativeMetalObjects.h
+@@ -516,6 +516,10 @@
+ bool nmb_blit_copy_texture(NmbEncoder *, NmbTexture *source, uint64_t source_slice, uint64_t source_level, const uint64_t source_origin[3],
+                            const uint64_t size[3], NmbTexture *destination, uint64_t destination_slice, uint64_t destination_level,
+                            const uint64_t destination_origin[3]);
++bool nmb_single_sample_resolve_copy(NmbCommandBuffer *command_buffer, NmbTexture *source, uint64_t source_slice,
++                                    uint64_t source_level, const uint64_t source_origin[3], const uint64_t size[3],
++                                    NmbTexture *destination, uint64_t destination_slice, uint64_t destination_level,
++                                    const uint64_t destination_origin[3]);
+ bool nmb_blit_buffer_to_texture(NmbEncoder *, NmbBuffer *source, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image,
+                                 const uint64_t size[3], NmbTexture *destination, uint64_t slice, uint64_t level, const uint64_t origin[3]);
+ bool nmb_blit_texture_to_buffer(NmbEncoder *, NmbTexture *source, uint64_t slice, uint64_t level, const uint64_t origin[3],
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5752,13 +5752,11 @@
+    bool anyActive=false;
+    for(const auto &c:*enc->_resolveCopies)if(c.active){anyActive=true;break;}
+    if(anyActive) {
+-    NmbEncoder *blit=nmb_blit_encoder_new(enc->_commandBuffer.handle);
+-    if(!blit){[enc check:false what:"single-sample resolve"];delete enc->_resolveCopies;enc->_resolveCopies=nullptr;return;}
+     for(const auto &c:*enc->_resolveCopies)
+      if(c.active)
+-      encCheck(enc,nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
+-        c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data()),"single-sample resolve");
+-    encCheck(enc,nmb_encoder_end(blit),"single-sample resolve end");
++      encCheck(enc,nmb_single_sample_resolve_copy(enc->_commandBuffer.handle,c.source,c.sourceSlice,c.sourceLevel,
++        c.sourceOrigin.data(),c.size.data(),c.destination,c.destinationSlice,c.destinationLevel,
++        c.destinationOrigin.data()),"single-sample resolve");
+    }
+    delete enc->_resolveCopies;enc->_resolveCopies=nullptr;
+   }
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -42,7 +42,7 @@
+ // M36-4: Explicit NUL-terminated component ID in __TEXT,__cstring so live bundle probes never
+ // collide with non-NUL Rust &str literals in libnative_metal_bridge_gpu28.a.
+ __attribute__((used)) static const char kRedwoodMetalComponentId[] =
+-    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g55-v81";
++    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g56-v82";
+ __attribute__((used)) static const char *volatile kRedwoodMetalComponentIdRef = kRedwoodMetalComponentId;
+ static bool gFillsSystemCache;
+ static bool gSystemCacheReaderTried;
+@@ -786,7 +786,7 @@
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+         const bool oopPrimerPresent = (access("/redwood/bin/redwood-metal-primer", X_OK) == 0);
+         const bool inProcPrimeEnabled = primeEnabled && (!oopPrimerPresent || bootArgSet("gpu-prime-inproc=1"));
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",

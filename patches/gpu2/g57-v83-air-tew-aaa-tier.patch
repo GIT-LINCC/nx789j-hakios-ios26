@@ -1,0 +1,98 @@
+--- a/metal2vulkan-air/src/abi/keys.rs
++++ b/metal2vulkan-air/src/abi/keys.rs
+@@ -49,6 +49,7 @@
+     SimdgroupIndexInThreadgroup,
+     QuadgroupIndexInThreadgroup,
+     ThreadsPerSimdgroup,
++    ThreadExecutionWidth,
+     SimdgroupsPerThreadgroup,
+     QuadgroupsPerThreadgroup,
+     DispatchThreadsPerThreadgroup,
+@@ -225,6 +226,7 @@
+         Key::QuadgroupIndexInThreadgroup,
+     ),
+     ("air.threads_per_simdgroup", Key::ThreadsPerSimdgroup),
++    ("air.thread_execution_width", Key::ThreadExecutionWidth),
+     (
+         "air.simdgroups_per_threadgroup",
+         Key::SimdgroupsPerThreadgroup,
+@@ -372,6 +374,7 @@
+             b"air.simdgroup_index_in_threadgroup" => Key::SimdgroupIndexInThreadgroup,
+             b"air.quadgroup_index_in_threadgroup" => Key::QuadgroupIndexInThreadgroup,
+             b"air.threads_per_simdgroup" => Key::ThreadsPerSimdgroup,
++            b"air.thread_execution_width" => Key::ThreadExecutionWidth,
+             b"air.simdgroups_per_threadgroup" => Key::SimdgroupsPerThreadgroup,
+             b"air.quadgroups_per_threadgroup" => Key::QuadgroupsPerThreadgroup,
+             b"air.dispatch_threads_per_threadgroup" => Key::DispatchThreadsPerThreadgroup,
+@@ -496,6 +499,7 @@
+             Key::SimdgroupIndexInThreadgroup => "air.simdgroup_index_in_threadgroup",
+             Key::QuadgroupIndexInThreadgroup => "air.quadgroup_index_in_threadgroup",
+             Key::ThreadsPerSimdgroup => "air.threads_per_simdgroup",
++            Key::ThreadExecutionWidth => "air.thread_execution_width",
+             Key::SimdgroupsPerThreadgroup => "air.simdgroups_per_threadgroup",
+             Key::QuadgroupsPerThreadgroup => "air.quadgroups_per_threadgroup",
+             Key::DispatchThreadsPerThreadgroup => "air.dispatch_threads_per_threadgroup",
+--- a/metal2vulkan-air/src/abi/args.rs
++++ b/metal2vulkan-air/src/abi/args.rs
+@@ -907,7 +907,9 @@
+             Key::QuadgroupIndexInThreadgroup => {
+                 builtin(self.meter, Builtin::QuadgroupIndexInThreadgroup)?
+             }
+-            Key::ThreadsPerSimdgroup => builtin(self.meter, Builtin::ThreadsPerSimdgroup)?,
++            Key::ThreadsPerSimdgroup | Key::ThreadExecutionWidth => {
++                builtin(self.meter, Builtin::ThreadsPerSimdgroup)?
++            }
+             Key::SimdgroupsPerThreadgroup => {
+                 builtin(self.meter, Builtin::SimdgroupsPerThreadgroup)?
+             }
+--- a/metal2vulkan-air/src/abi/tests.rs
++++ b/metal2vulkan-air/src/abi/tests.rs
+@@ -5484,3 +5484,19 @@
+         );
+     }
+ }
++
++#[test]
++fn thread_execution_width_decodes_as_threads_per_simdgroup() {
++    use O::{I, S};
++    let rt: &[O<'_>] = &[S("air.render_target"), I(0), I(0)];
++    let k = single_io("air.kernel", &[I(0), S("air.thread_execution_width")], None)
++        .expect("kernel air.thread_execution_width must decode");
++    assert_eq!(k.entries[0].params[0].role, ParamRole::Builtin(Builtin::ThreadsPerSimdgroup));
++    let f = single_io(
++        "air.fragment",
++        &[I(0), S("air.thread_execution_width")],
++        Some(rt),
++    )
++    .expect("fragment air.thread_execution_width must decode");
++    assert_eq!(f.entries[0].params[0].role, ParamRole::Builtin(Builtin::ThreadsPerSimdgroup));
++}
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -42,7 +42,7 @@
+ // M36-4: Explicit NUL-terminated component ID in __TEXT,__cstring so live bundle probes never
+ // collide with non-NUL Rust &str literals in libnative_metal_bridge_gpu28.a.
+ __attribute__((used)) static const char kRedwoodMetalComponentId[] =
+-    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g56-v82";
++    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g57-v83";
+ __attribute__((used)) static const char *volatile kRedwoodMetalComponentIdRef = kRedwoodMetalComponentId;
+ static bool gFillsSystemCache;
+ static bool gSystemCacheReaderTried;
+@@ -184,6 +184,8 @@
+         "3dmark", "unity", "unreal", "ue4", "ue5", "genshin", "yuanshen",
+         "honkai", "starrail", "wuthering", "zenless", "pubg", "minecraft",
+         "roblox", "godot", "dolphin", "ppsspp", "retroarch",
++        "resident evil", "biohazard", "re4", "re2", "re3", "re7", "village",
++        "capcom", "death stranding", "assassin", "warframe", "metal gear", "divinity",
+     };
+     for (const char *m : kMarkers) {
+         if (containsCaseInsensitive(progname, m) || containsCaseInsensitive(execPath, m))
+@@ -786,7 +788,7 @@
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+         const bool oopPrimerPresent = (access("/redwood/bin/redwood-metal-primer", X_OK) == 0);
+         const bool inProcPrimeEnabled = primeEnabled && (!oopPrimerPresent || bootArgSet("gpu-prime-inproc=1"));
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",

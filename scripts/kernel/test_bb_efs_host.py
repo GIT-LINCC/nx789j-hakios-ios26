@@ -178,8 +178,9 @@ def gate1_lf_and_static_invariants() -> None:
     assert "BB_EFS_LOADER_SCSI_EX_GUARD_START" in loader_c and "BB_EFS_LOADER_SCSI_EX_GUARD_END" in loader_c
     scsi_guard_src = extract_between(loader_c, "/* BB_EFS_LOADER_SCSI_EX_GUARD_START */", "/* BB_EFS_LOADER_SCSI_EX_GUARD_END */")
     assert "if (direction == 1U || cdb[0] == 0x35U)" in scsi_guard_src
+    assert "nx_ufshc_scsi_write_guard(" in scsi_guard_src
     scsi_ex_src = extract_between(loader_c, "static int\nnx_ufshc_scsi_ex(", "static int\nnx_ufshc_scsi(")
-    assert "nx_ufshc_scsi_write_guard(" in scsi_ex_src and "block_write_requested && nx_unixnu_bio != NULL" in scsi_ex_src
+    assert "nx_ufshc_scsi_write_guard_win(" in scsi_ex_src and "block_write_requested && nx_unixnu_bio != NULL" in scsi_ex_src
 
     print("  PASS: 5/5 files pure LF (CR=0), exact API/sysctl/boot-arg, ioctl ENOTTY parity & D1-1/D1-2 static redlines OK")
 
@@ -737,7 +738,38 @@ suite2_dual_write_gate(void)
         /* Read-only commands remain unaffected when disarmed */
         assert(nx_ufshc_scsi_write_guard(5, 2, cdb_read10, 10, 4096, 0) == 0);
         assert(nx_ufshc_scsi_write_guard(5, 0, cdb_tur, 6, 0, 0) == 0);
-        g_checks += 17;
+        /* Dedicated 96 GiB unixnu_var [90316544, 115482368) positive & negative window checks */
+        {{
+            const uint64_t DF = 90316544ULL;
+            const uint64_t DE = 115482368ULL;
+            uint8_t cdb_dw_first[10] = {{
+                0x2a, 0, (uint8_t)(DF >> 24), (uint8_t)(DF >> 16), (uint8_t)(DF >> 8), (uint8_t)DF, 0, 0, 1, 0
+            }};
+            uint8_t cdb_dw_last[10] = {{
+                0x2a, 0, (uint8_t)((DE - 1ULL) >> 24), (uint8_t)((DE - 1ULL) >> 16),
+                (uint8_t)((DE - 1ULL) >> 8), (uint8_t)(DE - 1ULL), 0, 0, 1, 0
+            }};
+            uint8_t cdb_dw_udata[10] = {{
+                0x2a, 0, (uint8_t)((DF - 1ULL) >> 24), (uint8_t)((DF - 1ULL) >> 16),
+                (uint8_t)((DF - 1ULL) >> 8), (uint8_t)(DF - 1ULL), 0, 0, 1, 0
+            }};
+            uint8_t cdb_dw_apfs[10] = {{
+                0x2a, 0, (uint8_t)(DE >> 24), (uint8_t)(DE >> 16), (uint8_t)(DE >> 8), (uint8_t)DE, 0, 0, 1, 0
+            }};
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_first, 10, 4096, 1, DF, DE) == 0);
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_last, 10, 4096, 1, DF, DE) == 0);
+            assert(nx_ufshc_scsi_write_guard_win(0, 0, cdb_sync_full, 10, 0, 1, DF, DE) == 0);
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_first, 10, 4096, 0, DF, DE) == -1);
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_udata, 10, 4096, 1, DF, DE) == -1);
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_apfs, 10, 4096, 1, DF, DE) == -1);
+            assert(nx_ufshc_scsi_write_guard_win(5, 1, cdb_dw_first, 10, 4096, 1, DF, DE) == -1);
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_first, 10, 4096, 1, DF, DF + 134217729ULL) == -1);
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_first, 10, 4096, 1, 4350759ULL, DE) == -1);
+            /* Route A (14G+114G) & Route B (128G single unixnu [14G,128G)) dynamic windows */
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_first, 10, 4096, 1, DF, 120200960ULL) == 0);
+            assert(nx_ufshc_scsi_write_guard_win(0, 1, cdb_dw_apfs, 10, 4096, 1, 93986560ULL, 123870976ULL) == 0);
+        }}
+        g_checks += 28;
     }}
 
     /* 2H. redwood_ufs.c ufs_ioctl return code parity (legacy ENOTTY on allow, EPERM on deny, NEVER 0) */

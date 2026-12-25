@@ -65,6 +65,7 @@ fps_log(const char *fmt, ...)
 }
 
 @interface RWFPSOverlayWindow : UIWindow
+@property (nonatomic, assign) CGRect rwTargetFrame;
 @end
 
 @implementation RWFPSOverlayWindow
@@ -87,6 +88,14 @@ fps_log(const char *fmt, ...)
 - (BOOL)canBecomeKeyWindow
 {
     return NO;
+}
+
+- (void)setFrame:(CGRect)frame
+{
+    if (!CGRectIsEmpty(self.rwTargetFrame)) {
+        frame = self.rwTargetFrame;
+    }
+    [super setFrame:frame];
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
@@ -120,10 +129,12 @@ fps_log(const char *fmt, ...)
 @property (nonatomic, strong) UIView *pillView;
 @property (nonatomic, strong) UILabel *fpsLabel;
 @property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, strong) dispatch_source_t swapTimer;
 @property (nonatomic, assign) CFTimeInterval windowStart;
 @property (nonatomic, assign) NSUInteger frameCount;
 @property (nonatomic, assign) uint64_t presentedStart;
 @property (nonatomic, assign) NSInteger lastShownValue;
+@property (nonatomic, assign) BOOL selfRenderedLastTick;
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) NSInteger corner;   /* 0=右上状态栏旁, 1=左上, 2=右上, 3=右下, 4=左下 */
 @property (nonatomic, assign) NSInteger format;   /* 0=Hz, 1=FPS, 2=纯数字 */
@@ -311,23 +322,25 @@ fps_log(const char *fmt, ...)
     RWFPSOverlayWindow *win = nil;
     if (scene != nil) {
         win = [[RWFPSOverlayWindow alloc] initWithWindowScene:scene];
-        win.frame = bounds;
     } else {
-        win = [[RWFPSOverlayWindow alloc] initWithFrame:bounds];
+        win = [[RWFPSOverlayWindow alloc] initWithFrame:CGRectMake(0.0, 0.0, 54.0, 18.0)];
     }
 
     win.windowLevel = 1000000.0;
     win.backgroundColor = [UIColor clearColor];
     win.opaque = NO;
     win.userInteractionEnabled = NO;
-    win.clipsToBounds = NO;
+    win.clipsToBounds = YES;
+    win.autoresizingMask = UIViewAutoresizingNone;
 
     RWFPSRootViewController *vc = [[RWFPSRootViewController alloc] init];
     vc.view.backgroundColor = [UIColor clearColor];
     vc.view.userInteractionEnabled = NO;
+    vc.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     win.rootViewController = vc;
 
-    UIView *pill = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 52.0, 18.0)];
+    UIView *pill = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 54.0, 18.0)];
+    pill.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     pill.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
     pill.layer.cornerRadius = 6.0;
     pill.layer.borderWidth = 0.5;
@@ -352,15 +365,13 @@ fps_log(const char *fmt, ...)
     self.pillView = pill;
     self.fpsLabel = label;
 
-    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
-    [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    self.displayLink = link;
-
     [self applyStateAndLayout];
-    fps_log("[fpsmeter] attached overlay scene=%d bounds=%.1fx%.1f maxHz=%ld corner=%ld fmt=%ld\n",
+    fps_log("[fpsmeter] attached compact overlay scene=%d screen=%.1fx%.1f pill=%.0fx%.0f maxHz=%ld corner=%ld fmt=%ld\n",
             scene != nil ? 1 : 0,
             bounds.size.width,
             bounds.size.height,
+            win.frame.size.width,
+            win.frame.size.height,
             (long)((scene != nil) ? scene.screen.maximumFramesPerSecond : UIScreen.mainScreen.maximumFramesPerSecond),
             (long)self.corner,
             (long)self.format);
@@ -379,12 +390,9 @@ fps_log(const char *fmt, ...)
     if (!self.window || !self.pillView) {
         return;
     }
-    CGRect bounds = self.window.windowScene ? self.window.windowScene.coordinateSpace.bounds : self.window.bounds;
+    CGRect bounds = self.window.windowScene ? self.window.windowScene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     if (bounds.size.width < 100.0 || bounds.size.height < 100.0) {
         bounds = UIScreen.mainScreen.bounds;
-    }
-    if (!CGRectEqualToRect(self.window.frame, bounds)) {
-        self.window.frame = bounds;
     }
 
     CGFloat w = bounds.size.width;
@@ -422,18 +430,97 @@ fps_log(const char *fmt, ...)
             break;
     }
 
-    self.pillView.frame = CGRectMake(floor(x), floor(y), pillW, pillH);
+    /* Size the overlay UIWindow tightly to the pill rect (54x18 pt instead of full-screen 405x896 pt)
+     * so backboardd never alpha-composites 3.26M transparent pixels across full-screen games/videos. */
+    CGRect pillFrame = CGRectMake(floor(x), floor(y), pillW, pillH);
+    self.window.rwTargetFrame = pillFrame;
+    if (!CGRectEqualToRect(self.window.frame, pillFrame)) {
+        self.window.frame = pillFrame;
+    }
+    CGRect localBounds = CGRectMake(0.0, 0.0, pillW, pillH);
+    if (self.window.rootViewController != nil) {
+        self.window.rootViewController.view.frame = localBounds;
+    }
+    self.pillView.frame = localBounds;
+}
+
+- (void)stopSwapTimer
+{
+    if (self.swapTimer != nil) {
+        dispatch_source_cancel(self.swapTimer);
+        self.swapTimer = nil;
+    }
+}
+
+- (void)startSwapTimerIfNeeded
+{
+    if (self.swapTimer != nil) {
+        return;
+    }
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (timer == nil) {
+        return;
+    }
+    dispatch_source_set_timer(
+        timer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500LL * NSEC_PER_MSEC)),
+        (uint64_t)(500ULL * NSEC_PER_MSEC),
+        (uint64_t)(50ULL * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (strongSelf != nil) {
+            [strongSelf onSwapTimerTick];
+        }
+    });
+    self.swapTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)stopDisplayLink
+{
+    if (self.displayLink != nil) {
+        [self.displayLink invalidate];
+        self.displayLink = nil;
+    }
+}
+
+- (void)startDisplayLinkIfNeeded
+{
+    if (self.displayLink != nil) {
+        return;
+    }
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+    NSInteger maxHz = self.window.windowScene
+        ? self.window.windowScene.screen.maximumFramesPerSecond
+        : UIScreen.mainScreen.maximumFramesPerSecond;
+    float rate = (float)MAX(maxHz, 60);
+    link.preferredFrameRateRange = CAFrameRateRangeMake(10.0f, rate, rate);
+    [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    self.displayLink = link;
 }
 
 - (void)updateDisplayLinkPauseState
 {
-    BOOL shouldPause = (!self.enabled) || self.screenBlanked;
-    if (self.displayLink) {
-        self.displayLink.paused = shouldPause;
-    }
-    if (shouldPause) {
+    BOOL shouldRun = self.enabled && !self.screenBlanked;
+    BOOL useSwaps = (self.format != 0);
+    if (!shouldRun) {
+        [self stopSwapTimer];
+        if (self.displayLink != nil) {
+            self.displayLink.paused = YES;
+        }
         self.windowStart = 0.0;
         self.frameCount = 0;
+        return;
+    }
+    if (useSwaps) {
+        /* FPS / numeric mode reads kernel swap counter via 2 Hz dispatch_source_timer (0 CADisplayLink VSync hooks). */
+        [self stopDisplayLink];
+        [self startSwapTimerIfNeeded];
+    } else {
+        [self stopSwapTimer];
+        [self startDisplayLinkIfNeeded];
+        self.displayLink.paused = NO;
     }
 }
 
@@ -443,11 +530,62 @@ fps_log(const char *fmt, ...)
         return;
     }
     self.window.hidden = !self.enabled;
-    NSInteger maxHz = self.window.windowScene.screen.maximumFramesPerSecond;
-    float rate = self.format == 0 ? (float)MAX(maxHz, 60) : 10.0f;
-    self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(10.0f, rate, rate);
     [self layoutPill];
     [self updateDisplayLinkPauseState];
+}
+
+- (void)onSwapTimerTick
+{
+    if (!self.enabled || self.screenBlanked || self.format == 0) {
+        return;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    uint64_t frames = 0;
+    if (!readPresentedFrames(&frames)) {
+        self.windowStart = 0.0;
+        self.fpsLabel.text = @"--";
+        self.lastShownValue = -1;
+        return;
+    }
+    if (self.windowStart <= 0.0 || frames < self.presentedStart) {
+        self.presentedStart = frames;
+        self.windowStart = now;
+        return;
+    }
+    CFTimeInterval dt = now - self.windowStart;
+    if (dt < 0.30) {
+        return;
+    }
+    uint64_t count = frames - self.presentedStart;
+    self.presentedStart = frames;
+    self.windowStart = now;
+
+    /* Prevent 0 FPS <-> 2 FPS self-oscillation on a truly static screen: updating our own UILabel
+     * submits 1-2 CoreAnimation swaps, which would otherwise be read back on the next 0.5 s tick. */
+    if (self.selfRenderedLastTick) {
+        self.selfRenderedLastTick = NO;
+        if (count <= 2ULL) {
+            count = 0ULL;
+        }
+    }
+
+    double rawFps = (double)count / dt;
+    NSInteger maxHz = self.window.windowScene
+        ? self.window.windowScene.screen.maximumFramesPerSecond
+        : UIScreen.mainScreen.maximumFramesPerSecond;
+    if (maxHz < 60) {
+        maxHz = 120;
+    }
+    NSInteger shown = (NSInteger)llround(rawFps);
+    if (shown < 0) {
+        shown = 0;
+    } else if (shown > maxHz) {
+        shown = maxHz;
+    }
+    if (shown != self.lastShownValue) {
+        self.selfRenderedLastTick = YES;
+        [self renderValue:shown];
+    }
 }
 
 - (void)renderValue:(NSInteger)val

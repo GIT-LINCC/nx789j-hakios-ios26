@@ -487,6 +487,7 @@ struct iris_session {
 	bool                psc_rejected;
 	bool                is_10bit;
 	bool                dec_prealloc_hint;  /* Decoder: bit-depth known at OPEN -> prealloc DPB+RAW in OPEN */
+	bool                dec_decode_order;   /* Decoder: HFI_PROP_DECODE_ORDER_OUTPUT=1 (sync/low-latency) */
 	uint32_t            domain;             /* IRIS_DOMAIN_DECODER / IRIS_DOMAIN_ENCODER */
 	uint32_t            started_ports;
 	uint32_t            drain_packet_id;

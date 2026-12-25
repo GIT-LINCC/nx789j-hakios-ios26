@@ -133,6 +133,11 @@ static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 0);
 /* Boot-arg surf_keep_b3a8=1 (v58-w6 compiled-in default 1, overridable via surf_keep_b3a8=0):
  * preserve 2-plane 'b3a8' (RGB10A8_2P_XR10) for Metal/RenderBox icons. */
 static TUNABLE(uint32_t, gSurfaceKeepB3a8, "surf_keep_b3a8", 1);
+/* Boot-arg surf_keep_l10r=1 (w58f compiled-in default 1, overridable via surf_keep_l10r=0):
+ * preserve single-plane 'l10r' (kCVPixelFormatType_ARGB2101010LEPacked / MTLPixelFormatBGR10A2Unorm)
+ * for non-backboardd-fullscreen Metal clients (e.g. HDR/ST.2084 CAMetalLayer drawables in AAA games)
+ * so QuartzCore's Metal compositor samples BGR10A2Unorm directly instead of misreading 10:10:10:2 as BGRA8. */
+static TUNABLE(uint32_t, gSurfaceKeepL10r, "surf_keep_l10r", 1);
 static uint32_t         gSurfaceTraced;                         /* (a tunable is read-only after boot) */
 /*
  * Boot-arg surftrace_of=NAME: only the surfaces made by programs whose name begins with NAME count for
@@ -734,12 +739,24 @@ describeComponents(struct minisurf_plane * plane, uint32_t format)
 	/* in memory order; names: 1 alpha, 2 red, 3 green, 4 blue */
 	static const uint8_t bgra[4] = { 4, 3, 2, 1 };
 	static const uint8_t rgba[4] = { 2, 3, 4, 1 };
+	static const uint8_t l10rDepth[4] = { 10, 10, 10, 2 };
+	static const uint8_t l10rOffset[4] = { 0, 10, 20, 30 };
 	const uint8_t * names;
 
 	if (format == FOURCC('B', 'G', 'R', 'A')) {
 		names = bgra;
 	} else if (format == FOURCC('R', 'G', 'B', 'A')) {
 		names = rgba;
+	} else if (format == FOURCC('l', '1', '0', 'r')) {
+		plane->componentCount = 4;
+		for (unsigned i = 0; i < 4; i++) {
+			plane->componentBitDepth[i] = l10rDepth[i];
+			plane->componentBitOffset[i] = l10rOffset[i];
+			plane->componentName[i] = bgra[i];
+			plane->componentType[i] = 1;    /* unsigned integer */
+			plane->componentRange[i] = 1;   /* full range */
+		}
+		return;
 	} else {
 		return;
 	}
@@ -813,15 +830,30 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	format = dictNumber(props, "IOSurfacePixelFormat", 0);
 	uint32_t origFormat = format;
 	/*
-	 * Ten bits a colour, packed into 32-bit pixels: what a device with a wide-gamut display
-	 * (the iPhone X is one) asks for when it wants a picture of the screen, a snapshot for a
-	 * transition for instance. CoreAnimation's software renderer does not draw into those
-	 * ("SW renderer invalid destination format w30r": the transition comes out black), and
-	 * there is no wide gamut on this panel anyway. The surface is made as ordinary BGRA of
-	 * the same geometry, and says so: whoever uses it reads the format back from the surface.
+	 * Ten bits a colour, packed into 32-bit pixels:
+	 * - 'w30r' / 'w30R' (BGR10_XR / BGR10_XR_sRGB): wide-gamut XR10 surfaces flattened to plain
+	 *   BGRA for CoreAnimation software renderer & display scanout compatibility.
+	 * - 'l10r' (kCVPixelFormatType_ARGB2101010LEPacked / MTLPixelFormatBGR10A2Unorm): natively
+	 *   supported by RedwoodMetal/metal2vulkan/Turnip (VK_FORMAT_A2R10G10B10_UNORM_PACK32).
+	 *   Preserve 'l10r' for non-backboardd-fullscreen clients (such as HDR/ST.2084 CAMetalLayer
+	 *   drawables in AAA Metal games) so QuartzCore's Metal compositor samples BGR10A2Unorm
+	 *   properly instead of misinterpreting 10:10:10:2 words as BGRA8Unorm, while still
+	 *   flattening full-screen backboardd swap surfaces so DPU scanout stays plain BGRA.
 	 */
-	if (format == 'w30r' || format == 'l10r' || format == 'w30R') {
+	if (format == 'w30r' || format == 'w30R') {
 		format = 'BGRA';
+	} else if (format == 'l10r') {
+		bool keep = false;
+		if (gSurfaceKeepL10r != 0) {
+			char procname[32] = "?";
+			proc_selfname(procname, sizeof(procname));
+			if (!(strcmp(procname, "backboardd") == 0 && width >= 1000 && height >= 1000)) {
+				keep = true;
+			}
+		}
+		if (!keep) {
+			format = 'BGRA';
+		}
 	}
 	/*
 	 * The same with alpha in a plane of its own: what CoreAnimation makes the screen's own

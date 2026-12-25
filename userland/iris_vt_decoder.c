@@ -939,6 +939,8 @@ struct iris_vt_decoder {
 	uint32_t height;
 	uint8_t bit_depth;
 	bool full_range;
+	uint32_t open_color_flags;
+	bool sync_decode_order;
 	uint32_t color_sig;
 	struct iris_vui_color_info vui_color;
 	uint8_t nal_len_size;
@@ -2348,6 +2350,8 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 	dec->height = (uint32_t)dims.height;
 	dec->bit_depth = bit_depth;
 	dec->full_range = full_range;
+	dec->open_color_flags = sp.color_full_range;
+	dec->sync_decode_order = false;
 	dec->color_sig = color_sig;
 	dec->vui_color = vui;
 	dec->sent_params = false;
@@ -2718,6 +2722,36 @@ iris_dec_sample_is_sync(CMSampleBufferRef sample_buf)
 	return not_sync == NULL || !CFBooleanGetValue(not_sync);
 }
 
+static bool
+iris_dec_reopen_decode_order_locked(struct iris_vt_decoder *dec)
+{
+	if (dec == NULL || dec->fd < 0 || dec->session_id == 0 || dec->sync_decode_order) {
+		return false;
+	}
+	uint32_t old_sid = dec->session_id;
+	(void)iris_dec_sys_ioctl(dec->fd, IRIS_IOC_CLOSE_SESSION, &old_sid);
+	dec->session_id = 0;
+
+	struct iris_session_params sp;
+	memset(&sp, 0, sizeof(sp));
+	sp.codec_type = dec->iris_codec;
+	sp.width = dec->width;
+	sp.height = dec->height;
+	sp.domain = IRIS_DOMAIN_DECODER;
+	sp.fps = 30u;
+	sp.color_full_range = dec->open_color_flags | IRIS_DEC_FLAG_DECODE_ORDER;
+	if (dec->iris_codec == IRIS_CODEC_HEVC && dec->bit_depth == 10u) {
+		sp.profile = IRIS_HEVC_PROFILE_MAIN10;
+	}
+	if (iris_dec_sys_ioctl(dec->fd, IRIS_IOC_OPEN_SESSION, &sp) != 0 || sp.session_id == 0) {
+		return false;
+	}
+	dec->session_id = sp.session_id;
+	dec->sync_decode_order = true;
+	dec->sent_params = false;
+	return true;
+}
+
 static OSStatus
 iris_dec_execute_prepared_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef frame_ref,
     const uint8_t *submit_buf, size_t annexb_len, bool prepend,
@@ -2733,6 +2767,26 @@ iris_dec_execute_prepared_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef f
 			*info_flags_out |= kVTDecodeInfo_FrameDropped;
 		}
 		return status;
+	}
+
+	/*
+	 * Synchronous VideoToolbox callers (decodeFlags & 1 == 0) cannot hold deferred
+	 * B-frame reorder frames across calls because Apple 23G90 _dsrxpc_DecodeFrameCommon
+	 * removes PendingList entries immediately on return. Before submitting frame 0 on
+	 * a sync session, switch the HW session to HFI_PROP_DECODE_ORDER_OUTPUT=1 (preserving
+	 * the open fd so kernel Wave-22 DMA pools hit) so frame 0 emits 1-in-1-out with 0 drops,
+	 * while async callers keep HFI_PROP_DECODE_ORDER_OUTPUT=0 (exact display/POC order).
+	 */
+	if (is_sync && !dec->sync_decode_order && !dec->sent_params &&
+	    dec->frames_decoded == 0ULL && !iris_dec_pending_any(dec)) {
+		if (!iris_dec_reopen_decode_order_locked(dec)) {
+			status = kVTVideoDecoderMalfunctionErr;
+			(void)iris_dec_emit_unlocked(dec, frame_ref, status, kVTDecodeInfo_FrameDropped, NULL);
+			if (info_flags_out != NULL) {
+				*info_flags_out |= kVTDecodeInfo_FrameDropped;
+			}
+			return status;
+		}
 	}
 
 	uint64_t tag = ++dec->next_tag;

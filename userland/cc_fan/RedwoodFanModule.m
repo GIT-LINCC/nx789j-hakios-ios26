@@ -214,6 +214,23 @@ rw_fan_save_last_on_mode(rw_fan_mode_t mode)
 	[dict writeToFile:kRWFanPrefsPath atomically:YES];
 }
 
+static void
+rw_fan_save_active_mode(rw_fan_mode_t mode)
+{
+	if (mode != RW_FAN_MODE_OFF && !rw_fan_is_valid_on_mode(mode)) {
+		return;
+	}
+	NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithContentsOfFile:kRWFanPrefsPath];
+	if (![dict isKindOfClass:[NSMutableDictionary class]]) {
+		dict = [NSMutableDictionary dictionary];
+	}
+	dict[@"activeMode"] = @((int)mode);
+	if (rw_fan_is_valid_on_mode(mode)) {
+		dict[@"lastOnMode"] = @((int)rw_fan_normalize_saved_on_mode(mode));
+	}
+	[dict writeToFile:kRWFanPrefsPath atomically:YES];
+}
+
 static bool
 rw_fan_read_telemetry(rw_fan_telemetry_t *out)
 {
@@ -643,6 +660,7 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 		_lastOnMode = rw_fan_remember_on_mode(mode, _lastOnMode);
 		rw_fan_save_last_on_mode(_lastOnMode);
 	}
+	rw_fan_save_active_mode(mode);
 
 	/* Optimistic UI update so tile response is instantaneous (<16 ms). */
 	rw_fan_telemetry_t optimistic = _telemetry;

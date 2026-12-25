@@ -2717,7 +2717,9 @@ rw_proc_is_icloud_kc_only(const char *proc)
 	       strcmp(proc, "dataaccessd") == 0 ||
 	       strcmp(proc, "calaccessd") == 0 ||
 	       strcmp(proc, "com.apple.sbd") == 0 ||
-	       strcmp(proc, "ProtectedCloudKeySyncing") == 0;
+	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
+	       strcmp(proc, "syncdefaultsd") == 0 ||
+	       strcmp(proc, "gamed") == 0;
 }
 
 static inline __attribute__((unused)) bool
