@@ -193,6 +193,9 @@ def gate1_static_and_lf() -> None:
     # Stage 1 non-SEP iCloud auth: BAA exclusion/fill, APNs token file injection & AAAbsintheSigner diag/loopback bridge
     assert "AKDevice" in mtxt and "isStrongDeviceIdentitySupported" in mtxt and "hook_ak_device_strong_id" in mtxt
     assert "AKStrongDeviceIdentitySigner" in mtxt and "_shouldExcludeBAAForProcessName:requestHostName:completion:" in mtxt
+    assert "AKAppleIDSession" in mtxt and "hook_ak_sess_appleid_hdrs_sync" in mtxt and "hook_ak_sess_appleid_hdrs_async" in mtxt
+    assert "LakituRequest" in mtxt and "hook_lakitu_url_req" in mtxt and 'g_is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);' in mtxt
+    assert "fchown(fd, 501, 501)" in mtxt
     assert "_isProcessExemptedFromVMBAA" in mtxt and "hook_nat_vm_baa_exempt" in mtxt
     assert "hook_baa_update_from_anisette" in mtxt and "hook_baa_encode_with_coder" in mtxt and "hook_baa_all_headers" in mtxt
     assert "encodeWithCoder:" in mtxt and "allHeaders" in mtxt
@@ -1911,6 +1914,8 @@ int main(void) {
         assert(rw_proc_wants_icloud_identity_align("ind") == true);
         assert(rw_proc_wants_icloud_identity_align("familycircled") == true);
         assert(rw_proc_wants_icloud_identity_align("cloudd") == true);
+        assert(rw_proc_wants_icloud_identity_align("com.apple.sbd") == true);
+        assert(rw_proc_wants_baa_hooks("com.apple.sbd") == true);
         assert(rw_proc_wants_icloud_identity_align("appstored") == false);
         assert(rw_proc_wants_icloud_identity_align("itunesstored") == false);
         assert(rw_proc_wants_icloud_identity_align("amsaccountsd") == false);
@@ -1918,6 +1923,7 @@ int main(void) {
         assert(rw_proc_wants_icloud_identity_align(NULL) == false);
 
         assert(rw_url_is_icloud_host("https://setup.icloud.com/setup/get_account_settings") == true);
+        assert(rw_url_is_icloud_host("https://p158-escrowproxy.icloud.com:443/1/api/get_records") == true);
         assert(rw_url_is_icloud_host("https://p158-quota.icloud.com:443/quotaservice/external/osx/1/subscriptionStatus") == true);
         assert(rw_url_is_icloud_host("https://gateway.icloud.com/ckdatabase/api/client/zone/save") == true);
         assert(rw_url_is_icloud_host("https://icloud.com/") == true);
