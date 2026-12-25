@@ -1,0 +1,25 @@
+diff --git a/osfmk/kern/clock.c b/osfmk/kern/clock.c
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -401,18 +401,21 @@
+ /*
+  *	mach_timebase_info_trap:
+  *
+  *	User trap returns timebase constant.
+  */
++extern void nx789j_timebase_info_compat(mach_timebase_info_t info);
++
+ kern_return_t
+ mach_timebase_info_trap(
+ 	struct mach_timebase_info_trap_args *args)
+ {
+ 	mach_vm_address_t                       out_info_addr = args->info;
+ 	mach_timebase_info_data_t       info = {};
+ 
+ 	clock_timebase_info(&info);
++	nx789j_timebase_info_compat(&info);
+ 
+ 	copyout((void *)&info, out_info_addr, sizeof(info));
+ 
+ 	return KERN_SUCCESS;
+ }

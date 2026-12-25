@@ -73,6 +73,7 @@ REQUIRED_SYNC_SUBDIRS=(
 
 REQUIRED_SYNC_FILES=(
   "patches/apple-auth-store-v1-md.patch"
+  "patches/xnu-12377/timebase-compat-32bit-w59.patch"
   "userland/cam3ad/cam3ad_csl_shim.h"
   "userland/cam3ad/cam3ad_csl_shim.c"
   "userland/cam3ad/cam3ad_swreg.h"
@@ -180,6 +181,7 @@ HOST_SUITES=(
   scripts/kernel/test_sysopt_v78_gpu_wave2.py
   scripts/kernel/test_nx789j_thp_gsi_host.py
   scripts/kernel/test_redwood_thpd_host.py
+  scripts/kernel/test_timebase_compat_host.py
 )
 
 copy_missing_tree() {
@@ -349,6 +351,7 @@ for req in \
   "$SRC/csops-teamid-entitlement-fallback.patch" \
   "$SRC/vfs-hide-jb-apps.patch" \
   "$SRC/vm-apple-protect-decrypt-err.patch" \
+  "$SRC/timebase-compat-32bit-w59.patch" \
   "$SRC/added"; do
   if [ ! -e "$req" ]; then
     echo "ERROR: Missing required input: $req" >&2
@@ -456,7 +459,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     sched-w46-upmigrate.patch \
     arm64-ssbs-ccidx-w50.patch \
     arm64-perf-w51.patch \
-    cpumon-bg-fatal-w56.patch; do
+    cpumon-bg-fatal-w56.patch \
+    timebase-compat-32bit-w59.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -742,6 +746,12 @@ fi
 if ! grep -q "ret == KERN_MEMORY_ERROR" "$XNU/osfmk/vm/vm_apple_protect.c"; then
   echo "  Applying vm-apple-protect-decrypt-err.patch (--fuzz=0) to osfmk/vm/vm_apple_protect.c"
   patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/vm-apple-protect-decrypt-err.patch"
+fi
+
+# Idempotently apply Wave-59 per-process 32-bit mach_timebase_info compat hook in osfmk/kern/clock.c
+if ! grep -q "nx789j_timebase_info_compat(" "$XNU/osfmk/kern/clock.c"; then
+  echo "  Applying timebase-compat-32bit-w59.patch (--fuzz=0) to osfmk/kern/clock.c"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/timebase-compat-32bit-w59.patch"
 fi
 
 # Idempotently apply Wave-46 AST_QUANTUM Perf->Prime compute-burst upmigration & base_pri QoS hook
@@ -1190,6 +1200,7 @@ assert llvm_objdump, "llvm-objdump not found"
 
 mandatory = [
     obj_root / "osfmk/DEVELOPMENT/cpu.o",
+    obj_root / "osfmk/DEVELOPMENT/clock.o",
     obj_root / "osfmk/DEVELOPMENT/pmap.o",
     obj_root / "osfmk/DEVELOPMENT/psci_smp.o",
     obj_root / "osfmk/DEVELOPMENT/hakios_cpu_idle.o",
@@ -1282,6 +1293,10 @@ for obj in mandatory:
         assert "_hakios_splash_nc_lo" in dis and "_hakios_splash_nc_hi" in dis, \
             "pmap.o missing _hakios_splash_nc_lo/_hi (pmap-splash-normal-nc-g10.patch not applied!)"
         extra = ", splash_nc_lo/hi=OK"
+    elif obj.name == "clock.o":
+        assert "_nx789j_timebase_info_compat" in dis, \
+            "clock.o missing _nx789j_timebase_info_compat call (timebase-compat-32bit-w59.patch not applied!)"
+        extra = ", tb_compat_w59=OK"
     elif obj.name == "hakios_dada_dpu.o":
         assert "_hakios_splash_nc_lo" in dis and "_hakios_splash_nc_hi" in dis, \
             "hakios_dada_dpu.o missing weak refs to _hakios_splash_nc_lo/_hi"
@@ -1543,6 +1558,12 @@ groups = {
         "_sysctl__hw_nx789j_fp_stats",
         "_text_crypter_create_hook_set",
         "_apple_protect_pager_setup",
+    ],
+    "wave59_timebase_compat": [
+        "_nx789j_timebase_info_compat",
+        "_sysctl__hw_nx789j_tb_compat",
+        "_sysctl__hw_nx789j_tb3_procs",
+        "_sysctl__hw_nx789j_tb_compat_stats",
     ],
     "core_baseline": [
         "_redwood_ufs_init",

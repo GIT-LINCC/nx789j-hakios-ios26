@@ -39,6 +39,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/redwood_audio.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <vm/vm_kern.h>
@@ -1156,3 +1157,268 @@ redwood_audio_init(void)
 	redwood_torch_init();
 	redwood_camera_init();
 }
+
+/*
+ * Wave-59: Per-process 32-bit mach_timebase_info compatibility shim for Qualcomm 19.2 MHz.
+ *
+ * On SM8750 (CNTVCT_EL0 = 19.2 MHz), XNU reports mach_timebase_info = 625/12 (52.0833 ns/tick).
+ * On every Apple Silicon iPhone/iPad, mach_timebase_info is 125/3 (denom <= 3). Third-party
+ * engines (notably Capcom RE Engine in Resident Evil 4 / Village / 2 / 3 / 7) compute their
+ * cached timer frequency in __mod_init_func via 32-bit arithmetic:
+ *     (uint32_t)(1000000000u * tb.denom) / tb.numer
+ * With denom=12, 1000000000u * 12u wraps uint32_t to 3410065408u, giving 5456104 Hz instead of
+ * 19200000 Hz (3.519x fast frame_dt -> cutscene backward-frame twitch, 36s stall, 3.5x gameplay).
+ *
+ * Returning the reduced coprime approximation 52/1 (== 156/3, 52.000 ns/tick -> 19230769 Hz,
+ * -0.16%, zero uint32/int32 overflow) strictly from mach_timebase_info_trap() for matched
+ * non-platform third-party apps fixes the overflow before __mod_init_func runs without dylib
+ * injection, without touching kernel clock_timebase_info(), and without drifting system daemons
+ * or unrelated App Store apps relative to backboardd/audiomxd.
+ */
+/* ---- Pure 32-bit timebase compatibility core (Wave-59, host-testable) ---- */
+#define NX789J_TB_RAW_NUMER     625u
+#define NX789J_TB_RAW_DENOM     12u
+#define NX789J_TB_COMPAT_NUMER  52u
+#define NX789J_TB_COMPAT_DENOM  1u
+#define NX789J_TB_PROCS_MAX     256u
+#define NX789J_TB_PROCNAME_MAX  64u
+#define NX789J_TB_MODE_OFF      0
+#define NX789J_TB_MODE_LIST     1
+#define NX789J_TB_MODE_ALL_3P   2
+
+static inline bool
+nx789j_tb_is_space(char c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool
+nx789j_tb_proc_matches_list(const char *proc_name, const char *csv_list)
+{
+	const char *p;
+
+	if (proc_name == NULL || proc_name[0] == '\0' || csv_list == NULL || csv_list[0] == '\0') {
+		return false;
+	}
+	p = csv_list;
+	while (*p != '\0') {
+		const char *tok_start;
+		const char *tok_end;
+		size_t tok_len;
+
+		while (*p != '\0' && (nx789j_tb_is_space(*p) || *p == ',')) {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		tok_start = p;
+		while (*p != '\0' && *p != ',') {
+			p++;
+		}
+		tok_end = p;
+		while (tok_end > tok_start && nx789j_tb_is_space(*(tok_end - 1))) {
+			tok_end--;
+		}
+		tok_len = (size_t)(tok_end - tok_start);
+		if (tok_len == 0) {
+			continue;
+		}
+		if (tok_len == 1u && tok_start[0] == '*') {
+			return true;
+		}
+		if (strncmp(proc_name, tok_start, tok_len) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+nx789j_tb_compat_decide(uint32_t *numer, uint32_t *denom, int mode, bool is_platform,
+    const char *proc_name, const char *csv_list)
+{
+	if (numer == NULL || denom == NULL) {
+		return false;
+	}
+	if (*numer != NX789J_TB_RAW_NUMER || *denom != NX789J_TB_RAW_DENOM) {
+		return false;
+	}
+	if (is_platform) {
+		return false;
+	}
+	if (mode == NX789J_TB_MODE_OFF) {
+		return false;
+	}
+	if (mode == NX789J_TB_MODE_LIST) {
+		if (!nx789j_tb_proc_matches_list(proc_name, csv_list)) {
+			return false;
+		}
+	} else if (mode != NX789J_TB_MODE_ALL_3P) {
+		return false;
+	}
+	*numer = NX789J_TB_COMPAT_NUMER;
+	*denom = NX789J_TB_COMPAT_DENOM;
+	return true;
+}
+
+static void
+nx789j_tb_sanitize_procs(const char *in, char *out, size_t out_sz)
+{
+	size_t w = 0;
+
+	if (out == NULL || out_sz == 0) {
+		return;
+	}
+	if (in != NULL) {
+		for (size_t i = 0; in[i] != '\0' && w + 1u < out_sz; i++) {
+			unsigned char ch = (unsigned char)in[i];
+			if (ch >= 0x20u && ch <= 0x7eu) {
+				out[w++] = (char)ch;
+			}
+		}
+	}
+	out[w] = '\0';
+}
+/* ---- End pure 32-bit timebase compatibility core ---- */
+
+void nx789j_timebase_info_compat(mach_timebase_info_t info);
+
+static LCK_MTX_DECLARE(nx789j_tb_lock, &audio_lck_grp);
+static int nx789j_tb_compat_mode = NX789J_TB_MODE_LIST;
+static char nx789j_tb3_procs[NX789J_TB_PROCS_MAX] = "Resident Evil";
+static uint64_t nx789j_tb_compat_hits;
+static uint64_t nx789j_tb_compat_skips;
+static char nx789j_tb_last_proc[NX789J_TB_PROCNAME_MAX] = "none";
+
+void
+nx789j_timebase_info_compat(mach_timebase_info_t info)
+{
+	int mode;
+	char proc_name[NX789J_TB_PROCNAME_MAX];
+	bool applied;
+
+	if (info == NULL ||
+	    info->numer != NX789J_TB_RAW_NUMER ||
+	    info->denom != NX789J_TB_RAW_DENOM) {
+		return;
+	}
+	mode = __atomic_load_n(&nx789j_tb_compat_mode, __ATOMIC_RELAXED);
+	if (mode == NX789J_TB_MODE_OFF) {
+		return;
+	}
+	if (task_get_platform_binary(current_task())) {
+		return;
+	}
+	proc_selfname(proc_name, (int)sizeof(proc_name));
+	lck_mtx_lock(&nx789j_tb_lock);
+	mode = __atomic_load_n(&nx789j_tb_compat_mode, __ATOMIC_RELAXED);
+	applied = nx789j_tb_compat_decide(&info->numer, &info->denom, mode, false,
+	    proc_name, nx789j_tb3_procs);
+	if (applied) {
+		nx789j_tb_compat_hits++;
+		strlcpy(nx789j_tb_last_proc, proc_name[0] != '\0' ? proc_name : "unknown",
+		    sizeof(nx789j_tb_last_proc));
+	} else {
+		nx789j_tb_compat_skips++;
+	}
+	lck_mtx_unlock(&nx789j_tb_lock);
+}
+
+static int
+sysctl_nx789j_tb_compat(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = __atomic_load_n(&nx789j_tb_compat_mode, __ATOMIC_RELAXED);
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (kauth_cred_getuid(kauth_cred_get()) != 0) {
+		return EPERM;
+	}
+	if (val < NX789J_TB_MODE_OFF || val > NX789J_TB_MODE_ALL_3P) {
+		return EINVAL;
+	}
+	__atomic_store_n(&nx789j_tb_compat_mode, val, __ATOMIC_RELAXED);
+	return 0;
+}
+
+static int
+sysctl_nx789j_tb3_procs(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char cur[NX789J_TB_PROCS_MAX];
+	char raw[NX789J_TB_PROCS_MAX];
+	char clean[NX789J_TB_PROCS_MAX];
+	int error;
+
+	lck_mtx_lock(&nx789j_tb_lock);
+	strlcpy(cur, nx789j_tb3_procs, sizeof(cur));
+	lck_mtx_unlock(&nx789j_tb_lock);
+
+	error = SYSCTL_OUT(req, cur, strlen(cur) + 1u);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (kauth_cred_getuid(kauth_cred_get()) != 0) {
+		return EPERM;
+	}
+	if (req->newlen >= sizeof(raw)) {
+		return EINVAL;
+	}
+	bzero(raw, sizeof(raw));
+	if (req->newlen > 0) {
+		error = SYSCTL_IN(req, raw, req->newlen);
+		if (error != 0) {
+			return error;
+		}
+	}
+	nx789j_tb_sanitize_procs(raw, clean, sizeof(clean));
+	lck_mtx_lock(&nx789j_tb_lock);
+	strlcpy(nx789j_tb3_procs, clean, sizeof(nx789j_tb3_procs));
+	lck_mtx_unlock(&nx789j_tb_lock);
+	return 0;
+}
+
+static int
+sysctl_nx789j_tb_compat_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char procs[NX789J_TB_PROCS_MAX];
+	char last_proc[NX789J_TB_PROCNAME_MAX];
+	char buf[384];
+	uint64_t hits, skips;
+	int mode, len;
+
+	lck_mtx_lock(&nx789j_tb_lock);
+	hits = nx789j_tb_compat_hits;
+	skips = nx789j_tb_compat_skips;
+	strlcpy(last_proc, nx789j_tb_last_proc, sizeof(last_proc));
+	strlcpy(procs, nx789j_tb3_procs, sizeof(procs));
+	lck_mtx_unlock(&nx789j_tb_lock);
+
+	mode = __atomic_load_n(&nx789j_tb_compat_mode, __ATOMIC_RELAXED);
+	len = snprintf(buf, sizeof(buf),
+	    "mode=%d ratio=%u/%u hits=%llu skips=%llu last_proc=%s procs=%s",
+	    mode, NX789J_TB_COMPAT_NUMER, NX789J_TB_COMPAT_DENOM,
+	    (unsigned long long)hits, (unsigned long long)skips, last_proc, procs);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_tb_compat, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_tb_compat, "I",
+    "NX789J 32-bit mach_timebase_info compat mode (0=off 1=list 2=all-3p)");
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_tb3_procs, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_tb3_procs, "A",
+    "NX789J comma-separated process prefixes using 52/1 timebase compat");
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_tb_compat_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_tb_compat_stats, "A",
+    "NX789J 32-bit timebase compatibility telemetry");
