@@ -356,10 +356,13 @@ def _publishes_event_stream(val: Any, stream: str) -> bool:
     return False
 
 # Targeted 8 GiB NX789J Jetsam tuning overrides (merged non-destructively into stock V53 plist)
+# Wave-61: align App budgets with 7.75 GiB RAM (3840 soft / 4608 hard prevents foreground OOM from killing
+# SpringBoard/backboardd during multi-GB game downloads; 256 inactive soft prevents prewarmed/background hogs
+# like AlipayWallet from squatting 444-905 MiB untouched).
 JETSAM_APP_GLOBAL_UPDATES: dict[str, Any] = {
-    "ActiveSoftMemoryLimit": 4608,
-    "ActiveHardMemoryLimit": -1,
-    "InactiveSoftMemoryLimit": 1024,
+    "ActiveSoftMemoryLimit": 3840,
+    "ActiveHardMemoryLimit": 4608,
+    "InactiveSoftMemoryLimit": 256,
     "FreezerEligible": True,
     "MallocLargeCache": True,
     "ThreadLimit": 512,
@@ -491,10 +494,10 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "JetsamPriority": 100,
         "EnablePressuredExit": False,
     },
-    # MapKit.SnapshotService runs as type:daemon on iOS 26.6.2 (observed killed at 14 MiB in perf-trial1)
+    # MapKit.SnapshotService runs as type:daemon on iOS 26.6.2 (Wave-61: raise 64/48 -> 96/64 to eliminate residual kills)
     "com.apple.MapKit.SnapshotService": {
-        "ActiveSoftMemoryLimit": 64,
-        "InactiveHardMemoryLimit": 48,
+        "ActiveSoftMemoryLimit": 96,
+        "InactiveHardMemoryLimit": 64,
         "JetsamPriority": 60,
     },
     # v24 Files.app / ShareSheet / QuickLook Jetsam relief (fix fileproviderd SIGKILL -9 at 12 MiB)
@@ -594,6 +597,20 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 64,
         "InactiveHardMemoryLimit": 48,
     },
+    # Wave-61: eliminate observed high-frequency 6 MiB Daemon Global per-process Jetsam crash-loops
+    # (gamepolicyd: 102x/day at ~16.5 MiB RSS; iconservicesagent: 3x/day; promotedcontentd: 2x/day)
+    "com.apple.gamepolicyd": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.iconservices.iconservicesagent": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
+    "com.apple.promotedcontentd": {
+        "ActiveSoftMemoryLimit": 24,
+        "InactiveHardMemoryLimit": 16,
+    },
 }
 
 JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
@@ -602,17 +619,22 @@ JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveHardMemoryLimit": 64,
         "InactiveHardMemoryLimit": 48,
     },
-    # v44: eliminate 4x boot-time FitnessWidget fatal ActiveHard 60 MB Jetsam kills (live RSS ~61.4 MiB)
+    # v44 + Wave-61: eliminate residual FitnessWidget fatal ActiveHard 128 MB Jetsam kills (7x/day)
     "com.apple.widgetkit-extension": {
-        "ActiveHardMemoryLimit": 128,
-        "InactiveHardMemoryLimit": 96,
+        "ActiveHardMemoryLimit": 160,
+        "InactiveHardMemoryLimit": 128,
+    },
+    # Wave-61: eliminate third-party Chinese neural IME (e.g. WeType wxkb_plugin) 177 MB hard-cap kills (6x/day)
+    "com.apple.keyboard-service": {
+        "ActiveHardMemoryLimit": 256,
+        "InactiveHardMemoryLimit": 192,
     },
 }
 
 JETSAM_XPCSERVICE_UPDATES: dict[str, dict[str, Any]] = {
     "com.apple.MapKit.SnapshotService": {
-        "ActiveSoftMemoryLimit": 64,
-        "InactiveHardMemoryLimit": 48,
+        "ActiveSoftMemoryLimit": 96,
+        "InactiveHardMemoryLimit": 64,
         "JetsamPriority": 60,
     },
     # v24 Files.app / FileProvider XPCServices (escape 6/6 MiB XPCService Global hard cap)
@@ -1794,10 +1816,13 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
             if k not in JETSAM_SYSTEM_XPCSERVICE_UPDATES:
                 assert ver_sxpcs.get(k) == v, f"unrelated SystemXPCService {k} drifted"
 
-    # Explicit budget assertions for key targets
-    assert v4_ver["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
-    assert v4_ver["App"]["Override"]["Global"]["ActiveHardMemoryLimit"] == -1
+    # Explicit budget assertions for key targets (Wave-61: 3840/4608/256 anti-respring & background hog cap)
+    assert v4_ver["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 3840
+    assert v4_ver["App"]["Override"]["Global"]["ActiveHardMemoryLimit"] == 4608
+    assert v4_ver["App"]["Override"]["Global"]["InactiveSoftMemoryLimit"] == 256
     assert v4_ver["Daemon"]["Override"]["com.apple.SpringBoard"]["ActiveSoftMemoryLimit"] == 768
+    assert v4_ver["Daemon"]["Override"]["com.apple.gamepolicyd"]["ActiveSoftMemoryLimit"] == 48
+    assert v4_ver["Daemon"]["Override"]["com.apple.gamepolicyd"]["InactiveHardMemoryLimit"] == 32
     assert v4_ver["Daemon"]["Override"]["com.apple.lsd"]["ActiveSoftMemoryLimit"] == 64
     assert v4_ver["Daemon"]["Override"]["com.apple.linkd"]["InactiveHardMemoryLimit"] == 32
     assert v4_ver["Daemon"]["Override"]["com.apple.assetsd"]["InactiveHardMemoryLimit"] == 64

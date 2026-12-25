@@ -137,11 +137,34 @@ extern bool hakios_soc_is_sm8750(void);
 
 #define SLOTS               32                  /* this kernel's list */
 #define SLOT_PROOF          0
+#define UFSHC_WRITE_MAX_INFLIGHT 16u            /* Wave-61: cap per-write concurrency at 16/31 slots so >=15 slots stay free for UI/APFS reads */
+#define UFSHC_POLLER_SPIN_US     1000u          /* Wave-61: tight-yield up to 1 ms, then short sleep during slow NAND flush/GC */
 #define UCD_RESPONSE        512
 #define UCD_PRDT            1024
 #define PRD_MAX             (256u << 10)        /* the most one table entry describes */
 #define SLOT_BUFFER_DEFAULT (256u << 10)
 #define BLOCK               4096u               /* the logical block size of every unit here */
+
+/* Pure Wave-61 UFSHCI 4.0 & write-fairness helpers (host-testable, FP_ARITH=0). */
+static inline __attribute__((unused)) bool
+ufshc_ver_supported(uint32_t ver)
+{
+	/* JESD223 UFSHCI 2.x, 3.x, and SM8750 UFSHCI 4.0 (0x400) in legacy 32-slot UTRL mode. */
+	return ver >= 0x200u && ver <= 0x410u;
+}
+
+static inline __attribute__((unused)) uint32_t
+ufshc_write_slot_cap(uint32_t total_slots)
+{
+	if (total_slots <= 1u) {
+		return 1u;
+	}
+	uint32_t half = total_slots / 2u;
+	if (half > UFSHC_WRITE_MAX_INFLIGHT) {
+		return UFSHC_WRITE_MAX_INFLIGHT;
+	}
+	return half > 0u ? half : 1u;
+}
 
 #define TIMEOUT_MS          10000
 
@@ -808,10 +831,18 @@ hc_poller(__unused void *arg, __unused wait_result_t wr)
 		waiting = hc_waiting;
 		lck_mtx_unlock(&hc_lock);
 		hc_poller_rounds++;
-		/* until one of them is done, or another waiter comes */
-		while (((db = hc_read(UFSHC_UTRLDBR)) & waiting) == waiting && hc_waiting == waiting) {
-			hc_poller_polls++;
-			__builtin_arm_yield();
+		/* until one of them is done, or another waiter comes (tight yield <=1 ms, then 1 ms sleep for slow GC/flush) */
+		{
+			uint64_t poll_t0 = mach_absolute_time();
+			while (((db = hc_read(UFSHC_UTRLDBR)) & waiting) == waiting && hc_waiting == waiting) {
+				hc_poller_polls++;
+				if (hc_us_since(poll_t0) >= UFSHC_POLLER_SPIN_US) {
+					IOSleep(1);
+					poll_t0 = mach_absolute_time();
+				} else {
+					__builtin_arm_yield();
+				}
+			}
 		}
 		done = waiting & ~db;
 		if (done != 0) {
@@ -2362,6 +2393,9 @@ static struct hc_slot *
 hc_take(bool wait)
 {
 	struct hc_slot *s = NULL;
+
+	/* Wave-61: hold ufs_io_in_flight BEFORE ufshc_power_busy() so dark idle cannot downscale before ++hc_in_flight. */
+	os_atomic_inc(&ufs_io_in_flight, acq_rel);
 	uint64_t t0 = ufshc_power_busy();
 
 	lck_mtx_lock(&hc_lock);
@@ -2389,6 +2423,12 @@ hc_take(bool wait)
 		hc_flight_hist[f <= 1 ? 0 : f <= 2 ? 1 : f <= 4 ? 2 : f <= 8 ? 3 : f <= 16 ? 4 : 5]++;
 	}
 	lck_mtx_unlock(&hc_lock);
+	if (s == NULL) {
+		if (os_atomic_dec(&ufs_io_in_flight, acq_rel) == 0 &&
+		    os_atomic_load(&hc_in_flight, acquire) == 0) {
+			ufshc_power_maybe_schedule_idle();
+		}
+	}
 	return s;
 }
 
@@ -2404,7 +2444,7 @@ hc_give(struct hc_slot *s)
 		wakeup(&hc_free);
 	}
 	lck_mtx_unlock(&hc_lock);
-	if (rem == 0) {
+	if (os_atomic_dec(&ufs_io_in_flight, acq_rel) == 0 && rem == 0) {
 		ufshc_power_maybe_schedule_idle();
 	}
 }
@@ -2520,6 +2560,7 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 		uint32_t lba, blocks;
 	} q[SLOTS];
 	uint32_t head = 0, tail = 0, per = hc_slot_buffer / BLOCK;
+	uint32_t wcap = ufshc_write_slot_cap(SLOTS - 1u);
 	uint64_t first_lba, total_blocks, wfirst, wend;
 	int error = 0;
 
@@ -2542,7 +2583,7 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 		per = 0xffffu;                  /* WRITE(10) 16-bit transfer length limit */
 	}
 	while ((len > 0 && error == 0) || head != tail) {
-		while (len > 0 && error == 0 && tail - head < SLOTS) {
+		while (len > 0 && error == 0 && tail - head < wcap) {
 			uint64_t lba = offset / BLOCK;
 			uint64_t blocks = len / BLOCK;
 			struct hc_slot *s = hc_take(head == tail);
@@ -3074,8 +3115,8 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		no = "no device present or the transfer list not ready";
 	} else if ((rsr & 1) == 0) {
 		no = "the transfer list is not running";
-	} else if (ver < 0x200 || ver >= 0x400) {
-		no = "a controller version other than 2.x or 3.x";
+	} else if (!ufshc_ver_supported(ver)) {
+		no = "a controller version other than 2.x, 3.x, or 4.0";
 	} else if (CAP_NUTRS(cap) < SLOTS) {
 		no = "fewer than 32 slots";
 	} else if ((cap & CAP_64AS) == 0) {
@@ -3090,10 +3131,10 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		no = "UEFI's transfer list is in memory this kernel manages";
 	}
 	if (no == NULL) {
-		/* UEFI's list and command descriptor (the page they are in), not cached here, only read */
+		/* UEFI/loader's list and command descriptor (cover +0x2000 across any page offset), uncached, read-only */
 		hc_uefi_map_pa = uefi_pa & ~(uint64_t)PAGE_MASK;
-		hc_uefi_map_size = PAGE_SIZE;
-		hc_uefi_map_va = ml_io_map_unmappable((vm_offset_t)hc_uefi_map_pa, PAGE_SIZE, VM_WIMG_WCOMB);
+		hc_uefi_map_size = round_page((uefi_pa & (uint64_t)PAGE_MASK) + 0x2000ULL);
+		hc_uefi_map_va = ml_io_map_unmappable((vm_offset_t)hc_uefi_map_pa, (vm_size_t)hc_uefi_map_size, VM_WIMG_WCOMB);
 		hc_uefi_list = (volatile uint32_t *)(hc_uefi_map_va + (uefi_pa - hc_uefi_map_pa));
 		hc_say("ufs: native: UEFI's slot 0: %08x %08x %08x %08x %08x %08x %08x %08x\n", hc_uefi_list[0], hc_uefi_list[1],
 		    hc_uefi_list[2], hc_uefi_list[3], hc_uefi_list[4], hc_uefi_list[5], hc_uefi_list[6], hc_uefi_list[7]);

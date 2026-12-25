@@ -1317,7 +1317,15 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		if (!ufs_var_ready) {
 			return ENXIO;
 		}
-		max_io = ufs_native_on ? (uint64_t)ufshc_slot_buffer_bytes() : (uint64_t)ufs_buffer_size;
+		/* Wave-61: expose 1 MiB UPL width in native 31-slot mode so cluster_write/read spans 4 parallel 256 KiB slots. */
+		if (ufs_native_on) {
+			max_io = (uint64_t)ufshc_slot_buffer_bytes() * 4ULL;
+			if (max_io > (1ULL << 20)) {
+				max_io = (1ULL << 20);
+			}
+		} else {
+			max_io = (uint64_t)ufs_buffer_size;
+		}
 		if (max_io < 4096ULL) {
 			max_io = 4096ULL;
 		}
@@ -1401,9 +1409,11 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	case DKIOCISSOLIDSTATE:
 		*(uint32_t *)data = 1;
 		return 0;
-	case DKIOCGETMAXBLOCKCOUNTREAD:
-		*(uint64_t *)data = ufs_buffer_size / ufs_bsize[part];
+	case DKIOCGETMAXBLOCKCOUNTREAD: {
+		uint64_t rmax = ufs_native_on ? (1ULL << 20) : (uint64_t)ufs_buffer_size;
+		*(uint64_t *)data = rmax / ufs_bsize[part];
 		return 0;
+	}
 	case DKIOCUNMAP: {
 		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_UNMAP, 0, 0, "ufs_ioctl");
 		return gate_err != 0 ? gate_err : ENOTTY;
@@ -1452,10 +1462,10 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 		return ENXIO;
 	}
 	if (part == UFS_VAR_MINOR) {
-		if (!ufs_var_ready) {
+		if (!ufs_var_ready || ufs_var_bytes == 0) {
 			return ENXIO;
 		}
-		size = UFS_NX_VAR_BYTES;
+		size = ufs_var_bytes;
 	} else if (part < ufs_parts) {
 		size = ufs_part_bytes(part);
 	} else {

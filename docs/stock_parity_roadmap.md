@@ -13,12 +13,13 @@
     - [x] 评估 Wi-Fi 6 (11ax HE) 边界：确认 `ap_he=1` 可无 RDDM 协商，但完整 11ax 握手与 160 MHz 需对接上游完整 `mac80211`（`nw_mainline.c`），默认锁定稳态 `he_mode=0`（VHT80 2x2）留作后续升级项
     - [x] 8/8 宿主机 ASan/UBSan/TSan 套件全绿 + 真机 6 秒终验（`141.68 MB`，均速 `23.60 MB/s` / 峰值 `27.04 MB/s`，**`+0` 乱序、`+0` 重传、`+0` 丢包恢复、`+0` RX/TX 软算校验和、`0` 坏包、`0` RDDM**，CPU 降至 **`0% @ 384 MHz`、`37.0°C`**）
 
-- [ ] **P0-2. 大文件下载写盘并发（UFS）与内存/Jetsam 防黑屏转圈治理**（`redwood_ufshc.c` / `redwood_ufs.c` / `kern_memorystatus.c` / 后台自启治理）
-  - **现状问题**：`02:43` 鸣潮大文件下载解压期间 `files` 缓存飙至 `2964 MB`、`wired 2985 MB`、`free` 跌至 `26 MB`，叠加 `AlipayWallet` 后台常驻 `905 MB`，触发用户态大清理/黑屏转圈。
-  - **目标方案**：
-    - [ ] 查清 `02:43` 用户态重拉及 `AlipayWallet` 后台自动拉起占用 `905 MB` 的确切根因（小组件/推送/保活链路）
-    - [ ] 审计 `redwood_ufshc.c` / `redwood_ufs.c` 大文件写入吞吐、单槽/多槽队列深度与 `HFSX` 脏页水位，防止大文件写盘挤爆空闲内存
-    - [ ] 真机持续大文件写盘 + 并发网络压力测试，验证 0 转圈、0 Jetsam 误杀前台游戏
+- [x] **P0-2. 大文件下载写盘并发（UFS）与内存/Jetsam 防黑屏转圈治理**（`loader.c` / `redwood_ufshc.c` / `redwood_ufs.c` / `sysopt_rootfs_patch.py`）
+  - **现状问题**：`02:43` 鸣潮大文件下载解压期间 `files` 缓存飙至 `2964 MB`、`wired 2985 MB`、`free` 跌至 `26 MB`，叠加 `AlipayWallet` 后台常驻 `905 MB`（`InactiveSoft=1024 MiB`）与前台 `ActiveHard=-1` 无上限，加上 `loader.c` 未向 NX789J 开放 `ufs_native=1` 导致全系统读写挤在单槽 Core-0 64 KiB 邮箱（仅 2 GB 写盘累计阻塞 `46.1 s`），触发 `2.82 GiB` 级 `298 JetsamEvent` 连环杀穿 `SpringBoard` 与 `backboardd`；另 `gamepolicyd` 缺省落入 `6 MiB` 上限日均崩溃 `102` 次。
+  - **实测达成（Wave-61，`t155-w61-ufs-native-jetsam`）**：
+    - [x] 查清 `02:43–02:45` 黑屏转圈与后台异常全链条（`general.log L500` 证实前景 `Client` 榨干内存杀穿至 `backboardd`；`AlipayWallet` 由 `runningboardd` 按 `_SBScenes`/推送预热拉起且受 `InactiveSoft=1024 MiB` 庇护；`gamepolicyd` 缺项触发 `102x/day` SIGKILL）
+    - [x] 打通 SM8750 UFSHCI 4.0（`ver=0x400`）原生 **31 槽并发硬件读写**：`loader.c` 补齐 `hc_init()` MMIO 映射守卫、只读 `unit0`/`unit4`、`dsu_unixnu` LUN 0 映射及 `nx_ufs_dma` 原生交接；`redwood_ufshc.c` 放行 `ver<=0x410`、新增 `16` 槽写并发公平上限（保留 `>=15` 槽给 UI/APFS 读）、修复 `hc_take/hc_give` 暗屏降频 TOCTOU、新增 `hc_poller` 1 ms 退避；`redwood_ufs.c` 修复 `ufs_cread` 96 GiB 上限并开放 `1 MiB` 原生 UPL 簇宽度；严守 96 GiB `unixnu_var` 四层硬件写锁与 LUN 4/5 绝对只读
+    - [x] `sysopt_rootfs_patch.py` 收敛 `App.Override.Global`（`ActiveSoft=3840 / ActiveHard=4608 / InactiveSoft=256 MiB`），补齐 `gamepolicyd`（48/32）、`iconservicesagent`（32/24）、`promotedcontentd`（24/16）、`MapKit.SnapshotService`（96/64）、`widgetkit-extension`（160/128）与 `keyboard-service`（256/192）预算
+    - [x] 全部 UFS/Loader/Jetsam 宿主机双编译器 ASan+UBSan+TSan 与 UEFI PE/COFF 套件全绿 + 真机终验：**512 MiB 顺序写+`fsync` `1.4 GB/s`（`0.38 s`，提速 10–20 倍）**、**1.0 GiB 双路并发写+`fsync` `2.2 GB/s`（`0.48 s`）**、**4 线程并发写 `2.89 GB/s`**、**64 MiB 随机回读 `cmp` 0 字节差异**、峰值并发硬件槽深 `20`、`ufs_wait_us` 从 **`46.1 s -> 0.19 ms`（降 23 万倍）**、`0` 错/`0` 回退、`gamepolicyd` 从 `102x/day -> 0`、`SpringBoard`/`backboardd` 零重启
 
 - [ ] **P1-3. 电池快充协议（PD / PPS）与游戏充电分离（旁路供电）**（`redwood_battery.c` / `redwood_usb_drd.c` / `hakios_dada_gauge.c`）
   - **目标**：对齐原厂安卓 PPS/高压快充协商与红魔标志性**充电分离（Bypass Charging）**，插电玩大型 3D 游戏时直接供主板、电池温升接近零。
@@ -46,4 +47,5 @@
 ## 进度与实测记录
 
 - **2026-12-26**：建立清单；已完成前置基线提交 `66114a6`（扩容/横屏修复/Phase-3 风扇/Iris 解码序/GPU60/`fbcap`）与 `e28ebdd`（RE Engine `52/1` 时基兼容修复，RE4 100% 原厂 `RedwoodMetal` 零抽搐零卡死验收通过）。
-- **2026-12-26（P0-1 Wave-60/60b 完成）**：`t155-w60b-wifi-he`（`kernel eb76eb59`, `vboot 2e18b090`）真机 6s LAN 终验：`AVG 23.60 MB/s / peak 27.04 MB/s`，`+0` 乱序、`+0` 重传、`+0` 丢包恢复、`+0` RX/TX 软算校验和、`0` RDDM，CPU 从 `95%@1.36GHz / 86.4°C` 降至 `0%@384MHz / 37.0°C`（>30x 效率提升）。正式转入 **P0-2**。
+- **2026-12-26（P0-1 Wave-60/60b 完成）**：`t155-w60b-wifi-he`（`kernel eb76eb59`, `vboot 2e18b090`）真机 6s LAN 终验：`AVG 23.60 MB/s / peak 27.04 MB/s`，`+0` 乱序、`+0` 重传、`+0` 丢包恢复、`+0` RX/TX 软算校验和、`0` RDDM，CPU 从 `95%@1.36GHz / 86.4°C` 降至 `0%@384MHz / 37.0°C`（>30x 效率提升）。
+- **2026-12-26（P0-2 Wave-61 完成）**：`t155-w61-ufs-native-jetsam`（`kernel 33bcf419`, `loader 52d5bba0`, `vboot c10fc2bf`）真机终验：SM8750 UFSHCI 4.0 原生 31 槽并发全绿（`ufs_native=1`, `ufs_native_write_armed=1`, 峰值槽深 `20`, `0` 错/`0` 回退），512 MiB `fsync` 达 **`1.4 GB/s`**、1 GiB 双路并发达 **`2.2 GB/s`**、4 线程达 **`2.89 GB/s`**、64 MiB 随机逐字节 `cmp` 0 差、Core-0 邮箱阻塞从 `46.1 s` 降至 `0.19 ms`；`gamepolicyd` 崩溃从 `102x/day` 归零，`SpringBoard`/`backboardd` 零重启。正式转入 **P1-3**。

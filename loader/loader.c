@@ -2766,6 +2766,9 @@ hc_print_state(const char *when)
  * is waited for (1 s), cleared if it does not finish (UTRLCLR: every slot of that list is the
  * kernel's), the list stopped, UEFI's address written back, the list started, all read back.
  */
+static int nx_ensure_mmio_mapped(uint64_t base, uint64_t size);
+static int nx_pa_is_mapped(uint64_t pa);
+
 static void
 hc_take_back(const char *when)
 {
@@ -2773,6 +2776,9 @@ hc_take_back(const char *when)
 	uint64_t t;
 
 	if (!hc_known) {
+		return;
+	}
+	if (PLAT == &platform_nx789j && !nx_pa_is_mapped(HC_PA)) {
 		return;
 	}
 	lo = hc_rd(HC_UTRLBA);
@@ -2837,6 +2843,10 @@ hc_init(void)
 	uint32_t lo, hi, area = (uint32_t)(uintptr_t)hc_area;
 
 	if (!hc_requested) {
+		return 0;
+	}
+	if (PLAT == &platform_nx789j && !nx_ensure_mmio_mapped(HC_PA, 0x4000ULL)) {
+		print("ufs: nx789j: hc_init skipped (UFSHC MMIO unmapped)\n");
 		return 0;
 	}
 	lo = hc_rd(HC_UTRLBA);
@@ -2965,13 +2975,13 @@ _Static_assert(kDataMax <= 262144U && (kDataMax & 4095U) == 0, "UFS single-PRD m
 #define NX_UFS_STREAM_ID     0x60U
 #define NX_UFS_FATAL_STATUS  0x71880U
 
-static uint8_t nx_ufs_dma[kDmaBytes] __attribute__((aligned(4096)));
+static uint8_t nx_ufs_dma[kDmaBytes] __attribute__((aligned(8192)));
 static int nx_ufshc_saved, nx_ufshc_active, nx_ufshc_ready, nx_ufshc_poisoned, nx_ufshc_parts_ready;
 static uint32_t nx_fw_utrlba, nx_fw_utrlbau, nx_fw_utrlrsr;
 static uint64_t nx_meta_start_lba, nx_data_start_lba;
-static efi_block_media nx_meta_media, nx_data_media, nx_lun5_media;
-static efi_block_io nx_meta_bio, nx_data_bio, nx_lun5_bio;
-static int nx_lun5_ready;
+static efi_block_media nx_meta_media, nx_data_media, nx_lun0_media, nx_lun4_media, nx_lun5_media;
+static efi_block_io nx_meta_bio, nx_data_bio, nx_lun0_bio, nx_lun4_bio, nx_lun5_bio;
+static int nx_lun0_ready, nx_lun4_ready, nx_lun5_ready;
 #define NX_MAX_RO_PARTS 16U
 struct nx_ro_part {
 	char name[24];
@@ -3895,6 +3905,12 @@ nx_bio_read_blocks(efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_t
 		start_lba = nx_meta_start_lba;
 	} else if (self == &nx_data_bio) {
 		start_lba = nx_data_start_lba;
+	} else if (self == &nx_lun0_bio) {
+		lun = 0U;
+		start_lba = 0ULL;
+	} else if (self == &nx_lun4_bio) {
+		lun = 4U;
+		start_lba = 0ULL;
 	} else if (self == &nx_lun5_bio) {
 		lun = 5U;
 		start_lba = 0ULL;
@@ -4073,7 +4089,10 @@ nx_ufshc_restore(const char *when)
 	nx_ufshc_active = 0;
 	nx_ufshc_ready = 0;
 	nx_ufshc_parts_ready = 0;
+	nx_lun0_ready = 0;
+	nx_lun4_ready = 0;
 	nx_lun5_ready = 0;
+	hc_known = 0;
 	nx_unixnu_gpt_count = 0;
 	nx_unixnu_var_gpt_count = 0;
 	nx_lun0_userdata_last = 0;
@@ -4104,6 +4123,8 @@ nx_ufshc_init(void)
 	nx_ufshc_poisoned = 0;
 	nx_ufshc_ready = 0;
 	nx_ufshc_parts_ready = 0;
+	nx_lun0_ready = 0;
+	nx_lun4_ready = 0;
 	nx_lun5_ready = 0;
 	nx_unixnu_gpt_count = 0;
 	nx_unixnu_var_gpt_count = 0;
@@ -4453,6 +4474,22 @@ nx_ufshc_init(void)
 	}
 	nx_lun0_userdata_last = data_last;
 	nx_lun0_last_usable = last_usable;
+	/* Expose strictly read-only whole LUN 0 ("unit0") for kernel native UFSHCI GPT verification. */
+	memset(&nx_lun0_media, 0, sizeof(nx_lun0_media));
+	nx_lun0_media.media_id = 100U;
+	nx_lun0_media.present = 1U;
+	nx_lun0_media.logical = 0U;
+	nx_lun0_media.read_only = 1U;
+	nx_lun0_media.block_size = 4096U;
+	nx_lun0_media.io_align = 4096U;
+	nx_lun0_media.last_block = backup_lba;
+	memset(&nx_lun0_bio, 0, sizeof(nx_lun0_bio));
+	nx_lun0_bio.revision = 0x00010000ULL;
+	nx_lun0_bio.media = &nx_lun0_media;
+	nx_lun0_bio.read_blocks = nx_bio_read_blocks;
+	nx_lun0_bio.write_blocks = NULL;
+	nx_lun0_bio.flush_blocks = NULL;
+	nx_lun0_ready = 1;
 	/* Also expose read-only firmware partitions on LUN 4 (modem_a/b, bluetooth_a/b, dsp_a/b) */
 	{
 		static const char *const want_lun4[] = {
@@ -4472,6 +4509,7 @@ nx_ufshc_init(void)
 		if (lun4_ok && nx_ufshc_read4k(4U, 1ULL, 1U, ufs_buffer) &&
 		    nx_le32(ufs_buffer) == 0x20494645U && nx_le32(ufs_buffer + 4) == 0x54524150U &&
 		    nx_le32(ufs_buffer + 84) == 128U) {
+			uint64_t l4_bak = nx_le64(ufs_buffer + 32);
 			uint64_t l4_first = nx_le64(ufs_buffer + 40);
 			uint64_t l4_last = nx_le64(ufs_buffer + 48);
 			uint64_t l4_elba = nx_le64(ufs_buffer + 72);
@@ -4482,6 +4520,23 @@ nx_ufshc_init(void)
 			if (l4_elba >= 2ULL && l4_ecnt > 0 && l4_ecnt <= 256U && l4_eblk <= kDataMax / 4096U &&
 			    nx_ufshc_read4k(4U, l4_elba, l4_eblk, ufs_buffer) &&
 			    nx_gpt_crc32(ufs_buffer, (size_t)l4_ecnt * 128U, 0) == l4_ecrc) {
+				if (l4_bak > 1ULL && l4_bak <= 0xffffffffULL) {
+					memset(&nx_lun4_media, 0, sizeof(nx_lun4_media));
+					nx_lun4_media.media_id = 104U;
+					nx_lun4_media.present = 1U;
+					nx_lun4_media.logical = 0U;
+					nx_lun4_media.read_only = 1U;
+					nx_lun4_media.block_size = 4096U;
+					nx_lun4_media.io_align = 4096U;
+					nx_lun4_media.last_block = l4_bak;
+					memset(&nx_lun4_bio, 0, sizeof(nx_lun4_bio));
+					nx_lun4_bio.revision = 0x00010000ULL;
+					nx_lun4_bio.media = &nx_lun4_media;
+					nx_lun4_bio.read_blocks = nx_bio_read_blocks;
+					nx_lun4_bio.write_blocks = NULL;
+					nx_lun4_bio.flush_blocks = NULL;
+					nx_lun4_ready = 1;
+				}
 				for (unsigned w = 0; w < sizeof(want_lun4) / sizeof(want_lun4[0]); w++) {
 					for (uint32_t i = 0; i < l4_ecnt && nx_ro_part_count < NX_MAX_RO_PARTS; i++) {
 						const uint8_t *e = ufs_buffer + i * 128U;
@@ -5005,7 +5060,7 @@ block_start(void)
 			bp->block_size = 4096U;
 			bp->blocks = rp->media.last_block + 1ULL;
 			bp->start_lba = rp->start_lba;
-			bp->unit = 0xffff;
+			bp->unit = (rp->lun < 8U) ? (uint16_t)rp->lun : 0xffffU;
 			bp->lun = rp->lun;
 			block_part_tguid[block_shared.parts] = rp->type_guid;
 			block_part_uguid[block_shared.parts] = rp->unique_guid;
@@ -5116,6 +5171,34 @@ block_start(void)
 			}
 			block_bios[block_shared.parts++] = &rp->bio;
 		}
+		if (nx_lun0_ready && block_shared.parts < BLOCK_MAX_PARTS) {
+			struct loader_block_part *bp = &block_shared.part[block_shared.parts];
+
+			memset(bp, 0, sizeof(*bp));
+			bp->name[0] = 'u', bp->name[1] = 'n', bp->name[2] = 'i', bp->name[3] = 't', bp->name[4] = '0';
+			bp->block_size = 4096U;
+			bp->blocks = nx_lun0_media.last_block + 1ULL;
+			bp->start_lba = 0ULL;
+			bp->unit = 0U;
+			bp->lun = 0U;
+			bp->flags = BLOCK_PART_UNIT;
+			block_bios[block_shared.parts++] = &nx_lun0_bio;
+			nunits++;
+		}
+		if (nx_lun4_ready && block_shared.parts < BLOCK_MAX_PARTS) {
+			struct loader_block_part *bp = &block_shared.part[block_shared.parts];
+
+			memset(bp, 0, sizeof(*bp));
+			bp->name[0] = 'u', bp->name[1] = 'n', bp->name[2] = 'i', bp->name[3] = 't', bp->name[4] = '4';
+			bp->block_size = 4096U;
+			bp->blocks = nx_lun4_media.last_block + 1ULL;
+			bp->start_lba = 0ULL;
+			bp->unit = 4U;
+			bp->lun = 4U;
+			bp->flags = BLOCK_PART_UNIT;
+			block_bios[block_shared.parts++] = &nx_lun4_bio;
+			nunits++;
+		}
 		if (nx_lun5_ready && block_shared.parts < BLOCK_MAX_PARTS) {
 			struct loader_block_part *bp = &block_shared.part[block_shared.parts];
 
@@ -5149,6 +5232,18 @@ block_start(void)
 			bp->blocks = dsu_bytes / 4096;
 			bp->unit = 0xffff;
 			bp->lun = 0xff;
+			if (dsu_is_unixnu && dsu_extents == 1U && dsu_extent[0].sector == 0ULL) {
+				for (uint32_t ux_i = 0; ux_i < block_shared.parts; ux_i++) {
+					if ((block_shared.part[ux_i].flags & BLOCK_PART_UNIT) == 0 &&
+					    str_eq(block_shared.part[ux_i].name, "unixnu") &&
+					    block_shared.part[ux_i].lun == 0U) {
+						bp->unit = 0U;
+						bp->lun = 0U;
+						bp->start_lba = block_shared.part[ux_i].start_lba;
+						break;
+					}
+				}
+			}
 			bp->flags = BLOCK_PART_DSU;
 			block_dsu_part = (int)block_shared.parts;
 			block_bios[block_shared.parts++] = data;
@@ -5158,8 +5253,28 @@ block_start(void)
 			log_len = saved;        /* (no DSU image: nothing to say about it) */
 		}
 	}
-	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
-	if (!nx_ufshc_active && hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
+	/*
+	 * Wave-61: on NX789J (nx_ufshc_active), loader.c owns the active SMMU-bypassed UFSHCI list
+	 * (nx_ufs_dma). When ufs_native=1 is requested, prime slot 0 with a clean LUN 0 READ(10) and
+	 * record nx_ufs_dma as hc_uefi_lo/hi so XNU can safely hand in/out its 31-slot concurrent list
+	 * and hc_take_back() always returns control to nx_ufs_dma before nx_ufshc_restore().
+	 */
+	if (nx_ufshc_active && nx_ufshc_ready && hc_requested &&
+	    nx_hc_rd(HC_UTRLDBR) == 0 && (nx_hc_rd(HC_HCE) & 1U) != 0U) {
+		uint64_t dma_pa = (uint64_t)(uintptr_t)nx_ufs_dma;
+
+		if (nx_ufshc_read4k(0U, 1ULL, 1U, ufs_buffer)) {
+			clean_dcache(dma_pa, dma_pa + kUcdOffset + 64U);
+			hc_uefi_lo = (uint32_t)dma_pa;
+			hc_uefi_hi = (uint32_t)(dma_pa >> 32);
+			hc_known = 1;
+			print("ufs: nx789j: loader transfer list at %x:%x primed for native XNU handoff\n",
+			    (uint64_t)hc_uefi_hi, (uint64_t)hc_uefi_lo);
+		}
+	}
+	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI/loader keeps it */
+	if ((!nx_ufshc_active || nx_ufshc_ready) && hc_known && hc_list_is_uefis() &&
+	    hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
 		memset(hc_area, 0, sizeof(hc_area));
 		flush_dcache((uint64_t)(uintptr_t)hc_area, (uint64_t)(uintptr_t)hc_area + sizeof(hc_area));
 		block_shared.native.hc_pa = HC_PA;
