@@ -70,7 +70,126 @@ redwood_net_rx_align_pad(size_t maxlen, size_t length)
 {
 	return maxlen >= length + 2u ? 2u : 0u;
 }
+
+/*
+ * Wave-60 pure RX hardware checksum classifier (host-testable, FP_ARITH=0):
+ * Translates ath12k CHECKSUM_UNNECESSARY (ip_csum_fail==0 && l4_csum_fail==0) into
+ * XNU mbuf_set_csum_performed() flags strictly for non-fragmented IPv4 (IHL=20) and
+ * extension-free IPv6 TCP/UDP frames. Non-TCP/UDP, IP fragments, IPv4 options, IPv6
+ * extension headers, truncated frames, and UDPv4/v6 uh_sum==0 stay software-checked.
+ */
+#define REDWOOD_CSUM_DID_IP      0x0100u
+#define REDWOOD_CSUM_IP_GOOD     0x0200u
+#define REDWOOD_CSUM_DID_DATA    0x0400u
+#define REDWOOD_CSUM_PSEUDO_HDR  0x0800u
+
+static inline bool
+redwood_net_classify_rx_csum(const uint8_t *eth, size_t len, bool hw_csum_ok,
+    bool offload_en, uint32_t *flags_out, uint32_t *val_out)
+{
+	uint16_t etype;
+
+	if (flags_out != NULL) {
+		*flags_out = 0u;
+	}
+	if (val_out != NULL) {
+		*val_out = 0u;
+	}
+	if (!hw_csum_ok || !offload_en || eth == NULL || len < 14u) {
+		return false;
+	}
+	etype = (uint16_t)((uint16_t)eth[12] << 8 | eth[13]);
+	if (etype == 0x0800u) {
+		if (len < 14u + 20u) {
+			return false;
+		}
+		const uint8_t *ip = eth + 14u;
+		uint8_t ver = ip[0] >> 4;
+		size_t ihl = (size_t)(ip[0] & 0x0fu) * 4u;
+		uint16_t ip_len = (uint16_t)((uint16_t)ip[2] << 8 | ip[3]);
+		bool is_frag = ((ip[6] & 0x3fu) != 0u) || (ip[7] != 0u);
+		uint8_t proto = ip[9];
+
+		if (ver != 4u || ihl != 20u || is_frag || ip_len < 20u || (size_t)ip_len > len - 14u) {
+			return false;
+		}
+		if (proto == 6u && ip_len >= 40u) {
+			if (flags_out != NULL) {
+				*flags_out = REDWOOD_CSUM_DID_IP | REDWOOD_CSUM_IP_GOOD |
+				    REDWOOD_CSUM_DID_DATA | REDWOOD_CSUM_PSEUDO_HDR;
+			}
+			if (val_out != NULL) {
+				*val_out = 0xffffu;
+			}
+			return true;
+		}
+		if (proto == 17u && ip_len >= 28u) {
+			const uint8_t *udp = ip + 20u;
+			uint16_t uh_sum = (uint16_t)((uint16_t)udp[6] << 8 | udp[7]);
+
+			if (uh_sum != 0u) {
+				if (flags_out != NULL) {
+					*flags_out = REDWOOD_CSUM_DID_IP | REDWOOD_CSUM_IP_GOOD |
+					    REDWOOD_CSUM_DID_DATA | REDWOOD_CSUM_PSEUDO_HDR;
+				}
+				if (val_out != NULL) {
+					*val_out = 0xffffu;
+				}
+				return true;
+			}
+		}
+		if (flags_out != NULL) {
+			*flags_out = REDWOOD_CSUM_DID_IP | REDWOOD_CSUM_IP_GOOD;
+		}
+		return true;
+	}
+	if (etype == 0x86ddu) {
+		if (len < 14u + 40u) {
+			return false;
+		}
+		const uint8_t *ip6 = eth + 14u;
+		uint8_t ver = ip6[0] >> 4;
+		uint16_t plen = (uint16_t)((uint16_t)ip6[4] << 8 | ip6[5]);
+		uint8_t nh = ip6[6];
+
+		if (ver != 6u || (size_t)plen > len - (14u + 40u)) {
+			return false;
+		}
+		if (nh == 6u && plen >= 20u) {
+			if (flags_out != NULL) {
+				*flags_out = REDWOOD_CSUM_DID_DATA | REDWOOD_CSUM_PSEUDO_HDR;
+			}
+			if (val_out != NULL) {
+				*val_out = 0xffffu;
+			}
+			return true;
+		}
+		if (nh == 17u && plen >= 8u) {
+			const uint8_t *udp = ip6 + 40u;
+			uint16_t uh_sum = (uint16_t)((uint16_t)udp[6] << 8 | udp[7]);
+
+			if (uh_sum != 0u) {
+				if (flags_out != NULL) {
+					*flags_out = REDWOOD_CSUM_DID_DATA | REDWOOD_CSUM_PSEUDO_HDR;
+				}
+				if (val_out != NULL) {
+					*val_out = 0xffffu;
+				}
+				return true;
+			}
+		}
+		return false;
+	}
+	return false;
+}
 /* ---- End redwood_net console noise filter ---- */
+
+#if !defined(_STUB_KPI_MBUF_NET_H_) && !defined(_V17_FULL_MBUF_H_)
+_Static_assert(REDWOOD_CSUM_DID_IP == (uint32_t)MBUF_CSUM_DID_IP, "MBUF_CSUM_DID_IP mismatch");
+_Static_assert(REDWOOD_CSUM_IP_GOOD == (uint32_t)MBUF_CSUM_IP_GOOD, "MBUF_CSUM_IP_GOOD mismatch");
+_Static_assert(REDWOOD_CSUM_DID_DATA == (uint32_t)MBUF_CSUM_DID_DATA, "MBUF_CSUM_DID_DATA mismatch");
+_Static_assert(REDWOOD_CSUM_PSEUDO_HDR == (uint32_t)MBUF_CSUM_PSEUDO_HDR, "MBUF_CSUM_PSEUDO_HDR mismatch");
+#endif
 
 static LCK_GRP_DECLARE(net_lck_grp, "redwood-net");
 static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
@@ -82,6 +201,55 @@ static ifnet_t net_ifp;
 static mbuf_t net_rx_batch_head, net_rx_batch_tail;
 static uint32_t net_rx_batch_pkts, net_rx_batch_bytes;
 #define REDWOOD_NET_RX_BATCH_MAX 64u
+/* Wave-60b runtime HW checksum offload mode: 0=off, 1=RX HW csum, 2=RX+TX HW csum (default, live-verified 0 bad csum). */
+static volatile uint32_t net_csum_offload_mode = 2u;
+static uint64_t net_rx_csum_hw_ok, net_rx_csum_sw_fb, net_tx_csum_hw_req;
+
+static uint32_t
+net_tx_offload_mask(uint32_t mode)
+{
+#if !defined(_STUB_KPI_MBUF_NET_H_) && !defined(_V17_FULL_MBUF_H_)
+	if (mode >= 2u && net_link != NULL && net_link->wireless) {
+		return IFNET_CSUM_IP | IFNET_CSUM_TCP | IFNET_CSUM_UDP |
+		    IFNET_CSUM_TCPIPV6 | IFNET_CSUM_UDPIPV6;
+	}
+#else
+	(void)mode;
+#endif
+	return 0u;
+}
+
+void
+redwood_net_set_csum_offload(uint32_t mode)
+{
+	if (mode > 2u) {
+		mode = 2u;
+	}
+	__atomic_store_n(&net_csum_offload_mode, mode, __ATOMIC_RELEASE);
+	if (net_ifp != NULL) {
+		ifnet_set_offload(net_ifp, net_tx_offload_mask(mode));
+	}
+}
+
+uint32_t
+redwood_net_get_csum_offload(void)
+{
+	return __atomic_load_n(&net_csum_offload_mode, __ATOMIC_ACQUIRE);
+}
+
+void
+redwood_net_get_csum_stats(uint64_t *rx_hw_ok, uint64_t *rx_sw_fb, uint64_t *tx_hw_req)
+{
+	if (rx_hw_ok != NULL) {
+		*rx_hw_ok = __atomic_load_n(&net_rx_csum_hw_ok, __ATOMIC_RELAXED);
+	}
+	if (rx_sw_fb != NULL) {
+		*rx_sw_fb = __atomic_load_n(&net_rx_csum_sw_fb, __ATOMIC_RELAXED);
+	}
+	if (tx_hw_req != NULL) {
+		*tx_hw_req = __atomic_load_n(&net_tx_csum_hw_req, __ATOMIC_RELAXED);
+	}
+}
 
 /* What has gone through: said once a minute while anything moves. */
 static struct {
@@ -172,6 +340,13 @@ net_output(ifnet_t ifp, mbuf_t packet)
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		trace_packet(packet, length);
 		if (net_link->wireless) {
+#if !defined(_STUB_KPI_MBUF_NET_H_) && !defined(_V17_FULL_MBUF_H_)
+			mbuf_csum_request_flags_t csum_req = 0;
+			if (__atomic_load_n(&net_csum_offload_mode, __ATOMIC_RELAXED) >= 2u &&
+			    mbuf_get_csum_requested(packet, &csum_req, NULL) == 0 && csum_req != 0) {
+				__atomic_fetch_add(&net_tx_csum_hw_req, 1ULL, __ATOMIC_RELAXED);
+			}
+#endif
 			/* Wave-17: wireless link_transmit() is thread-safe & lock-free on single-mbuf TX;
 			 * bypass net_tx_lock so TX backpressure yields never head-of-line block TCP ACKs/DNS/EAPOL. */
 			sent = net_link->transmit(packet, length);
@@ -195,11 +370,13 @@ net_output(ifnet_t ifp, mbuf_t packet)
 
 /* Build an Ethernet RX mbuf ready for ifnet_input(). */
 static mbuf_t
-net_build_rx_mbuf(const uint8_t *frame, size_t length)
+net_build_rx_mbuf(const uint8_t *frame, size_t length, bool hw_csum_ok)
 {
 	unsigned int chunks = 1;
 	mbuf_t packet = NULL;
 	char *header;
+	uint32_t csum_flags = 0u, csum_val = 0u;
+	bool csum_en = __atomic_load_n(&net_csum_offload_mode, __ATOMIC_RELAXED) >= 1u;
 
 	trace_frame("in ", frame, length, length);
 	if (net_ifp == NULL || length < ETHER_HDR_LEN || length > REDWOOD_NET_FRAME_MAX ||
@@ -222,6 +399,15 @@ net_build_rx_mbuf(const uint8_t *frame, size_t length)
 			__atomic_fetch_add(&net_count.dropped_in, 1ULL, __ATOMIC_RELAXED);
 			return NULL;
 		}
+		if (redwood_net_classify_rx_csum((const uint8_t *)header, length, hw_csum_ok, csum_en,
+		    &csum_flags, &csum_val)) {
+#if !defined(_V17_FULL_MBUF_H_)
+			(void)mbuf_set_csum_performed(packet, (mbuf_csum_performed_flags_t)csum_flags, csum_val);
+#endif
+			__atomic_fetch_add(&net_rx_csum_hw_ok, 1ULL, __ATOMIC_RELAXED);
+		} else {
+			__atomic_fetch_add(&net_rx_csum_sw_fb, 1ULL, __ATOMIC_RELAXED);
+		}
 		mbuf_setnextpkt(packet, NULL);
 		bpf_tap_in(net_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
 		__atomic_fetch_add(&net_count.received, 1ULL, __ATOMIC_RELAXED);
@@ -240,6 +426,14 @@ net_build_rx_mbuf(const uint8_t *frame, size_t length)
 	mbuf_pkthdr_setheader(packet, header);
 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	if (redwood_net_classify_rx_csum(frame, length, hw_csum_ok, csum_en, &csum_flags, &csum_val)) {
+#if !defined(_STUB_KPI_MBUF_NET_H_) && !defined(_V17_FULL_MBUF_H_)
+		(void)mbuf_set_csum_performed(packet, (mbuf_csum_performed_flags_t)csum_flags, csum_val);
+#endif
+		__atomic_fetch_add(&net_rx_csum_hw_ok, 1ULL, __ATOMIC_RELAXED);
+	} else {
+		__atomic_fetch_add(&net_rx_csum_sw_fb, 1ULL, __ATOMIC_RELAXED);
+	}
 	mbuf_setnextpkt(packet, NULL);
 	bpf_tap_in(net_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
 	__atomic_fetch_add(&net_count.received, 1ULL, __ATOMIC_RELAXED);
@@ -263,7 +457,7 @@ void
 redwood_net_input(const uint8_t *frame, size_t length)
 {
 	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
-	mbuf_t packet = net_build_rx_mbuf(frame, length);
+	mbuf_t packet = net_build_rx_mbuf(frame, length, false);
 
 	if (packet != NULL) {
 		ifnet_input(net_ifp, packet, &stats);
@@ -299,9 +493,9 @@ redwood_net_input_flush(void)
 }
 
 void
-redwood_net_input_queue(const uint8_t *frame, size_t length)
+redwood_net_input_queue_csum(const uint8_t *frame, size_t length, bool hw_csum_ok)
 {
-	mbuf_t packet = net_build_rx_mbuf(frame, length);
+	mbuf_t packet = net_build_rx_mbuf(frame, length, hw_csum_ok);
 	mbuf_t flush_head = NULL;
 	struct ifnet_stat_increment_param stats;
 
@@ -336,6 +530,12 @@ redwood_net_input_queue(const uint8_t *frame, size_t length)
 			net_free_rx_chain(flush_head);
 		}
 	}
+}
+
+void
+redwood_net_input_queue(const uint8_t *frame, size_t length)
+{
+	redwood_net_input_queue_csum(frame, length, false);
 }
 
 static unsigned net_ioctls_said;
@@ -542,7 +742,7 @@ redwood_net_attach(const struct redwood_net_link *link)
 	ifnet_set_mtu(ifp, ETHERMTU);
 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
-	ifnet_set_offload(ifp, 0);
+	ifnet_set_offload(ifp, net_tx_offload_mask(__atomic_load_n(&net_csum_offload_mode, __ATOMIC_ACQUIRE)));
 	error = ifnet_attach(ifp, NULL);
 	if (error != 0) {
 		printf("net: the interface cannot be attached: error %d\n", error);

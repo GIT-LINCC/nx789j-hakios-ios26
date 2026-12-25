@@ -86,10 +86,11 @@ cp -f "$ORIG/gen/src/nw_sta.c" "$WORK/gen/src/nw_sta.c"
 cp -f "$ORIG/gen/src/nw_mac80211.c" "$WORK/gen/src/nw_mac80211.c"
 cp -f "$W/src/nw_mhi.c" "$WORK/gen/src/nw_mhi.c"
 cp -f "$W/src/nw_net.c" "$WORK/gen/src/nw_net.c"
+cp -f "$ORIG/gen/shim/src/lx_rt.c" "$WORK/gen/src/lx_rt.c"
 # Wave-10: copy all ath12k headers so `#include "dp.h"` in core.h resolves to $WORK, never shadowed by $ORIG!
 cp -f "$ORIG/gen/ath12k-src/"*.h "$WORK/gen/ath12k-src/"
 cp -f "$ORIG/gen/ath12k-src/wifi7/"*.h "$WORK/gen/ath12k-src/wifi7/"
-for f in pci.c reg.c wmi.c core.c mac.c dp_peer.c dp_rx.c wifi7/dp_rx.c; do
+for f in pci.c reg.c wmi.c core.c mac.c dp.c dp_peer.c dp_rx.c dp_htt.c wifi7/dp_rx.c wifi7/dp_tx.c; do
   cp -f "$ORIG/gen/ath12k-src/$f" "$WORK/gen/ath12k-src/$f"
 done
 
@@ -108,8 +109,27 @@ def patch_file(rel: str, edits: list[tuple[str, str]]):
     p.write_text(s)
 
 # 1. nw_wifi.c: gate nw_wifi_htt_stats, skip WCN7850 ddr_check on QCC2072, safe MMIO RDDM guard,
-#    pci_state_tagged() (no fake "stuck:" on quiet-diag), and nw_wifi_is_stalled() real-stall detector
+#    pci_state_tagged() (no fake "stuck:" on quiet-diag), nw_wifi_is_stalled(), and nw_wifi_phy_state()
 patch_file("gen/src/nw_wifi.c", [
+    (
+        '#include "core.h"',
+        '#include "core.h"\n#include "dp_peer.h"',
+    ),
+    (
+        "static void on_rx(struct ieee80211_hw *hw, struct sk_buff *skb) { (void)hw; nw_sta_rx(skb); }",
+        "static volatile u8 g_last_rx_enc, g_last_rx_mcs, g_last_rx_nss, g_last_rx_bw, g_last_rx_sgi;\n"
+        "static void on_rx(struct ieee80211_hw *hw, struct sk_buff *skb) {\n"
+        "  (void)hw;\n"
+        "  if (skb) {\n"
+        "    struct ieee80211_rx_status *rs = IEEE80211_SKB_RXCB(skb);\n"
+        "    if (rs->flag & RX_FLAG_8023) {\n"
+        "      g_last_rx_enc = (u8)rs->encoding; g_last_rx_mcs = rs->rate_idx; g_last_rx_nss = rs->nss;\n"
+        "      g_last_rx_bw = rs->bw; g_last_rx_sgi = !!(rs->enc_flags & RX_ENC_FLAG_SHORT_GI);\n"
+        "    }\n"
+        "  }\n"
+        "  nw_sta_rx(skb);\n"
+        "}",
+    ),
     (
         "if (c->type != 1 || !c->v.addr) continue;",
         "if (c->type != 1 || !c->v.addr || ab->hw_rev == ATH12K_HW_QCC2072_HW10) continue;",
@@ -232,9 +252,83 @@ patch_file("gen/src/nw_wifi.c", [
         "         ring_count(ab, &dp->tx_ring[0].tcl_data_ring, 0),\n"
         "         ab->htc.endpoint[ATH12K_HTC_EP_2].tx_credits);\n"
         "}\n"
+        "struct nw_sta_phy_snap {\n"
+        "  u8 ht_on, vht_on, he_on, he_mode, ap_he, peer_nss, peer_bw, rx_enc, rx_mcs, rx_nss, rx_bw, rx_sgi, rx_gi;\n"
+        "  u16 width_mhz, rx_ba_mask;\n"
+        "  u8 bssid[6];\n"
+        "};\n"
+        "extern void nw_sta_get_phy_snap(struct nw_sta_phy_snap *out);\n"
+        "static const char *nw_rx_enc_str(u8 enc) {\n"
+        "  switch (enc) {\n"
+        "  case RX_ENC_HT: return \"11n\";\n"
+        "  case RX_ENC_VHT: return \"11ac\";\n"
+        "  case RX_ENC_HE: return \"11ax\";\n"
+        "  case RX_ENC_EHT: return \"11be\";\n"
+        "  default: return \"legacy\";\n"
+        "  }\n"
+        "}\n"
+        "static const char *nw_tx_enc_str(u16 flags, u16 legacy) {\n"
+        "  if (flags & RATE_INFO_FLAGS_EHT_MCS) return \"11be\";\n"
+        "  if (flags & RATE_INFO_FLAGS_HE_MCS) return \"11ax\";\n"
+        "  if (flags & RATE_INFO_FLAGS_VHT_MCS) return \"11ac\";\n"
+        "  if (flags & RATE_INFO_FLAGS_MCS) return \"11n\";\n"
+        "  return legacy ? \"legacy\" : \"none\";\n"
+        "}\n"
+        "static unsigned nw_rate_bw_mhz(u8 bw) {\n"
+        "  switch (bw) {\n"
+        "  case RATE_INFO_BW_20: return 20;\n"
+        "  case RATE_INFO_BW_40: return 40;\n"
+        "  case RATE_INFO_BW_80: return 80;\n"
+        "  case RATE_INFO_BW_160: return 160;\n"
+        "  case RATE_INFO_BW_320: return 320;\n"
+        "  default: return 0;\n"
+        "  }\n"
+        "}\n"
+        "void nw_wifi_phy_state(char *b, int n) {\n"
+        "  if (!b || n <= 0) return;\n"
+        "  b[0] = 0;\n"
+        "  struct nw_sta_phy_snap sp; memset(&sp, 0, sizeof sp);\n"
+        "  nw_sta_get_phy_snap(&sp);\n"
+        "  const char *tx_enc = \"none\"; u8 tx_mcs = 0, tx_nss = 0; unsigned tx_bw = 0; u16 tx_leg = 0;\n"
+        "  if (g_hw && (sp.bssid[0] | sp.bssid[1] | sp.bssid[2] | sp.bssid[3] | sp.bssid[4] | sp.bssid[5])) {\n"
+        "    struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);\n"
+        "    if (ar && ar->ab) {\n"
+        "      struct ath12k_dp_link_peer_rate_info ri; memset(&ri, 0, sizeof ri);\n"
+        "      ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(ar->ab), sp.bssid, &ri);\n"
+        "      tx_enc = nw_tx_enc_str(ri.txrate.flags, ri.txrate.legacy);\n"
+        "      tx_mcs = ri.txrate.mcs; tx_nss = ri.txrate.nss; tx_leg = ri.txrate.legacy;\n"
+        "      if (!tx_nss && (ri.txrate.flags & RATE_INFO_FLAGS_MCS)) tx_nss = (u8)((ri.txrate.mcs / 8) + 1);\n"
+        "      tx_bw = nw_rate_bw_mhz(ri.txrate.bw);\n"
+        "    }\n"
+        "  }\n"
+        "  snprintf(b, (size_t)n,\n"
+        "           \"he_mode=%u ap_he=%u neg=%s bw=%u nss=%u rx_ba=0x%x rx=%s/mcs%u/nss%u/bw%u/sgi%u tx=%s/mcs%u/nss%u/bw%u/leg%u\",\n"
+        "           (unsigned)sp.he_mode, (unsigned)sp.ap_he,\n"
+        "           sp.he_on ? \"11ax\" : (sp.vht_on ? \"11ac\" : (sp.ht_on ? \"11n\" : \"legacy\")),\n"
+        "           (unsigned)sp.width_mhz, (unsigned)sp.peer_nss, (unsigned)sp.rx_ba_mask,\n"
+        "           nw_rx_enc_str(g_last_rx_enc), (unsigned)g_last_rx_mcs, (unsigned)g_last_rx_nss,\n"
+        "           nw_rate_bw_mhz(g_last_rx_bw), (unsigned)g_last_rx_sgi,\n"
+        "           tx_enc, (unsigned)tx_mcs, (unsigned)tx_nss, tx_bw, (unsigned)tx_leg);\n"
+        "}\n"
         "void nw_wifi_htt_stats(int type) {\n"
         "  extern int hakios_dada_wifi_htt_stats(void);\n"
         "  if (!g_hw || !hakios_dada_wifi_htt_stats()) return;",
+    ),
+    (
+        "void lx_irq_raise_all(void);\nstatic void irq_poll(void) { lx_irq_raise_all(); }",
+        "void lx_irq_raise_all(void);\n"
+        "void lx_irq_raise_dp(void);\n"
+        "/* Wave-60: during stage>=8 bursts, poll DP_EXT_IRQ every sub-ms step and CE/MHI/WMI on 1 ms tick. */\n"
+        "static void irq_poll(void) {\n"
+        "  static u64 last_full_ms;\n"
+        "  u64 now = lx_now_ms();\n"
+        "  if (nw_wifi_stats.stage < 8 || now != last_full_ms) {\n"
+        "    last_full_ms = now;\n"
+        "    lx_irq_raise_all();\n"
+        "  } else {\n"
+        "    lx_irq_raise_dp();\n"
+        "  }\n"
+        "}",
     ),
     (
         "int nw_wifi_step(void) {\n"
@@ -247,6 +341,28 @@ patch_file("gen/src/nw_wifi.c", [
         "  const unsigned f = nw_wifi_stats.frames, t = nw_sta_tx_submitted();\n"
         "  const int moved = (f != last_frames) || (t != last_tx); last_frames = f; last_tx = t;\n"
         "  return moved || nw_sta_tx_pending(); }",
+    ),
+])
+
+# 1b. lx_rt.c (Wave-60): tag DP_EXT_IRQ for selective sub-ms data-plane polling + 4 ms lx_pump work slice cap
+patch_file("gen/src/lx_rt.c", [
+    (
+        "static struct { int used; unsigned int irq; irq_handler_t h, t; void *id; int pending; int disabled, strict; } g_irq[64];",
+        "static struct { int used; unsigned int irq; irq_handler_t h, t; void *id; int pending; int disabled, strict, is_dp; } g_irq[64];",
+    ),
+    (
+        'g_irq[i].strict = n && (!strcmp(n, "bhi") || !strcmp(n, "mhi")); return 0;',
+        'g_irq[i].strict = n && (!strcmp(n, "bhi") || !strcmp(n, "mhi")); g_irq[i].is_dp = n && !strcmp(n, "DP_EXT_IRQ"); return 0;',
+    ),
+    (
+        "    g_running[g_nrunning++] = w; if (w->func) w->func(w); g_nrunning--;\n  }",
+        "    g_running[g_nrunning++] = w; if (w->func) w->func(w); g_nrunning--;\n"
+        "    if (budget < 256 && (lx_now_ms() - now) >= 4) break;\n  }",
+    ),
+    (
+        "void lx_irq_raise_all(void) { for (int i = 0; i < 64; i++) if (g_irq[i].used) g_irq[i].pending = 1; }",
+        "void lx_irq_raise_all(void) { for (int i = 0; i < 64; i++) if (g_irq[i].used) g_irq[i].pending = 1; }\n"
+        "void lx_irq_raise_dp(void) { for (int i = 0; i < 64; i++) if (g_irq[i].used && g_irq[i].is_dp) g_irq[i].pending = 1; }",
     ),
 ])
 
@@ -286,7 +402,7 @@ patch_file("gen/ath12k-src/pci.c", [
     ),
     (
         "\t\tnetif_napi_add(irq_grp->napi_ndev, &irq_grp->napi,\n\t\t\t       ath12k_pci_ext_grp_napi_poll);",
-        "\t\tnetif_napi_add_weight(irq_grp->napi_ndev, &irq_grp->napi,\n\t\t\t\t      ath12k_pci_ext_grp_napi_poll, 128);",
+        "\t\tnetif_napi_add_weight(irq_grp->napi_ndev, &irq_grp->napi,\n\t\t\t\t      ath12k_pci_ext_grp_napi_poll, 256);",
     ),
 ])
 
@@ -433,12 +549,12 @@ patch_file("gen/ath12k-src/core.c", [
         "\t\t\t.rx_desc_count = 12288,\n"
         "\t\t},",
         "\t\t.dp_params = {\n"
-        "\t\t\t/* Wave-9: adopt upstream LOW_512_M host DP pool/ring counts while preserving QMI/WMI MEMORY_MODE_DEFAULT. */\n"
+        "\t\t\t/* Wave-60: restore mainline rx_desc_count=12288 for 4096-entry RXDMA ring while keeping trimmed monitor rings. */\n"
         "\t\t\t.tx_comp_ring_size = 16384,\n"
         "\t\t\t.rxdma_monitor_buf_ring_size = 256,\n"
         "\t\t\t.rxdma_monitor_dst_ring_size = 512,\n"
         "\t\t\t.num_pool_tx_desc = 16384,\n"
-        "\t\t\t.rx_desc_count = 6144,\n"
+        "\t\t\t.rx_desc_count = 12288,\n"
         "\t\t},",
     ),
     (
@@ -484,8 +600,15 @@ patch_file("gen/ath12k-src/mac.c", [
     (
         "\targ.min_power = 0;\n"
         "\targ.max_power = chandef->chan->max_power;",
-        "\t{ extern int hakios_dada_wifi_vdev_ac(void);\n"
-        "\t  if (hakios_dada_wifi_vdev_ac() && chandef->chan->band == NL80211_BAND_5GHZ) {\n"
+        "\t{ extern int hakios_dada_wifi_he_mode(void);\n"
+        "\t  extern int hakios_dada_wifi_vdev_ac(void);\n"
+        "\t  int hem = hakios_dada_wifi_he_mode();\n"
+        "\t  if (hem >= 1 && chandef->chan->band == NL80211_BAND_5GHZ) {\n"
+        "\t\tif (arg.mode == MODE_11BE_EHT160) arg.mode = MODE_11AX_HE160;\n"
+        "\t\telse if (arg.mode == MODE_11BE_EHT80) arg.mode = MODE_11AX_HE80;\n"
+        "\t\telse if (arg.mode == MODE_11BE_EHT40) arg.mode = MODE_11AX_HE40;\n"
+        "\t\telse if (arg.mode == MODE_11BE_EHT20) arg.mode = MODE_11AX_HE20;\n"
+        "\t  } else if (hakios_dada_wifi_vdev_ac() && chandef->chan->band == NL80211_BAND_5GHZ) {\n"
         "\t\tif (arg.mode == MODE_11BE_EHT80) arg.mode = MODE_11AC_VHT80;\n"
         "\t\telse if (arg.mode == MODE_11BE_EHT40) arg.mode = MODE_11AC_VHT40;\n"
         "\t\telse if (arg.mode == MODE_11BE_EHT20) arg.mode = MODE_11AC_VHT20;\n"
@@ -564,8 +687,183 @@ patch_file("gen/ath12k-src/mac.c", [
 
 patch_file("gen/ath12k-src/dp_rx.c", [
     (
-        "\t\tif (rate_mcs > ATH12K_VHT_MCS_MAX) {",
-        "\t\tif (rate_mcs > 11) {",
+        "\tcase RX_MSDU_START_PKT_TYPE_11N:\n"
+        "\t\trx_status->encoding = RX_ENC_HT;\n"
+        "\t\tif (rate_mcs > ATH12K_HT_MCS_MAX) {\n"
+        "\t\t\tath12k_warn(dp->ab,\n"
+        "\t\t\t\t    \"Received with invalid mcs in HT mode %d\\n\",\n"
+        "\t\t\t\t     rate_mcs);\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\trx_status->rate_idx = rate_mcs + (8 * (nss - 1));\n"
+        "\t\tif (sgi)\n"
+        "\t\t\trx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;\n"
+        "\t\trx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);\n"
+        "\t\tbreak;\n"
+        "\tcase RX_MSDU_START_PKT_TYPE_11AC:\n"
+        "\t\trx_status->encoding = RX_ENC_VHT;\n"
+        "\t\trx_status->rate_idx = rate_mcs;\n"
+        "\t\tif (rate_mcs > ATH12K_VHT_MCS_MAX) {\n"
+        "\t\t\tath12k_warn(dp->ab,\n"
+        "\t\t\t\t    \"Received with invalid mcs in VHT mode %d\\n\",\n"
+        "\t\t\t\t     rate_mcs);\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\trx_status->nss = nss;\n"
+        "\t\tif (sgi)\n"
+        "\t\t\trx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;\n"
+        "\t\trx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);\n"
+        "\t\tbreak;\n"
+        "\tcase RX_MSDU_START_PKT_TYPE_11AX:\n"
+        "\t\trx_status->rate_idx = rate_mcs;\n"
+        "\t\tif (rate_mcs > ATH12K_HE_MCS_MAX) {\n"
+        "\t\t\tath12k_warn(dp->ab,\n"
+        "\t\t\t\t    \"Received with invalid mcs in HE mode %d\\n\",\n"
+        "\t\t\t\t    rate_mcs);\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\trx_status->encoding = RX_ENC_HE;\n"
+        "\t\trx_status->nss = nss;\n"
+        "\t\trx_status->he_gi = ath12k_he_gi_to_nl80211_he_gi(sgi);\n"
+        "\t\trx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);\n"
+        "\t\tbreak;\n"
+        "\tcase RX_MSDU_START_PKT_TYPE_11BE:\n"
+        "\t\trx_status->rate_idx = rate_mcs;\n\n"
+        "\t\tif (rate_mcs > ATH12K_EHT_MCS_MAX) {\n"
+        "\t\t\tath12k_warn(dp->ab,\n"
+        "\t\t\t\t    \"Received with invalid mcs in EHT mode %d\\n\",\n"
+        "\t\t\t\t    rate_mcs);\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n\n"
+        "\t\trx_status->encoding = RX_ENC_EHT;\n"
+        "\t\trx_status->nss = nss;\n"
+        "\t\trx_status->eht.gi = ath12k_mac_eht_gi_to_nl80211_eht_gi(sgi);\n"
+        "\t\trx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);\n"
+        "\t\tbreak;",
+        "\tcase RX_MSDU_START_PKT_TYPE_11N:\n"
+        "\t\trx_status->encoding = RX_ENC_HT;\n"
+        "\t\tif (!nss || nss > 4)\n"
+        "\t\t\tnss = 1;\n"
+        "\t\tif (rate_mcs > ATH12K_HT_MCS_MAX) {\n"
+        "\t\t\tath12k_warn(dp->ab,\n"
+        "\t\t\t\t    \"Received with invalid mcs in HT mode %d\\n\",\n"
+        "\t\t\t\t     rate_mcs);\n"
+        "\t\t\trate_mcs = ATH12K_HT_MCS_MAX;\n"
+        "\t\t}\n"
+        "\t\trx_status->rate_idx = rate_mcs + (8 * (nss - 1));\n"
+        "\t\tif (sgi)\n"
+        "\t\t\trx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;\n"
+        "\t\trx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);\n"
+        "\t\tbreak;\n"
+        "\tcase RX_MSDU_START_PKT_TYPE_11AC:\n"
+        "\t\trx_status->encoding = RX_ENC_VHT;\n"
+        "\t\tif (rate_mcs > 11) {\n"
+        "\t\t\tath12k_warn(dp->ab,\n"
+        "\t\t\t\t    \"Received with invalid mcs in VHT mode %d\\n\",\n"
+        "\t\t\t\t     rate_mcs);\n"
+        "\t\t\trate_mcs = 11;\n"
+        "\t\t}\n"
+        "\t\trx_status->rate_idx = rate_mcs;\n"
+        "\t\trx_status->nss = (nss && nss <= 8) ? nss : 1;\n"
+        "\t\tif (sgi)\n"
+        "\t\t\trx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;\n"
+        "\t\trx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);\n"
+        "\t\tbreak;\n"
+        "\tcase RX_MSDU_START_PKT_TYPE_11AX:\n"
+        "\t\t/* Wave-60 (upstream a42666a3): clamp vendor 4096-QAM HE MCS 12/13 instead of dropping. */\n"
+        "\t\tif (rate_mcs > 13) {\n"
+        "\t\t\tath12k_warn(dp->ab,\n"
+        "\t\t\t\t    \"Received with invalid mcs in HE mode %d\\n\",\n"
+        "\t\t\t\t    rate_mcs);\n"
+        "\t\t\trate_mcs = ATH12K_HE_MCS_MAX;\n"
+        "\t\t} else if (rate_mcs > ATH12K_HE_MCS_MAX) {\n"
+        "\t\t\trate_mcs = ATH12K_HE_MCS_MAX;\n"
+        "\t\t}\n"
+        "\t\trx_status->encoding = RX_ENC_HE;\n"
+        "\t\trx_status->rate_idx = rate_mcs;\n"
+        "\t\trx_status->nss = (nss && nss <= 8) ? nss : 1;\n"
+        "\t\trx_status->he_gi = ath12k_he_gi_to_nl80211_he_gi(sgi);\n"
+        "\t\trx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);\n"
+        "\t\tbreak;\n"
+        "\tcase RX_MSDU_START_PKT_TYPE_11BE:\n"
+        "\t\tif (rate_mcs > ATH12K_EHT_MCS_MAX) {\n"
+        "\t\t\tath12k_warn(dp->ab,\n"
+        "\t\t\t\t    \"Received with invalid mcs in EHT mode %d\\n\",\n"
+        "\t\t\t\t    rate_mcs);\n"
+        "\t\t\trate_mcs = ATH12K_EHT_MCS_MAX;\n"
+        "\t\t}\n"
+        "\t\trx_status->encoding = RX_ENC_EHT;\n"
+        "\t\trx_status->rate_idx = rate_mcs;\n"
+        "\t\trx_status->nss = (nss && nss <= 8) ? nss : 1;\n"
+        "\t\trx_status->eht.gi = ath12k_mac_eht_gi_to_nl80211_eht_gi(sgi);\n"
+        "\t\trx_status->bw = ath12k_mac_bw_to_mac80211_bw(bw);\n"
+        "\t\tbreak;",
+    ),
+])
+
+patch_file("gen/ath12k-src/dp_htt.c", [
+    (
+        "\tif (flags == WMI_RATE_PREAMBLE_HE && mcs > ATH12K_HE_MCS_MAX) {\n"
+        "\t\tath12k_warn(ab, \"Invalid HE mcs %d peer stats\",  mcs);\n"
+        "\t\treturn;\n"
+        "\t}\n\n"
+        "\tif (flags == WMI_RATE_PREAMBLE_VHT && mcs > ATH12K_VHT_MCS_MAX) {\n"
+        "\t\tath12k_warn(ab, \"Invalid VHT mcs %d peer stats\",  mcs);\n"
+        "\t\treturn;\n"
+        "\t}",
+        "\tif (flags == WMI_RATE_PREAMBLE_HE && mcs > ATH12K_HE_MCS_MAX) {\n"
+        "\t\tif (mcs <= 13) {\n"
+        "\t\t\tmcs = ATH12K_HE_MCS_MAX;\n"
+        "\t\t} else {\n"
+        "\t\t\tath12k_warn(ab, \"Invalid HE mcs %d peer stats\",  mcs);\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n"
+        "\t}\n\n"
+        "\tif (flags == WMI_RATE_PREAMBLE_VHT && mcs > ATH12K_VHT_MCS_MAX) {\n"
+        "\t\tif (mcs <= 11) {\n"
+        "\t\t\tmcs = ATH12K_VHT_MCS_MAX;\n"
+        "\t\t} else {\n"
+        "\t\t\tath12k_warn(ab, \"Invalid VHT mcs %d peer stats\",  mcs);\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n"
+        "\t}",
+    ),
+])
+
+patch_file("gen/ath12k-src/wifi7/dp_tx.c", [
+    (
+        "\tcase HAL_TX_RATE_STATS_PKT_TYPE_11AC:\n"
+        "\t\tif (ts->mcs > ATH12K_VHT_MCS_MAX) {\n"
+        "\t\t\tath12k_warn(dp->ab, \"Invalid VHT mcs index %d\\n\", ts->mcs);\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n\n"
+        "\t\ttxrate.mcs = ts->mcs;\n"
+        "\t\ttxrate.flags = RATE_INFO_FLAGS_VHT_MCS;\n\n"
+        "\t\tif (ts->sgi)\n"
+        "\t\t\ttxrate.flags |= RATE_INFO_FLAGS_SHORT_GI;\n"
+        "\t\tbreak;\n"
+        "\tcase HAL_TX_RATE_STATS_PKT_TYPE_11AX:\n"
+        "\t\tif (ts->mcs > ATH12K_HE_MCS_MAX) {\n"
+        "\t\t\tath12k_warn(dp->ab, \"Invalid HE mcs index %d\\n\", ts->mcs);\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n\n"
+        "\t\ttxrate.mcs = ts->mcs;",
+        "\tcase HAL_TX_RATE_STATS_PKT_TYPE_11AC:\n"
+        "\t\tif (ts->mcs > 11) {\n"
+        "\t\t\tath12k_warn(dp->ab, \"Invalid VHT mcs index %d\\n\", ts->mcs);\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n\n"
+        "\t\ttxrate.mcs = ts->mcs > ATH12K_VHT_MCS_MAX ? ATH12K_VHT_MCS_MAX : ts->mcs;\n"
+        "\t\ttxrate.flags = RATE_INFO_FLAGS_VHT_MCS;\n\n"
+        "\t\tif (ts->sgi)\n"
+        "\t\t\ttxrate.flags |= RATE_INFO_FLAGS_SHORT_GI;\n"
+        "\t\tbreak;\n"
+        "\tcase HAL_TX_RATE_STATS_PKT_TYPE_11AX:\n"
+        "\t\tif (ts->mcs > 13) {\n"
+        "\t\t\tath12k_warn(dp->ab, \"Invalid HE mcs index %d\\n\", ts->mcs);\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n\n"
+        "\t\ttxrate.mcs = ts->mcs > ATH12K_HE_MCS_MAX ? ATH12K_HE_MCS_MAX : ts->mcs;",
     ),
 ])
 
@@ -630,7 +928,57 @@ patch_file("gen/ath12k-src/wifi7/dp_rx.c", [
     ),
 ])
 
-# 8. v16-all: peer_id 0 lookup (upstream Linux), RX ring 512->1024, RXQ_MAX 512->1024, SKB selective DMA zeroing
+# 8. v16-all + Wave-60b: dp.c bank_profiles NULL guard (upstream 24e29df4), peer_id 0 lookup, RX ring 4096, SKB pool
+patch_file("gen/ath12k-src/dp.c", [
+    (
+        "\tspin_lock_bh(&dp->tx_bank_lock);\n"
+        "\t/* TODO: implement using idr kernel framework*/",
+        "\tspin_lock_bh(&dp->tx_bank_lock);\n"
+        "\tif (!dp->bank_profiles) {\n"
+        "\t\tspin_unlock_bh(&dp->tx_bank_lock);\n"
+        "\t\treturn DP_INVALID_BANK_ID;\n"
+        "\t}\n"
+        "\t/* TODO: implement using idr kernel framework*/",
+    ),
+    (
+        "void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)\n"
+        "{\n"
+        "\tspin_lock_bh(&dp->tx_bank_lock);\n"
+        "\tdp->bank_profiles[bank_id].num_users--;\n"
+        "\tspin_unlock_bh(&dp->tx_bank_lock);\n"
+        "}",
+        "void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)\n"
+        "{\n"
+        "\tif (!dp)\n"
+        "\t\treturn;\n"
+        "\tspin_lock_bh(&dp->tx_bank_lock);\n"
+        "\tif (dp->bank_profiles && bank_id < dp->num_bank_profiles &&\n"
+        "\t    dp->bank_profiles[bank_id].num_users)\n"
+        "\t\tdp->bank_profiles[bank_id].num_users--;\n"
+        "\tspin_unlock_bh(&dp->tx_bank_lock);\n"
+        "}",
+    ),
+    (
+        "static void ath12k_dp_deinit_bank_profiles(struct ath12k_base *ab)\n"
+        "{\n"
+        "\tstruct ath12k_dp *dp = ath12k_ab_to_dp(ab);\n\n"
+        "\tkfree(dp->bank_profiles);\n"
+        "\tdp->bank_profiles = NULL;\n"
+        "}",
+        "static void ath12k_dp_deinit_bank_profiles(struct ath12k_base *ab)\n"
+        "{\n"
+        "\tstruct ath12k_dp *dp = ath12k_ab_to_dp(ab);\n\n"
+        "\tif (!dp->bank_profiles)\n"
+        "\t\treturn;\n"
+        "\tspin_lock_bh(&dp->tx_bank_lock);\n"
+        "\tkfree(dp->bank_profiles);\n"
+        "\tdp->bank_profiles = NULL;\n"
+        "\tdp->num_bank_profiles = 0;\n"
+        "\tspin_unlock_bh(&dp->tx_bank_lock);\n"
+        "}",
+    ),
+])
+
 patch_file("gen/ath12k-src/dp_peer.c", [
     (
         "\tif (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)",
@@ -641,7 +989,11 @@ patch_file("gen/ath12k-src/dp_peer.c", [
 patch_file("gen/ath12k-src/dp.h", [
     (
         "#define DP_RXDMA_BUF_RING_SIZE\t\t512",
-        "#define DP_RXDMA_BUF_RING_SIZE\t\t1024",
+        "#define DP_RXDMA_BUF_RING_SIZE\t\t4096",
+    ),
+    (
+        "#define DP_RX_MAC_BUF_RING_SIZE\t\t128",
+        "#define DP_RX_MAC_BUF_RING_SIZE\t\t2048",
     ),
     (
         "#define DP_RXDMA_MON_STATUS_RING_SIZE\t1024",
@@ -652,15 +1004,66 @@ patch_file("gen/ath12k-src/dp.h", [
 patch_file("gen/src/nw_mac80211.c", [
     (
         "#define RXQ_MAX 512",
-        "#define RXQ_MAX 1024",
+        "#define RXQ_MAX 4096",
+    ),
+    (
+        "void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struct sk_buff *skb, struct napi_struct *napi) {\n"
+        "  (void)hw; (void)napi; (void)sta; rx_defer(skb); }",
+        "void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struct sk_buff *skb, struct napi_struct *napi) {\n"
+        "  (void)hw; (void)napi; (void)sta;\n"
+        "  /* Wave-60: inline 802.3 non-EAPOL data RX fast-path (0 g_rxq hop, instant DMA & sk_buff recycle before refill). */\n"
+        "  if (skb && g_hooks.rx) {\n"
+        "    struct ieee80211_rx_status *rs = IEEE80211_SKB_RXCB(skb);\n"
+        "    if ((rs->flag & RX_FLAG_8023) && skb->len >= 14 &&\n"
+        "        !(skb->data[12] == 0x88 && skb->data[13] == 0x8e)) {\n"
+        "      g_hooks.rx(g_hw, skb);\n"
+        "      kfree_skb(skb);\n"
+        "      return;\n"
+        "    }\n"
+        "  }\n"
+        "  rx_defer(skb); }",
     ),
 ])
 
 patch_file("gen/src/nw_net.c", [
     (
-        "  size = ALIGN(size, 4); u64 bus; u8 *b = lx_plat->dma_alloc(size + sizeof(struct skb_shared_info) + 64, &bus); if (!b) { lx_free(s); return 0; }",
+        "struct sk_buff *alloc_skb(unsigned int size, gfp_t f) {\n"
+        "  (void)f; struct sk_buff *s = lx_alloc(sizeof *s, 1); if (!s) return 0;\n"
+        "  /* packet data lives in the DMA window: the device reads and writes it */\n"
+        "  size = ALIGN(size, 4); u64 bus; u8 *b = lx_plat->dma_alloc(size + sizeof(struct skb_shared_info) + 64, &bus); if (!b) { lx_free(s); return 0; }\n"
+        "  s->head = s->data = s->tail = b; s->end = b + size; s->truesize = size; return s; }\n"
+        "struct sk_buff *__dev_alloc_skb(unsigned int size, gfp_t f) { struct sk_buff *s = alloc_skb(size + 32, f); if (s) skb_reserve(s, 32); return s; }\n"
+        "void kfree_skb(struct sk_buff *s) { if (!s) return; lx_plat->dma_free(0, s->head, 0); lx_free(s); }",
+        "/* Wave-60: 2048-slot O(1) sk_buff metadata pool (0 per-packet kalloc_data/kfree_data on hot RX/TX). */\n"
+        "#define NW_SKB_POOL_MAX 2048u\n"
+        "static struct sk_buff *g_skb_pool;\n"
+        "static unsigned g_skb_pool_n;\n"
+        "static volatile int g_skb_pool_lock;\n"
+        "static inline void skb_pool_lock(void) { while (__atomic_exchange_n(&g_skb_pool_lock, 1, __ATOMIC_ACQUIRE)) { __asm__ volatile(\"yield\" ::: \"memory\"); } }\n"
+        "static inline void skb_pool_unlock(void) { __atomic_store_n(&g_skb_pool_lock, 0, __ATOMIC_RELEASE); }\n"
+        "static struct sk_buff *skb_struct_get(void) {\n"
+        "  struct sk_buff *s = 0;\n"
+        "  skb_pool_lock();\n"
+        "  if (g_skb_pool) { s = g_skb_pool; g_skb_pool = s->next; g_skb_pool_n--; }\n"
+        "  skb_pool_unlock();\n"
+        "  if (s) { memset(s, 0, sizeof *s); return s; }\n"
+        "  return lx_alloc(sizeof *s, 1);\n"
+        "}\n"
+        "static void skb_struct_put(struct sk_buff *s) {\n"
+        "  int cached = 0;\n"
+        "  skb_pool_lock();\n"
+        "  if (g_skb_pool_n < NW_SKB_POOL_MAX) { s->next = g_skb_pool; g_skb_pool = s; g_skb_pool_n++; cached = 1; }\n"
+        "  skb_pool_unlock();\n"
+        "  if (!cached) lx_free(s);\n"
+        "}\n"
+        "struct sk_buff *alloc_skb(unsigned int size, gfp_t f) {\n"
         "  extern void *hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, u64 *bus);\n"
-        "  size = ALIGN(size, 4); u64 bus; u8 *b = hakios_dada_wifi_skb_dma_alloc(size, sizeof(struct skb_shared_info), &bus); if (!b) { lx_free(s); return 0; }",
+        "  (void)f; struct sk_buff *s = skb_struct_get(); if (!s) return 0;\n"
+        "  size = ALIGN(size, 4); u64 bus; u8 *b = hakios_dada_wifi_skb_dma_alloc(size, sizeof(struct skb_shared_info), &bus);\n"
+        "  if (!b) { skb_struct_put(s); return 0; }\n"
+        "  s->head = s->data = s->tail = b; s->end = b + size; s->truesize = size; return s; }\n"
+        "struct sk_buff *__dev_alloc_skb(unsigned int size, gfp_t f) { struct sk_buff *s = alloc_skb(size + 32, f); if (s) skb_reserve(s, 32); return s; }\n"
+        "void kfree_skb(struct sk_buff *s) { if (!s) return; lx_plat->dma_free(0, s->head, 0); skb_struct_put(s); }",
     ),
 ])
 
@@ -670,6 +1073,47 @@ patch_file("gen/src/nw_sta.c", [
         "/* Wave-56 (UniXNU/Ath12kWifi): double BSS cache capacity to 96 for dense environments. */\n"
         "#define MAX_BSS 96\n"
         "#define NW_SCAN_FREQ_MAX 64",
+    ),
+    (
+        "struct bss { u8 bssid[6]; u8 ssid_len; u8 ssid[32]; u32 freq; s8 signal; u16 caps, interval; u64 seen; u16 ie_len; u8 ie[IE_MAX]; };",
+        "struct bss { u8 bssid[6]; u8 ssid_len; u8 ssid[32]; u32 freq; s8 signal; u16 caps, interval; u64 seen; u16 ie_len; u8 ie[IE_MAX]; u8 he_cap_len, he_op_len; u8 he_cap[48]; u8 he_op[16]; };\n"
+        "struct nw_sta_phy_snap {\n"
+        "  u8 ht_on, vht_on, he_on, he_mode, ap_he, peer_nss, peer_bw, rx_enc, rx_mcs, rx_nss, rx_bw, rx_sgi, rx_gi;\n"
+        "  u16 width_mhz, rx_ba_mask;\n"
+        "  u8 bssid[6];\n"
+        "};\n"
+        "static struct nw_sta_phy_snap g_phy_snap;\n"
+        "static void nw_extract_he_ies(const u8 *ies, unsigned full_len, struct bss *b) {\n"
+        "  const u8 *p = ies, *end = ies + full_len;\n"
+        "  while (p + 2 <= end) {\n"
+        "    u8 eid = p[0], elen = p[1];\n"
+        "    if (p + 2 + elen > end) break;\n"
+        "    if (eid == WLAN_EID_EXTENSION && elen >= 2) {\n"
+        "      u8 ext = p[2], dlen = (u8)(elen - 1);\n"
+        "      if (ext == WLAN_EID_EXT_HE_CAPABILITY && dlen >= 25 && dlen <= sizeof(b->he_cap)) {\n"
+        "        b->he_cap_len = dlen; memcpy(b->he_cap, p + 3, dlen);\n"
+        "      } else if (ext == WLAN_EID_EXT_HE_OPERATION && dlen >= 6 && dlen <= sizeof(b->he_op)) {\n"
+        "        b->he_op_len = dlen; memcpy(b->he_op, p + 3, dlen);\n"
+        "      }\n"
+        "    }\n"
+        "    p += 2 + elen;\n"
+        "  }\n"
+        "}",
+    ),
+    (
+        "  const u8 *ie = skb->data + hdr; unsigned len = skb->len - hdr; if (len > IE_MAX) len = IE_MAX;\n"
+        "  const struct element *ssid = cfg80211_find_elem_match(WLAN_EID_SSID, ie, len, 0, 0, 0);\n"
+        "  struct bss b; memset(&b, 0, sizeof b); memcpy(b.bssid, m->bssid, 6);\n"
+        "  if (ssid && ssid->datalen <= 32) { b.ssid_len = ssid->datalen; memcpy(b.ssid, ssid->data, ssid->datalen); }\n"
+        "  b.freq = st->freq; b.signal = st->signal; b.caps = le16_to_cpu(m->u.beacon.capab_info); b.interval = le16_to_cpu(m->u.beacon.beacon_int);\n"
+        "  b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);",
+        "  const u8 *ie = skb->data + hdr; unsigned full_len = skb->len - hdr; unsigned len = full_len > IE_MAX ? IE_MAX : full_len;\n"
+        "  const struct element *ssid = cfg80211_find_elem_match(WLAN_EID_SSID, ie, len, 0, 0, 0);\n"
+        "  struct bss b; memset(&b, 0, sizeof b); memcpy(b.bssid, m->bssid, 6);\n"
+        "  if (ssid && ssid->datalen <= 32) { b.ssid_len = ssid->datalen; memcpy(b.ssid, ssid->data, ssid->datalen); }\n"
+        "  b.freq = st->freq; b.signal = st->signal; b.caps = le16_to_cpu(m->u.beacon.capab_info); b.interval = le16_to_cpu(m->u.beacon.beacon_int);\n"
+        "  b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);\n"
+        "  nw_extract_he_ies(ie, full_len, &b);",
     ),
     (
         "int nw_wifi_bss_count(void) { return g_nbss; }",
@@ -693,7 +1137,14 @@ patch_file("gen/src/nw_sta.c", [
     (
         "static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;",
         "static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;\n"
-        "static u16 g_scan_freqs[NW_SCAN_FREQ_MAX]; static u8 g_scan_nfreqs;",
+        "static u16 g_scan_freqs[NW_SCAN_FREQ_MAX]; static u8 g_scan_nfreqs;\n"
+        "void nw_sta_get_phy_snap(struct nw_sta_phy_snap *out) {\n"
+        "  if (!out) return;\n"
+        "  extern int hakios_dada_wifi_he_mode(void);\n"
+        "  *out = g_phy_snap;\n"
+        "  out->he_mode = (u8)hakios_dada_wifi_he_mode();\n"
+        "  out->rx_ba_mask = C.rx_ba_mask;\n"
+        "}",
     ),
     (
         "static void do_scan(const u8 *ssid, u8 len) {\n"
@@ -765,7 +1216,12 @@ patch_file("gen/src/nw_sta.c", [
         "static struct { int kind; u8 ssid[32]; u8 ssid_len; u8 bssid[6]; int has_bssid; char pass[65]; int pass_len; int has_pass; } g_req;",
         "struct nw_req_snap { int kind; u8 ssid[32]; u8 ssid_len; u8 bssid[6]; int has_bssid; char pass[65]; int pass_len; int has_pass; };\n"
         "static struct nw_req_snap g_req, g_conn_req;\n"
-        "static volatile unsigned g_tx_submitted;",
+        "static volatile unsigned g_tx_submitted;\n"
+        "static void (*g_rx_ex)(const uint8_t *eth, size_t len, uint32_t csum_flags);\n"
+        "static u8 g_tx_next_csum;\n"
+        "static struct txq_item *g_txq_pool;\n"
+        "static unsigned g_txq_pool_n;\n"
+        "void nw_wifi_set_rx_ex(void (*fn)(const uint8_t *eth, size_t len, uint32_t csum_flags)) { g_rx_ex = fn; }",
     ),
     (
         "  u8 gtk[32]; int gtk_len, gtk_idx; int m4_done; u64 m4_at; u64 hb_at; unsigned hb_frames, hb_beacons, hb_quiet; u64 bmiss_at; unsigned bmiss_frames;",
@@ -777,10 +1233,50 @@ patch_file("gen/src/nw_sta.c", [
         "  sta->link[0] = &sta->deflink; sta->max_rx_aggregation_subframes = 64; sta->deflink.rx_nss = 1; sta->deflink.bandwidth = cap_bandwidth(); C.rx_ba_mask = 0;",
     ),
     (
-        "  if (vht && vht[1] >= 5 && primary >= 4900) {",
-        "  extern int hakios_dada_wifi_max_bw(void);\n"
+        "static u8 g_vht_ie[2 + sizeof(struct ieee80211_vht_cap)];\n"
+        "static unsigned g_ht_ie_len, g_vht_ie_len;\n"
+        "static enum nl80211_band g_cap_band;\n"
+        "static bool g_ht_on, g_vht_on;",
+        "static u8 g_vht_ie[2 + sizeof(struct ieee80211_vht_cap)];\n"
+        "static u8 g_he_ie[64];\n"
+        "static unsigned g_ht_ie_len, g_vht_ie_len, g_he_ie_len;\n"
+        "static enum nl80211_band g_cap_band;\n"
+        "static bool g_ht_on, g_vht_on, g_he_on;",
+    ),
+    (
+        "  if (vht && vht[1] >= 5 && primary >= 4900) {\n"
+        "    const u8 width = vht[2]; u32 centre = freq_of_index(vht[3], primary);\n"
+        "    if (width == 2 && vht[4] < 200) {                                /* 160 MHz: segment 0 is one half, segment 1 the other */\n"
+        "      u32 other = freq_of_index(vht[4], primary);\n"
+        "      if (other == centre - 40 || other == centre + 40) centre = (centre + other) / 2; }\n"
+        "    if (centre && (centre == primary - 30 || centre == primary - 10 || centre == primary + 10 || centre == primary + 30\n"
+        "                   || centre == primary - 50 || centre == primary + 50 || centre == primary - 70 || centre == primary + 70)) {\n"
+        "      g_center_freq1 = centre;\n"
+        "      if (width == 2) return NL80211_CHAN_WIDTH_160;\n"
+        "      if (width == 1) return NL80211_CHAN_WIDTH_80;\n"
+        "      if (width == 3 && vht[4] < 200) return NL80211_CHAN_WIDTH_80P80; } }",
+        "  extern int hakios_dada_wifi_max_bw(void), hakios_dada_wifi_he_mode(void);\n"
         "  int max_bw = hakios_dada_wifi_max_bw();\n"
-        "  if (max_bw >= 80 && vht && vht[1] >= 5 && primary >= 4900) {",
+        "  if (hakios_dada_wifi_he_mode() >= 2 && max_bw < 160) max_bw = 160;\n"
+        "  if (max_bw >= 80 && vht && vht[1] >= 5 && primary >= 4900) {\n"
+        "    const u8 width = vht[2]; u32 centre = freq_of_index(vht[3], primary);\n"
+        "    /* Wave-60b: support both legacy VHT width==2 and IEEE 802.11-2020 width==1 + ccfs1=centre+-40 MHz for 160 MHz. */\n"
+        "    if (max_bw >= 160 && width == 1 && vht[4] != 0 && vht[4] < 200) {\n"
+        "      u32 c160 = freq_of_index(vht[4], primary);\n"
+        "      if (c160 == centre - 40 || c160 == centre + 40) {\n"
+        "        g_center_freq1 = c160;\n"
+        "        return NL80211_CHAN_WIDTH_160;\n"
+        "      }\n"
+        "    }\n"
+        "    if (max_bw >= 160 && width == 2 && vht[4] < 200) {               /* 160 MHz: segment 0 is one half, segment 1 the other */\n"
+        "      u32 other = freq_of_index(vht[4], primary);\n"
+        "      if (other == centre - 40 || other == centre + 40) centre = (centre + other) / 2; }\n"
+        "    if (centre && (centre == primary - 30 || centre == primary - 10 || centre == primary + 10 || centre == primary + 30\n"
+        "                   || centre == primary - 50 || centre == primary + 50 || centre == primary - 70 || centre == primary + 70)) {\n"
+        "      g_center_freq1 = centre;\n"
+        "      if (max_bw >= 160 && width == 2) return NL80211_CHAN_WIDTH_160;\n"
+        "      if (width == 1 || width == 2) return NL80211_CHAN_WIDTH_80;\n"
+        "      if (width == 3 && vht[4] < 200) return NL80211_CHAN_WIDTH_80P80; } }",
     ),
     (
         "  if (!any40) return NL80211_CHAN_WIDTH_20;",
@@ -802,10 +1298,17 @@ patch_file("gen/src/nw_sta.c", [
         "    for (int i = max_nss; i < 4; i++) cap.mcs.rx_mask[i] = 0;",
     ),
     (
+        "  g_ht_ie_len = g_vht_ie_len = 0; g_ht_on = g_vht_on = false; g_cap_band = band;",
+        "  g_ht_ie_len = g_vht_ie_len = g_he_ie_len = 0; g_ht_on = g_vht_on = g_he_on = false; g_cap_band = band;",
+    ),
+    (
         "  if (sb->vht_cap.vht_supported && band != NL80211_BAND_2GHZ) {\n"
         "    struct ieee80211_vht_cap cap; memset(&cap, 0, sizeof cap);\n"
         "    cap.vht_cap_info = cpu_to_le32(sb->vht_cap.cap);\n"
-        "    memcpy(&cap.supp_mcs, &sb->vht_cap.vht_mcs, sizeof cap.supp_mcs);",
+        "    memcpy(&cap.supp_mcs, &sb->vht_cap.vht_mcs, sizeof cap.supp_mcs);\n"
+        "    g_vht_ie[0] = WLAN_EID_VHT_CAPABILITY; g_vht_ie[1] = sizeof cap; memcpy(g_vht_ie + 2, &cap, sizeof cap);\n"
+        "    g_vht_ie_len = 2 + sizeof cap; g_vht_on = true;\n"
+        "  }",
         "  if (ht_en && vht_en && sb->vht_cap.vht_supported && band != NL80211_BAND_2GHZ) {\n"
         "    struct ieee80211_vht_cap cap; memset(&cap, 0, sizeof cap);\n"
         "    cap.vht_cap_info = cpu_to_le32(sb->vht_cap.cap);\n"
@@ -814,12 +1317,57 @@ patch_file("gen/src/nw_sta.c", [
         "      u16 rm = le16_to_cpu(cap.supp_mcs.rx_mcs_map), tm = le16_to_cpu(cap.supp_mcs.tx_mcs_map);\n"
         "      for (int i = max_nss; i < 8; i++) { rm |= (u16)(3u << (2 * i)); tm |= (u16)(3u << (2 * i)); }\n"
         "      cap.supp_mcs.rx_mcs_map = cpu_to_le16(rm); cap.supp_mcs.tx_mcs_map = cpu_to_le16(tm);\n"
-        "    }",
+        "    }\n"
+        "    g_vht_ie[0] = WLAN_EID_VHT_CAPABILITY; g_vht_ie[1] = sizeof cap; memcpy(g_vht_ie + 2, &cap, sizeof cap);\n"
+        "    g_vht_ie_len = 2 + sizeof cap; g_vht_on = true;\n"
+        "  }\n"
+        "  { extern int hakios_dada_wifi_he_mode(void);\n"
+        "    int he_mode = hakios_dada_wifi_he_mode();\n"
+        "    const struct ieee80211_sband_iftype_data *iftd = (he_mode >= 1 && ht_en && C.ap.he_cap_len >= 25) ?\n"
+        "        ieee80211_get_sband_iftype_data(sb, NL80211_IFTYPE_STATION) : 0;\n"
+        "    if (iftd && iftd->he_cap.has_he) {\n"
+        "      struct ieee80211_he_cap_elem he_elem = iftd->he_cap.he_cap_elem;\n"
+        "      u8 cw = he_elem.phy_cap_info[0];\n"
+        "      cw &= (u8)~(IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G);\n"
+        "      if (g_width != NL80211_CHAN_WIDTH_160) cw &= (u8)~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;\n"
+        "      if (!wide) cw &= (u8)~(IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G | IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G);\n"
+        "      he_elem.phy_cap_info[0] = cw;\n"
+        "      he_elem.phy_cap_info[3] &= (u8)~IEEE80211_HE_PHY_CAP3_SU_BEAMFORMER;\n"
+        "      he_elem.phy_cap_info[4] = 0;\n"
+        "      he_elem.phy_cap_info[5] &= (u8)~(IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_UNDER_80MHZ_MASK | IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_ABOVE_80MHZ_MASK);\n"
+        "      he_elem.phy_cap_info[6] &= (u8)~IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT;\n"
+        "      u16 rx80 = le16_to_cpu(iftd->he_cap.he_mcs_nss_supp.rx_mcs_80);\n"
+        "      u16 tx80 = le16_to_cpu(iftd->he_cap.he_mcs_nss_supp.tx_mcs_80);\n"
+        "      u16 rx160 = le16_to_cpu(iftd->he_cap.he_mcs_nss_supp.rx_mcs_160);\n"
+        "      u16 tx160 = le16_to_cpu(iftd->he_cap.he_mcs_nss_supp.tx_mcs_160);\n"
+        "      for (int i = max_nss; i < 8; i++) {\n"
+        "        u16 m = (u16)(3u << (2 * i)); rx80 |= m; tx80 |= m; rx160 |= m; tx160 |= m;\n"
+        "      }\n"
+        "      bool has160 = !!(cw & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G);\n"
+        "      unsigned mcs_sz = has160 ? 8u : 4u;\n"
+        "      unsigned body = 1u + sizeof(he_elem) + mcs_sz;\n"
+        "      if (2u + body <= sizeof(g_he_ie)) {\n"
+        "        g_he_ie[0] = WLAN_EID_EXTENSION; g_he_ie[1] = (u8)body; g_he_ie[2] = WLAN_EID_EXT_HE_CAPABILITY;\n"
+        "        memcpy(g_he_ie + 3, &he_elem, sizeof(he_elem));\n"
+        "        u8 *mp = g_he_ie + 3 + sizeof(he_elem);\n"
+        "        __le16 v; v = cpu_to_le16(rx80); memcpy(mp, &v, 2); v = cpu_to_le16(tx80); memcpy(mp + 2, &v, 2);\n"
+        "        if (has160) { v = cpu_to_le16(rx160); memcpy(mp + 4, &v, 2); v = cpu_to_le16(tx160); memcpy(mp + 6, &v, 2); }\n"
+        "        g_he_ie_len = 2u + body; g_he_on = true;\n"
+        "      }\n"
+        "    }\n"
+        "  }",
+    ),
+    (
+        "static void send_assoc(void) {\n"
+        "  struct sk_buff *skb = new_frame(256); if (!skb) return;",
+        "static void send_assoc(void) {\n"
+        "  struct sk_buff *skb = new_frame(320); if (!skb) return;",
     ),
     (
         "  if (g_vht_ie_len) skb_put_data(skb, g_vht_ie, g_vht_ie_len);\n"
         "  tx_frame(skb); }",
         "  if (g_vht_ie_len) skb_put_data(skb, g_vht_ie, g_vht_ie_len);\n"
+        "  if (g_he_ie_len) skb_put_data(skb, g_he_ie, g_he_ie_len);\n"
         "  { static const u8 wmm_ie[] = { 0xdd, 7, 0x00, 0x50, 0xf2, 2, 0, 1, 0 };\n"
         "    skb_put_data(skb, wmm_ie, sizeof wmm_ie); }\n"
         "  tx_frame(skb); }",
@@ -849,8 +1397,58 @@ patch_file("gen/src/nw_sta.c", [
         "    } }",
     ),
     (
+        "  lx_log(6, \"wifi: peer HT %s cap %04x, VHT %s cap %08x, %d stream%s, width %d\", sta->deflink.ht_cap.ht_supported ? \"yes\" : \"no\", sta->deflink.ht_cap.cap,\n"
+        "         sta->deflink.vht_cap.vht_supported ? \"yes\" : \"no\", sta->deflink.vht_cap.cap, sta->deflink.rx_nss, sta->deflink.rx_nss == 1 ? \"\" : \"s\", sta->deflink.bandwidth);",
+        "  if (g_he_on && sta->deflink.ht_cap.ht_supported && C.ap.he_cap_len >= 25) {\n"
+        "    const struct ieee80211_sband_iftype_data *iftd = ieee80211_get_sband_iftype_data(sb, NL80211_IFTYPE_STATION);\n"
+        "    if (iftd && iftd->he_cap.has_he) {\n"
+        "      struct ieee80211_sta_he_cap *hc = &sta->deflink.he_cap;\n"
+        "      memset(hc, 0, sizeof *hc);\n"
+        "      memcpy(&hc->he_cap_elem, C.ap.he_cap, sizeof(hc->he_cap_elem));\n"
+        "      hc->he_cap_elem.phy_cap_info[0] &= iftd->he_cap.he_cap_elem.phy_cap_info[0];\n"
+        "      hc->he_cap_elem.phy_cap_info[0] &= (u8)~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G;\n"
+        "      if (g_width != NL80211_CHAN_WIDTH_160) hc->he_cap_elem.phy_cap_info[0] &= (u8)~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;\n"
+        "      hc->he_cap_elem.phy_cap_info[3] &= (u8)~IEEE80211_HE_PHY_CAP3_SU_BEAMFORMER;\n"
+        "      hc->he_cap_elem.phy_cap_info[4] = 0;\n"
+        "      hc->he_cap_elem.phy_cap_info[5] &= (u8)~(IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_UNDER_80MHZ_MASK | IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_ABOVE_80MHZ_MASK);\n"
+        "      hc->he_cap_elem.phy_cap_info[6] &= (u8)~IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT;\n"
+        "      const u8 *mp = C.ap.he_cap + sizeof(hc->he_cap_elem);\n"
+        "      memcpy(&hc->he_mcs_nss_supp.rx_mcs_80, mp, 2);\n"
+        "      memcpy(&hc->he_mcs_nss_supp.tx_mcs_80, mp + 2, 2);\n"
+        "      if ((hc->he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) && C.ap.he_cap_len >= 29) {\n"
+        "        memcpy(&hc->he_mcs_nss_supp.rx_mcs_160, mp + 4, 2);\n"
+        "        memcpy(&hc->he_mcs_nss_supp.tx_mcs_160, mp + 6, 2);\n"
+        "      } else {\n"
+        "        hc->he_mcs_nss_supp.rx_mcs_160 = cpu_to_le16(0xffffu);\n"
+        "        hc->he_mcs_nss_supp.tx_mcs_160 = cpu_to_le16(0xffffu);\n"
+        "      }\n"
+        "      hc->he_mcs_nss_supp.rx_mcs_80p80 = cpu_to_le16(0xffffu);\n"
+        "      hc->he_mcs_nss_supp.tx_mcs_80p80 = cpu_to_le16(0xffffu);\n"
+        "      hc->has_he = true;\n"
+        "      g_vif->bss_conf.he_support = true;\n"
+        "      if (C.ap.he_op_len >= 6) {\n"
+        "        u32 op = (u32)C.ap.he_op[0] | ((u32)C.ap.he_op[1] << 8) | ((u32)C.ap.he_op[2] << 16);\n"
+        "        g_vif->bss_conf.he_oper.params = op;\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  memset(&g_phy_snap, 0, sizeof g_phy_snap);\n"
+        "  g_phy_snap.ht_on = sta->deflink.ht_cap.ht_supported ? 1 : 0;\n"
+        "  g_phy_snap.vht_on = sta->deflink.vht_cap.vht_supported ? 1 : 0;\n"
+        "  g_phy_snap.he_on = sta->deflink.he_cap.has_he ? 1 : 0;\n"
+        "  g_phy_snap.ap_he = C.ap.he_cap_len >= 25 ? 1 : 0;\n"
+        "  g_phy_snap.peer_nss = sta->deflink.rx_nss;\n"
+        "  g_phy_snap.peer_bw = (u8)sta->deflink.bandwidth;\n"
+        "  g_phy_snap.width_mhz = g_width == NL80211_CHAN_WIDTH_160 ? 160 : (g_width == NL80211_CHAN_WIDTH_80 ? 80 : (g_width == NL80211_CHAN_WIDTH_40 ? 40 : 20));\n"
+        "  memcpy(g_phy_snap.bssid, C.ap.bssid, 6);\n"
+        "  lx_log(6, \"wifi: peer HT %s cap %04x, VHT %s cap %08x, HE %s (ap_he=%u), %d stream%s, width %u MHz\", sta->deflink.ht_cap.ht_supported ? \"yes\" : \"no\", sta->deflink.ht_cap.cap,\n"
+        "         sta->deflink.vht_cap.vht_supported ? \"yes\" : \"no\", sta->deflink.vht_cap.cap, sta->deflink.he_cap.has_he ? \"yes\" : \"no\", (unsigned)g_phy_snap.ap_he,\n"
+        "         sta->deflink.rx_nss, sta->deflink.rx_nss == 1 ? \"\" : \"s\", (unsigned)g_phy_snap.width_mhz);",
+    ),
+    (
         "  struct ieee80211_tx_control ctl = { .sta = is_multicast_ether_addr(e) ? 0 : C.sta };\n"
         "  C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb); }",
+        "  skb->ip_summed = g_tx_next_csum ? CHECKSUM_PARTIAL : CHECKSUM_NONE; g_tx_next_csum = 0;\n"
         "  struct ieee80211_tx_control ctl = { .sta = C.sta };\n"
         "  { static unsigned big_n, post_n;\n"
         "    if (len >= 400 || post_n > 0) {\n"
@@ -866,6 +1464,10 @@ patch_file("gen/src/nw_sta.c", [
         "    extern u32 hakios_dada_wifi_tx_pace_ms(void); u32 pms = hakios_dada_wifi_tx_pace_ms();\n"
         "    if (pms) lx_delay_ms(pms);\n"
         "  } }",
+    ),
+    (
+        "  if (g_ev.rx) g_ev.rx(eth, 14 + plen);",
+        "  if (g_rx_ex) g_rx_ex(eth, 14 + plen, 0u); else if (g_ev.rx) g_ev.rx(eth, 14 + plen);",
     ),
     (
         "  g_ops->link_info_changed(g_hw, g_vif, &g_vif->bss_conf, BSS_CHANGED_BSSID | BSS_CHANGED_TXPOWER);",
@@ -1031,11 +1633,20 @@ patch_file("gen/src/nw_sta.c", [
         "static void teardown(int notify_lost, int reason) {\n  if (C.sta) {\n    stop_all_rx_ba();\n    if (C.ptk_key)",
     ),
     (
+        " nw_wifi_chanctx_set(0); lx_free(C.ctx); C.ctx = 0; }\n"
+        "  nw_wifi_bss_set(0, 0, 0, 0);",
+        " nw_wifi_chanctx_set(0); lx_free(C.ctx); C.ctx = 0; }\n"
+        "  nw_wifi_bss_set(0, 0, 0, 0);\n"
+        "  g_vif->bss_conf.he_support = false; g_vif->bss_conf.he_oper.params = 0;\n"
+        "  memset(&g_phy_snap, 0, sizeof g_phy_snap);",
+    ),
+    (
         "  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0;",
         "  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0;\n"
         "  C.quiet_diag_at = 0; C.bmiss_at = 0; C.bmiss_probes = 0; C.ap_rx_frames = 0;\n"
-        "  { struct txq_item *stale; lock(); stale = g_txq_head; g_txq_head = g_txq_tail = 0; g_txq_n = 0; unlock();\n"
-        "    while (stale) { struct txq_item *nx = stale->next; lx_free(stale); stale = nx; } }",
+        "  { struct txq_item *stale, *pool; lock(); stale = g_txq_head; g_txq_head = g_txq_tail = 0; g_txq_n = 0; pool = g_txq_pool; g_txq_pool = 0; g_txq_pool_n = 0; unlock();\n"
+        "    while (stale) { struct txq_item *nx = stale->next; lx_free(stale); stale = nx; }\n"
+        "    while (pool) { struct txq_item *nx = pool->next; lx_free(pool); pool = nx; } }",
     ),
     (
         "void nw_sta_ready(struct ieee80211_hw *hw) {\n  int r; g_hw = hw; g_ops = nw_wifi_ops(); nw_wifi_stats.stage = 3;",
@@ -1147,8 +1758,9 @@ patch_file("gen/src/nw_sta.c", [
         "        /* Wave-9: HW-decrypted/decapped post-PTK GTK/PTK rekey EAPOL frames arrive as 802.3! */\n"
         "        if (C.secure && C.state >= NW_STA_KEYS && !memcmp(skb->data + 6, C.ap.bssid, 6))\n"
         "          handle_eapol(skb->data + 14, skb->len - 14);\n"
-        "      } else if (skb->len >= 14 && C.state >= NW_STA_KEYS && g_ev.rx) {\n"
-        "        g_ev.rx(skb->data, skb->len);\n"
+        "      } else if (skb->len >= 14 && C.state >= NW_STA_KEYS) {\n"
+        "        if (g_rx_ex) g_rx_ex(skb->data, skb->len, (skb->ip_summed == CHECKSUM_UNNECESSARY) ? 1u : 0u);\n"
+        "        else if (g_ev.rx) g_ev.rx(skb->data, skb->len);\n"
         "      }\n"
         "      return; } }",
     ),
@@ -1227,24 +1839,67 @@ patch_file("gen/src/nw_sta.c", [
         "  if (len < 14 || len > 2000) return -1; if (g_txq_n >= 128) return -2;\n"
         "  struct txq_item *it = lx_plat->alloc(sizeof *it + len); if (!it) return -3; it->len = len; it->next = 0; memcpy(it->data, eth, len);\n"
         "  lock(); if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it; g_txq_tail = it; g_txq_n++; unlock(); return 0; }",
-        "/* Wave-17: O(1) whole-batch TX dequeue (1 spinlock/burst), 256-entry queue & pure-TX active counter. */\n"
+        "/* Wave-60: 2048-entry TX queue + O(1) pooled txq_item freelist (0 steady-state kalloc/kfree) + HW TX csum flag. */\n"
+        "#define NW_TXQ_CAP 2048u\n"
+        "#define NW_TXQ_POOL_MAX 256u\n"
+        "#define NW_TXQ_ITEM_DATA 2000u\n"
+        "#define NW_TXQ_LEN_CSUM 0x8000u\n"
         "static void send_queued(void) {\n"
-        "  struct txq_item *batch;\n"
+        "  struct txq_item *batch, *recycle_h = 0, *recycle_t = 0;\n"
+        "  unsigned recycle_n = 0;\n"
         "  lock(); batch = g_txq_head; g_txq_head = g_txq_tail = 0; g_txq_n = 0; unlock();\n"
         "  while (batch) {\n"
         "    struct txq_item *it = batch; batch = it->next;\n"
-        "    if (C.state == NW_STA_UP && it->len >= 14) { tx_eth(it->data, it->len); __atomic_fetch_add(&g_tx_submitted, 1u, __ATOMIC_RELAXED); }\n"
-        "    lx_free(it); } }\n"
+        "    unsigned raw_len = (unsigned)(it->len & 0x7fffu);\n"
+        "    u8 csum = (it->len & NW_TXQ_LEN_CSUM) ? 1u : 0u;\n"
+        "    if (C.state == NW_STA_UP && raw_len >= 14) {\n"
+        "      g_tx_next_csum = csum;\n"
+        "      tx_eth(it->data, raw_len);\n"
+        "      g_tx_next_csum = 0;\n"
+        "      __atomic_fetch_add(&g_tx_submitted, 1u, __ATOMIC_RELAXED);\n"
+        "    }\n"
+        "    if (recycle_n < NW_TXQ_POOL_MAX) {\n"
+        "      it->next = recycle_h; recycle_h = it; if (!recycle_t) recycle_t = it; recycle_n++;\n"
+        "    } else {\n"
+        "      lx_free(it);\n"
+        "    }\n"
+        "  }\n"
+        "  if (recycle_h) {\n"
+        "    struct txq_item *overflow = 0;\n"
+        "    lock();\n"
+        "    if (g_txq_pool_n + recycle_n <= NW_TXQ_POOL_MAX) {\n"
+        "      recycle_t->next = g_txq_pool; g_txq_pool = recycle_h; g_txq_pool_n += recycle_n;\n"
+        "    } else {\n"
+        "      while (recycle_h && g_txq_pool_n < NW_TXQ_POOL_MAX) {\n"
+        "        struct txq_item *nx = recycle_h->next; recycle_h->next = g_txq_pool; g_txq_pool = recycle_h; g_txq_pool_n++; recycle_h = nx;\n"
+        "      }\n"
+        "      overflow = recycle_h;\n"
+        "    }\n"
+        "    unlock();\n"
+        "    while (overflow) { struct txq_item *nx = overflow->next; lx_free(overflow); overflow = nx; }\n"
+        "  }\n"
+        "}\n"
         "unsigned nw_sta_tx_submitted(void) { return __atomic_load_n(&g_tx_submitted, __ATOMIC_RELAXED); }\n"
         "int nw_sta_tx_pending(void) { return __atomic_load_n(&g_txq_n, __ATOMIC_RELAXED) != 0; }\n"
-        "int nw_wifi_tx(const uint8_t *eth, size_t len) {\n"
-        "  if (len < 14 || len > 2000) return -1;\n"
-        "  if (__atomic_load_n(&g_txq_n, __ATOMIC_RELAXED) >= 256u) return -2;\n"
-        "  struct txq_item *it = lx_plat->alloc(sizeof *it + len); if (!it) return -3; it->len = (u16)len; it->next = 0; memcpy(it->data, eth, len);\n"
+        "int nw_wifi_tx_ex(const uint8_t *eth, size_t len, uint32_t csum_flags) {\n"
+        "  if (len < 14 || len > NW_TXQ_ITEM_DATA) return -1;\n"
+        "  if (__atomic_load_n(&g_txq_n, __ATOMIC_RELAXED) >= NW_TXQ_CAP) return -2;\n"
+        "  struct txq_item *it = 0;\n"
         "  lock();\n"
-        "  if (g_txq_n >= 256u) { unlock(); lx_free(it); return -2; }\n"
+        "  if (g_txq_n >= NW_TXQ_CAP) { unlock(); return -2; }\n"
+        "  if (g_txq_pool) { it = g_txq_pool; g_txq_pool = it->next; g_txq_pool_n--; }\n"
+        "  unlock();\n"
+        "  if (!it) { it = lx_plat->alloc(sizeof *it + NW_TXQ_ITEM_DATA); if (!it) return -3; }\n"
+        "  it->len = (u16)len | (csum_flags ? NW_TXQ_LEN_CSUM : 0u); it->next = 0; memcpy(it->data, eth, len);\n"
+        "  lock();\n"
+        "  if (g_txq_n >= NW_TXQ_CAP) {\n"
+        "    if (g_txq_pool_n < NW_TXQ_POOL_MAX) { it->next = g_txq_pool; g_txq_pool = it; g_txq_pool_n++; unlock(); }\n"
+        "    else { unlock(); lx_free(it); }\n"
+        "    return -2;\n"
+        "  }\n"
         "  if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it;\n"
-        "  g_txq_tail = it; g_txq_n++; unlock(); return 0; }",
+        "  g_txq_tail = it; g_txq_n++; unlock(); return 0; }\n"
+        "int nw_wifi_tx(const uint8_t *eth, size_t len) { return nw_wifi_tx_ex(eth, len, 0u); }",
     ),
     (
         "void nw_sta_run(void) {\n"
@@ -1329,8 +1984,9 @@ patch_file("gen/src/nw_sta.c", [
     (
         "  g_scan_running = 0; g_connect_waits = 0; memset(&C, 0, sizeof C); C.state = NW_STA_OFF;",
         "  g_scan_running = 0; g_connect_waits = 0; memset(&g_conn_req, 0, sizeof g_conn_req); memset(&C, 0, sizeof C); C.state = NW_STA_OFF;\n"
-        "  { struct txq_item *stale; lock(); stale = g_txq_head; g_txq_head = g_txq_tail = 0; g_txq_n = 0; unlock();\n"
-        "    while (stale) { struct txq_item *nx = stale->next; lx_free(stale); stale = nx; } }",
+        "  { struct txq_item *stale, *pool; lock(); stale = g_txq_head; g_txq_head = g_txq_tail = 0; g_txq_n = 0; pool = g_txq_pool; g_txq_pool = 0; g_txq_pool_n = 0; unlock();\n"
+        "    while (stale) { struct txq_item *nx = stale->next; lx_free(stale); stale = nx; }\n"
+        "    while (pool) { struct txq_item *nx = pool->next; lx_free(pool); pool = nx; } }",
     ),
 ])
 print("ATH12K_PATCHES_APPLIED_OK")
@@ -1348,16 +2004,22 @@ $CC $CFLAGS -c "$WORK/gen/src/nw_sta.c" -o "$WORK/obj/nw_sta.o" &
 $CC $CFLAGS -c "$WORK/gen/src/nw_mac80211.c" -o "$WORK/obj/nw_mac80211.o" &
 $CC $CFLAGS -c "$WORK/gen/src/nw_mhi.c" -o "$WORK/obj/nw_mhi.o" &
 $CC $CFLAGS -c "$WORK/gen/src/nw_net.c" -o "$WORK/obj/nw_net.o" &
+$CC $CFLAGS -c "$WORK/gen/src/lx_rt.c" -o "$WORK/obj/lx_rt.o" &
 $CC $CFLAGS -c "$WORK/gen/ath12k-src/wifi7/dp_rx.c" -o "$WORK/obj/ath12k_wifi7_dp_rx.o" &
-for f in pci reg wmi core mac dp_peer dp_rx; do
+$CC $CFLAGS -c "$WORK/gen/ath12k-src/wifi7/dp_tx.c" -o "$WORK/obj/ath12k_wifi7_dp_tx.o" &
+for f in pci reg wmi core mac dp dp_peer dp_rx dp_htt; do
   $CC $CFLAGS -c "$WORK/gen/ath12k-src/$f.c" -o "$WORK/obj/ath12k_$f.o" &
 done
 wait
 
-# Wave-10 anti-shadowing guard: prove dp_rx.c actually expanded patched $WORK/gen/ath12k-src/dp.h macros!
+# Wave-60 anti-shadowing guard: prove dp_rx.c actually expanded patched $WORK/gen/ath12k-src/dp.h macros!
 $CC $CFLAGS -E -dM "$WORK/gen/ath12k-src/dp_rx.c" > "$WORK/out/dp_rx_macros.txt"
-grep -Eq '^#define DP_RXDMA_BUF_RING_SIZE[[:space:]]+1024$' "$WORK/out/dp_rx_macros.txt" || {
+grep -Eq '^#define DP_RXDMA_BUF_RING_SIZE[[:space:]]+4096$' "$WORK/out/dp_rx_macros.txt" || {
   echo "build_ath12k_nx789j.sh: DP_RXDMA_BUF_RING_SIZE macro shadowed or wrong!" >&2
+  exit 1
+}
+grep -Eq '^#define DP_RX_MAC_BUF_RING_SIZE[[:space:]]+2048$' "$WORK/out/dp_rx_macros.txt" || {
+  echo "build_ath12k_nx789j.sh: DP_RX_MAC_BUF_RING_SIZE macro shadowed or wrong!" >&2
   exit 1
 }
 grep -Eq '^#define DP_RXDMA_MON_STATUS_RING_SIZE[[:space:]]+128$' "$WORK/out/dp_rx_macros.txt" || {
@@ -1372,7 +2034,7 @@ KERNEL="hakios_dada_wifi_note hakios_dada_wifi_rddm_seen hakios_dada_wifi_cbc_co
   hakios_dada_wifi_quiet_diag hakios_dada_wifi_verbose hakios_dada_wifi_skb_dma_alloc \
   hakios_dada_wifi_coex hakios_dada_wifi_htt_stats hakios_dada_wifi_no_async_sbs hakios_dada_wifi_post_hot_rst \
   hakios_dada_wifi_max_bw hakios_dada_wifi_settle_ms \
-  hakios_dada_wifi_max_nss hakios_dada_wifi_ht_en hakios_dada_wifi_vht_en hakios_dada_wifi_vdev_ac hakios_dada_wifi_tx_pace_ms \
+  hakios_dada_wifi_max_nss hakios_dada_wifi_ht_en hakios_dada_wifi_vht_en hakios_dada_wifi_vdev_ac hakios_dada_wifi_he_mode hakios_dada_wifi_tx_pace_ms \
   hakios_dada_wifi_vcmode hakios_dada_wifi_credits \
   hakios_dada_wifi_cycle hakios_dada_wifi_settle hakios_dada_wifi_skip_nss hakios_dada_wifi_idle_ps hakios_dada_wifi_sta_ps \
   hakios_dada_wifi_hw_mode hakios_dada_wifi_sar hakios_dada_wifi_passive hakios_dada_wifi_nm_modem \

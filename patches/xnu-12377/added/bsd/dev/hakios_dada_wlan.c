@@ -59,6 +59,7 @@ struct nw_wifi_events {
 struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
 extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
 extern void nw_wifi_set_events(const struct nw_wifi_events *ev) __attribute__((weak));
+extern void nw_wifi_set_rx_ex(void (*fn)(const uint8_t *eth, size_t len, uint32_t csum_flags)) __attribute__((weak));
 extern int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak));
 extern int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint16_t *freqs_mhz, size_t freq_count) __attribute__((weak));
 extern bool redwood_sta_has_urgent_work(void) __attribute__((weak));
@@ -68,7 +69,15 @@ extern int nw_wifi_bss_get(int i, struct nw_bss_info *out) __attribute__((weak))
 extern int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak));
 extern void nw_wifi_disconnect(void) __attribute__((weak));
 extern int nw_wifi_tx(const uint8_t *eth, size_t len) __attribute__((weak));
+extern int nw_wifi_tx_ex(const uint8_t *eth, size_t len, uint32_t csum_flags) __attribute__((weak));
 extern void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak));
+extern void nw_wifi_phy_state(char *buf, int size) __attribute__((weak));
+extern int hakios_dada_wifi_he_mode(void) __attribute__((weak));
+extern void hakios_dada_wifi_set_he_mode(uint32_t mode) __attribute__((weak));
+extern void redwood_net_input_queue_csum(const uint8_t *frame, size_t length, bool hw_csum_ok) __attribute__((weak));
+extern void redwood_net_set_csum_offload(uint32_t mode) __attribute__((weak));
+extern uint32_t redwood_net_get_csum_offload(void) __attribute__((weak));
+extern void redwood_net_get_csum_stats(uint64_t *rx_hw_ok, uint64_t *rx_sw_fb, uint64_t *tx_hw_req) __attribute__((weak));
 
 extern void hakios_dada_wifi_wake_tx(void) __attribute__((weak));
 
@@ -1040,12 +1049,22 @@ link_transmit(mbuf_t packet, size_t length)
 	bool did_ring_bp = false;
 	bool ok = false;
 	uint32_t bp_attempt = 0u, oom_attempt = 0u;
+	uint32_t tx_csum_flags = 0u;
 
-	if (packet == NULL || length < 14u || length > REDWOOD_NET_FRAME_MAX || nw_wifi_tx == NULL ||
+	if (packet == NULL || length < 14u || length > REDWOOD_NET_FRAME_MAX ||
+	    (nw_wifi_tx == NULL && nw_wifi_tx_ex == NULL) ||
 	    __atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u) {
 		__atomic_fetch_add(&tx_dropped, 1ULL, __ATOMIC_RELAXED);
 		return false;
 	}
+#if !defined(_STUB_KPI_MBUF_H_) && !defined(_V17_W_FULL_MBUF_H_)
+	if (redwood_net_get_csum_offload != NULL && redwood_net_get_csum_offload() >= 2u) {
+		mbuf_csum_request_flags_t csum_req = 0;
+		if (mbuf_get_csum_requested(packet, &csum_req, NULL) == 0 && csum_req != 0) {
+			tx_csum_flags = 1u;
+		}
+	}
+#endif
 #if !defined(_STUB_KPI_MBUF_H_)
 	/* Wave-17 zero-copy contiguous single-mbuf TX fast-path (0 mbuf_copydata, 0 locks). */
 	if (mbuf_next(packet) == NULL && mbuf_len(packet) >= length) {
@@ -1065,7 +1084,8 @@ link_transmit(mbuf_t packet, size_t length)
 	is_dns = !is_ctrl && wlan_is_dns_udp_frame(frame_ptr, length);
 	weak_sig = wlan_rssi_is_weak_cached();
 	for (;;) {
-		int rc = nw_wifi_tx(frame_ptr, length);
+		int rc = (nw_wifi_tx_ex != NULL) ? nw_wifi_tx_ex(frame_ptr, length, tx_csum_flags) :
+		    nw_wifi_tx(frame_ptr, length);
 
 		if (rc == 0) {
 			uint64_t now_tx = cont_ms();
@@ -1294,17 +1314,22 @@ hakios_dada_wlan_on_fw_recovered(void)
 static inline bool wlan_is_dhcpv4_ack(const uint8_t *eth, size_t len);
 
 static void
-ev_rx(const uint8_t *eth, size_t len)
+ev_rx_ex(const uint8_t *eth, size_t len, uint32_t csum_flags)
 {
 	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	uint8_t hdr[96];
+	size_t hdr_len;
 	bool dark, is_ctrl;
 
 	if (eth == NULL || len < 14) {
 		return;
 	}
+	/* Wave-60: copy <=96 B L2/L3/L4 header once into L1-cached stack to avoid uncached Normal-NC byte reads. */
+	hdr_len = len < sizeof(hdr) ? len : sizeof(hdr);
+	memcpy(hdr, eth, hdr_len);
 	/* Wave-17 single-pass L2 classification + batch-amortized timestamp: avoids 3x header re-parse & 64x cont_ms() per burst. */
 	dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-	is_ctrl = wlan_is_ctrl_l2_frame(eth, len);
+	is_ctrl = wlan_is_ctrl_l2_frame(hdr, hdr_len);
 	if (dark) {
 		if (__atomic_load_n(&last_ctrl_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
 			__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
@@ -1312,7 +1337,7 @@ ev_rx(const uint8_t *eth, size_t len)
 		if (__atomic_load_n(&last_dns_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
 			__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 		}
-		if ((eth[0] & 1u) != 0u && !is_ctrl) {
+		if ((hdr[0] & 1u) != 0u && !is_ctrl) {
 			__atomic_fetch_add(&dark_mcast_dropped, 1ULL, __ATOMIC_RELAXED);
 			return;
 		}
@@ -1321,7 +1346,7 @@ ev_rx(const uint8_t *eth, size_t len)
 			__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
 		}
 	} else if (__atomic_load_n(&last_dns_tx_ms, __ATOMIC_RELAXED) != 0ULL &&
-	    wlan_is_dns_udp_frame(eth, len)) {
+	    wlan_is_dns_udp_frame(hdr, hdr_len)) {
 		__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&rx_frames, 1ULL, __ATOMIC_RELAXED);
@@ -1336,11 +1361,15 @@ ev_rx(const uint8_t *eth, size_t len)
 	if (__atomic_load_n(&pkt_log_left, __ATOMIC_RELAXED) != 0u) {
 		log_l2_diag("rx", eth, len);
 	}
-	redwood_net_input_queue(eth, len);
+	if (redwood_net_input_queue_csum != NULL) {
+		redwood_net_input_queue_csum(eth, len, (csum_flags & 1u) != 0u);
+	} else {
+		redwood_net_input_queue(eth, len);
+	}
 	if (is_ctrl) {
 		/* Flush EAPOL/ARP/DHCPv4/ICMPv6-RA/NDP/DHCPv6 immediately so control plane never waits for batching */
 		__atomic_fetch_add(&ctrl_fast_flushes, 1ULL, __ATOMIC_RELAXED);
-		if (wlan_is_arp_ndp_dhcp_frame(eth, len)) {
+		if (wlan_is_arp_ndp_dhcp_frame(hdr, hdr_len)) {
 			__atomic_fetch_add(&arp_ndp_rx_frames, 1ULL, __ATOMIC_RELAXED);
 		}
 		__atomic_store_n(&rx_batch_pending, 0u, __ATOMIC_RELEASE);
@@ -1350,6 +1379,12 @@ ev_rx(const uint8_t *eth, size_t len)
 	}
 }
 
+static void
+ev_rx(const uint8_t *eth, size_t len)
+{
+	ev_rx_ex(eth, len, 0u);
+}
+
 static const struct nw_wifi_events wlan_events = { ev_scan, ev_join, ev_lost, ev_rx };
 
 void
@@ -1357,6 +1392,9 @@ hakios_dada_wlan_events(void)
 {
 	if (nw_wifi_set_events != NULL) {
 		nw_wifi_set_events(&wlan_events);
+	}
+	if (nw_wifi_set_rx_ex != NULL) {
+		nw_wifi_set_rx_ex(ev_rx_ex);
 	}
 }
 
@@ -1618,6 +1656,123 @@ sysctl_nx789j_wifi_rddm_info(__unused struct sysctl_oid *oidp, __unused void *ar
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_rddm_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_wifi_rddm_info, "A",
     "NX789J WCN7860 read-only non-PII RDDM/Q6-SFR & 5G failover diagnostics");
+
+static int
+sysctl_nx789j_wifi_csum_offload(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int cur = (redwood_net_get_csum_offload != NULL) ? (int)redwood_net_get_csum_offload() : 0;
+	int val = cur;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 2) {
+		return EINVAL;
+	}
+	if (redwood_net_set_csum_offload != NULL) {
+		redwood_net_set_csum_offload((uint32_t)val);
+	}
+	if (val != cur) {
+		say("wifi_csum_offload: %d -> %d (0=off, 1=rx, 2=rx+tx)\n", cur, val);
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_csum_offload, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_wifi_csum_offload, "I",
+    "NX789J Wi-Fi HW checksum offload mode (0=off, 1=RX, 2=RX+TX)");
+
+static int
+sysctl_nx789j_wifi_csum_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	uint64_t rx_hw = 0ULL, rx_sw = 0ULL, tx_hw = 0ULL;
+	uint32_t mode = (redwood_net_get_csum_offload != NULL) ? redwood_net_get_csum_offload() : 0u;
+	char buf[160];
+	int n;
+
+	if (req == NULL) {
+		return EINVAL;
+	}
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (redwood_net_get_csum_stats != NULL) {
+		redwood_net_get_csum_stats(&rx_hw, &rx_sw, &tx_hw);
+	}
+	n = snprintf(buf, sizeof(buf), "mode=%u rx_hw=%llu rx_sw=%llu tx_hw=%llu",
+	    mode, (unsigned long long)rx_hw, (unsigned long long)rx_sw, (unsigned long long)tx_hw);
+	if (n < 0) {
+		buf[0] = '\0';
+		n = 0;
+	} else if ((size_t)n >= sizeof(buf)) {
+		buf[sizeof(buf) - 1u] = '\0';
+		n = (int)(sizeof(buf) - 1u);
+	}
+	return SYSCTL_OUT(req, buf, (size_t)n + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_csum_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_wifi_csum_stats, "A",
+    "NX789J Wi-Fi HW checksum offload read-only counters");
+
+static int
+sysctl_nx789j_wifi_phy(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[256];
+	size_t len;
+
+	if (req == NULL) {
+		return EINVAL;
+	}
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	buf[0] = '\0';
+	if (nw_wifi_phy_state != NULL) {
+		nw_wifi_phy_state(buf, (int)sizeof(buf));
+	}
+	if (buf[0] == '\0') {
+		strlcpy(buf, "unavailable", sizeof(buf));
+	}
+	buf[sizeof(buf) - 1u] = '\0';
+	len = strlen(buf);
+	return SYSCTL_OUT(req, buf, len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_phy, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_wifi_phy, "A",
+    "NX789J Wi-Fi live negotiated PHY/MCS/NSS/BW/ADDBA telemetry");
+
+static int
+sysctl_nx789j_wifi_he(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int cur = (hakios_dada_wifi_he_mode != NULL) ? hakios_dada_wifi_he_mode() : 0;
+	int val = cur;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 2) {
+		return EINVAL;
+	}
+	if (hakios_dada_wifi_set_he_mode != NULL) {
+		hakios_dada_wifi_set_he_mode((uint32_t)val);
+	}
+	if (val != cur) {
+		say("wifi_he: %d -> %d (0=vht80, 1=he80, 2=he160; applies on next join)\n", cur, val);
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_he, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_wifi_he, "I",
+    "NX789J Wi-Fi 802.11ax HE mode (0=VHT80 default, 1=HE80, 2=HE160)");
 
 /* ---- Pure Wave-1 scan-coalesce & DHCP/RA/handshake guard (host-testable, FP_ARITH=0) ------------ */
 static inline bool

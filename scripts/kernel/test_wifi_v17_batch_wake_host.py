@@ -100,7 +100,7 @@ def run_static_checks(wifi_s: str, wlan_s: str, net_s: str, sh_s: str) -> dict[s
     sta_edits = patches["gen/src/nw_sta.c"]
     wifi_edits = patches["gen/src/nw_wifi.c"]
     assert any("nw_sta_tx_submitted" in new for _, new in wifi_edits)
-    assert any("g_txq_n >= 256u" in new for _, new in sta_edits)
+    assert any("g_txq_n >= NW_TXQ_CAP" in new for _, new in sta_edits)
     assert any("nw_wifi_wake_probe(void)" in new for _, new in sta_edits)
     assert any("C.ap_rx_frames != C.bmiss_frames" in new for _, new in sta_edits)
     assert any("send_probe_req_ap();" in new for _, new in sta_edits)
@@ -694,7 +694,7 @@ def build_suite3_ath12k_harness(patches: dict[str, list[tuple[str, str]]]) -> st
     sta_edits = patches["gen/src/nw_sta.c"]
     wifi_edits = patches["gen/src/nw_wifi.c"]
 
-    tx_batch_code = find_replacement(sta_edits, "Wave-17: O(1) whole-batch TX dequeue")
+    tx_batch_code = find_replacement(sta_edits, "NW_TXQ_CAP 2048u")
     sta_run_code = find_replacement(sta_edits, "Wave-17: cancel any deferred connect & active scan")
     bmiss_code = find_replacement(sta_edits, "Wave-17: Active unicast PROBE_REQ to C.ap.bssid")
     rx_8023_count = find_replacement(sta_edits, "if ((rs->flag & RX_FLAG_8023) && skb->len >= 14 && C.state >= NW_STA_KEYS) C.ap_rx_frames++;")
@@ -780,6 +780,9 @@ static struct {{
 static struct nw_req_snap g_req, g_conn_req;
 static struct txq_item *g_txq_head, *g_txq_tail;
 static unsigned g_txq_n;
+static struct txq_item *g_txq_pool;
+static unsigned g_txq_pool_n;
+static u8 g_tx_next_csum;
 static volatile unsigned g_tx_submitted;
 static int g_scan_running, g_connect_waits, g_scan_directed;
 static u8 g_scan_ssid[32], g_scan_ssid_len;
@@ -867,23 +870,23 @@ int main(void) {{
     C.sta = &g_sta_obj;
     C.state = NW_STA_UP;
 
-    /* 3A. O(1) batch TX dequeue + 256-entry cap + pure-TX nw_wifi_step() moved!=0 + teardown purge */
+    /* 3A. O(1) batch TX dequeue + 2048-entry cap + pooled txq_item reuse + pure-TX nw_wifi_step() moved!=0 + teardown purge */
     u8 eth[64] = {{ 0 }}; eth[12] = 0x08; eth[13] = 0x00;
-    for (int i = 0; i < 256; i++) assert(nw_wifi_tx(eth, sizeof(eth)) == 0);
-    assert(nw_wifi_tx(eth, sizeof(eth)) == -2); /* capped at 256 */
+    for (int i = 0; i < 2048; i++) assert(nw_wifi_tx(eth, sizeof(eth)) == 0);
+    assert(nw_wifi_tx(eth, sizeof(eth)) == -2); /* capped at 2048 */
     unsigned locks_before = g_lock_calls;
     int moved = nw_wifi_step();
     assert(moved != 0); /* pure TX burst MUST report moved!=0! */
-    assert(g_tx_eth_cnt == 256u && nw_sta_tx_submitted() == 256u && !nw_sta_tx_pending());
-    /* nw_sta_run() takes 1 lock for req + 1 lock for whole-batch dequeue (2 total, NOT 257!) */
-    assert(g_lock_calls - locks_before == 2u);
+    assert(g_tx_eth_cnt == 2048u && nw_sta_tx_submitted() == 2048u && !nw_sta_tx_pending());
+    /* nw_sta_run() takes 1 lock for req + 1 lock for whole-batch dequeue + 1 lock for pool recycle (3 total, NOT 2049!) */
+    assert(g_lock_calls - locks_before == 3u);
     assert(nw_wifi_step() == 0); /* next idle step returns 0 */
 
-    /* Teardown purges queued TX frames with 0 LSan leaks */
+    /* Teardown purges queued TX frames AND cached pool with 0 LSan leaks */
     for (int i = 0; i < 10; i++) assert(nw_wifi_tx(eth, sizeof(eth)) == 0);
     assert(g_txq_n == 10u);
     teardown(0, 0);
-    assert(g_txq_n == 0u && g_txq_head == NULL);
+    assert(g_txq_n == 0u && g_txq_head == NULL && g_txq_pool == NULL && g_txq_pool_n == 0u);
     C.state = NW_STA_UP;
 
     /* 3B. Beacon-miss: active PROBE_REQ + 0 neighbor-beacon zombies + 2.5s teardown + bmiss_at cleanup */

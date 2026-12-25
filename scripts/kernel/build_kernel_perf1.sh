@@ -182,6 +182,7 @@ HOST_SUITES=(
   scripts/kernel/test_nx789j_thp_gsi_host.py
   scripts/kernel/test_redwood_thpd_host.py
   scripts/kernel/test_timebase_compat_host.py
+  scripts/kernel/test_wifi_datapath_w60_host.py
 )
 
 copy_missing_tree() {

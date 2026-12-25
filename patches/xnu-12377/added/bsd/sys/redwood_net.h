@@ -53,7 +53,12 @@ bool redwood_net_attach(const struct redwood_net_link *link);
 void redwood_net_input(const uint8_t *frame, size_t length);
 /* Queue an arrived frame onto an RX mbuf chain (auto-flushes at 64 pkts); call flush at end of poll round. */
 void redwood_net_input_queue(const uint8_t *frame, size_t length);
+void redwood_net_input_queue_csum(const uint8_t *frame, size_t length, bool hw_csum_ok);
 void redwood_net_input_flush(void);
+/* Runtime RX/TX hardware checksum offload control (0=off, 1=RX HW csum, 2=RX+TX HW csum). */
+void redwood_net_set_csum_offload(uint32_t mode);
+uint32_t redwood_net_get_csum_offload(void);
+void redwood_net_get_csum_stats(uint64_t *rx_hw_ok, uint64_t *rx_sw_fb, uint64_t *tx_hw_req);
 /* Frames can pass now / can no longer pass. */
 void redwood_net_link_state(bool up);
 

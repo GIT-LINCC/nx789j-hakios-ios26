@@ -800,9 +800,11 @@ struct sk_buff {{
 	unsigned cap;
 	u16 protocol;
 	u32 priority;
+	u8 ip_summed;
 	struct ieee80211_tx_info cb;
 	struct ieee80211_rx_status rxcb;
 }};
+#define CHECKSUM_UNNECESSARY 1u
 
 struct ieee80211_ops {{
 	int (*set_key)(struct ieee80211_hw *hw, enum set_key_cmd cmd, struct ieee80211_vif *vif,
@@ -834,6 +836,7 @@ static void lx_free(void *p) {{ free(p); }}
 static struct {{
 	void (*rx)(const u8 *eth, unsigned len);
 }} g_ev;
+static void (*g_rx_ex)(const u8 *eth, size_t len, u32 csum_flags);
 
 static struct {{
 	int state;
@@ -1443,11 +1446,12 @@ def verify_static_build_script_clauses(sh_text: str, patches: dict[str, list[tup
     assert 'cp -f "$ORIG/gen/ath12k-src/wifi7/"*.h "$WORK/gen/ath12k-src/wifi7/"' in sh_text
     assert "DP_RXDMA_MON_STATUS_RING_SIZE[[:space:]]+128$" in sh_text
     assert any("if (peer_id >= ATH12K_DP_PEER_ID_INVALID)" in new for _, new in patches["gen/ath12k-src/dp_peer.c"])
-    assert any("DP_RXDMA_BUF_RING_SIZE\t\t1024" in new for _, new in patches["gen/ath12k-src/dp.h"])
+    assert any("DP_RXDMA_BUF_RING_SIZE\t\t4096" in new for _, new in patches["gen/ath12k-src/dp.h"])
+    assert any("DP_RX_MAC_BUF_RING_SIZE\t\t2048" in new for _, new in patches["gen/ath12k-src/dp.h"])
     assert any("DP_RXDMA_MON_STATUS_RING_SIZE\t128" in new for _, new in patches["gen/ath12k-src/dp.h"])
-    assert any(".tx_comp_ring_size = 16384" in new and ".rx_desc_count = 6144" in new for _, new in patches["gen/ath12k-src/core.c"])
-    assert any("netif_napi_add_weight(" in new and ", 128);" in new for _, new in patches["gen/ath12k-src/pci.c"])
-    assert any("#define RXQ_MAX 1024" in new for _, new in patches["gen/src/nw_mac80211.c"])
+    assert any(".tx_comp_ring_size = 16384" in new and ".rx_desc_count = 12288" in new for _, new in patches["gen/ath12k-src/core.c"])
+    assert any("netif_napi_add_weight(" in new and ", 256);" in new for _, new in patches["gen/ath12k-src/pci.c"])
+    assert any("#define RXQ_MAX 4096" in new for _, new in patches["gen/src/nw_mac80211.c"])
     assert any("hakios_dada_wifi_skb_dma_alloc(" in new for _, new in patches["gen/src/nw_net.c"])
     assert any("max_rx_aggregation_subframes = 64;" in new for _, new in patches["gen/src/nw_sta.c"])
     assert any("IEEE80211_TX_CTL_HW_80211_ENCAP; info->control.hw_key = C.ptk_key;" in new for _, new in patches["gen/src/nw_sta.c"])

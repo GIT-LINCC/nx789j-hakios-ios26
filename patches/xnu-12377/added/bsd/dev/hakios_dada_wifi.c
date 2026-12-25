@@ -3528,9 +3528,6 @@ hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, uint64_
 	}
 	if (block <= 512ULL) {
 		bzero(p, (size_t)block);
-#if defined(__aarch64__)
-		__builtin_arm_dsb(0xf);
-#endif
 		return p;
 	}
 	/* Leading hal_rx_desc + headroom guard (512 B strictly covers 32-64 B headroom + 400 B hal_rx_desc). */
@@ -3546,9 +3543,7 @@ hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, uint64_
 			bzero(p + tail_off, (size_t)(tail_end - tail_off));
 		}
 	}
-#if defined(__aarch64__)
-	__builtin_arm_dsb(0xf);
-#endif
+	/* Wave-60: omit redundant dsb sy here; plat_dma_map() issues dsb oshst before handing SKB to WCN7860. */
 	return p;
 }
 
@@ -4450,8 +4445,13 @@ plat_dma_map(void *p, size_t n, int dir __unused)
 	if (p == NULL || !wifi_dma_range_valid((uint64_t)hp.base_va, hp.size, (uint64_t)(vm_offset_t)p, (uint64_t)n, &off)) {
 		return 0;               /* only memory already in the window is reachable; nothing is bounced */
 	}
-	/* Order Normal-NC CPU stores (TX payload / zeroed hal_rx_desc) before WCN7860 DMA or PCIe doorbell MMIO */
+	/* Wave-60: Outer-Shareable store barrier orders Normal-NC CPU stores before WCN7860 DMA / PCIe doorbell MMIO
+	 * without stalling unrelated cacheable loads (replaces heavier full-system dsb sy per packet). */
+#if defined(__aarch64__)
+	__asm__ volatile("dsb oshst" ::: "memory");
+#else
 	__builtin_arm_dsb(0xf);
+#endif
 	return hp.base_pa + off;
 }
 
@@ -4814,6 +4814,41 @@ hakios_dada_wifi_vdev_ac(void)
 		}
 	}
 	return (int)cached;
+}
+
+/* Runtime-switchable 802.11ax HE mode: 0=safe VHT80 default, 1=HE80, 2=HE160 (dadawifi_he=N or sysctl hw.nx789j_wifi_he) */
+static volatile int32_t wifi_he_mode_val = -1;
+
+int hakios_dada_wifi_he_mode(void);
+void hakios_dada_wifi_set_he_mode(uint32_t mode);
+
+int
+hakios_dada_wifi_he_mode(void)
+{
+	int32_t v = __atomic_load_n(&wifi_he_mode_val, __ATOMIC_ACQUIRE);
+
+	if (v < 0) {
+		uint32_t boot_v = 0u;
+		int32_t expected = -1;
+
+		(void)PE_parse_boot_argn("dadawifi_he", &boot_v, sizeof(boot_v));
+		if (boot_v > 2u) {
+			boot_v = 2u;
+		}
+		(void)__atomic_compare_exchange_n(&wifi_he_mode_val, &expected, (int32_t)boot_v, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+		v = __atomic_load_n(&wifi_he_mode_val, __ATOMIC_ACQUIRE);
+	}
+	return (int)v;
+}
+
+void
+hakios_dada_wifi_set_he_mode(uint32_t mode)
+{
+	if (mode > 2u) {
+		mode = 2u;
+	}
+	__atomic_store_n(&wifi_he_mode_val, (int32_t)mode, __ATOMIC_RELEASE);
 }
 
 /* Optional: ring-pumped settle in ms after each large (>=400 B) TX frame (dadawifi_tx_pace=MS; default 0) */
@@ -5888,6 +5923,30 @@ wifi_wave17_dark_wake_after_step(uint64_t dark_wake_at_ms, bool dark, int moved,
 }
 /* ---- End pure Wave-17 dark-wake pre-warm probe & beacon-safe SLPOUT holdover -------------------- */
 
+/* ---- Pure Wave-60 dark-screen active download micro-gap cap (host-testable, FP_ARITH=0) --------- */
+static inline uint32_t
+wifi_wave60_dark_burst_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_custom,
+    uint32_t stage, bool dark, uint32_t quiet, uint32_t *leeway_out)
+{
+	uint32_t out_us = sleep_us;
+	uint32_t out_lw = leeway_us;
+
+	/*
+	 * During active screen-off downloads (associated dark traffic that JUST moved, quiet < 2),
+	 * hold 150 us for 2 ticks (300 us total) instead of dropping straight to 2000 us on air gaps.
+	 * Idle dark standby (quiet >= 2) and multicast-filtered ticks (quiet preserved >= 8) stay 100% untouched.
+	 */
+	if (!poll_custom && dark && stage >= 8u && quiet < 2u && out_us > 150u) {
+		out_us = 150u;
+		out_lw = 0u;
+	}
+	if (leeway_out != NULL) {
+		*leeway_out = out_lw;
+	}
+	return out_us;
+}
+/* ---- End pure Wave-60 dark-screen active download micro-gap cap --------------------------------- */
+
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
 
@@ -6202,6 +6261,8 @@ driver(void)
 			}
 			sleep_us_now = wifi_wave8_coldboot_cap_us(sleep_us_now, lw_us, poll_custom,
 			    eff_stage, dark, &lw_us, NULL);
+			sleep_us_now = wifi_wave60_dark_burst_cap_us(sleep_us_now, lw_us, poll_custom,
+			    eff_stage, dark, quiet, &lw_us);
 			if (wifi_poll_wait_us(sleep_us_now, lw_us)) {
 				quiet = 0;
 			} else if (quiet < 0xfffffff0u) {
