@@ -76,8 +76,23 @@ static unsigned loaded_wavs;
 static uint32_t last_peak_seen;
 static uint32_t last_strength_seen;
 static uint32_t last_hz_seen;
+static uint32_t last_sharp_hz_seen;
 static unsigned last_wav_seen;
 static uint8_t last_gain_seen;
+static uint8_t last_playcfg1_seen;
+static uint32_t vbat_mv_seen = 4000u;
+static uint32_t vbat_code_seen;
+static uint32_t vbat_reads;
+static uint64_t vbat_last_us;
+static uint32_t boost_taps;
+static uint32_t vbat_comp_events;
+static uint32_t wav_counts[4];
+
+/* Wave-64 runtime tunables (strictly bounded within stock Android hardware limits) */
+static uint32_t haptic_boost_en = 1u;           /* 1 = stock PLAYCFG1 0xC8 Boost on short taps (LOOP always Bypass 0x48) */
+static uint32_t haptic_vbat_comp_en = 1u;       /* 1 = stock ram_vbat_comp (4500 / vbat_mv, <= 0x80) in Bypass mode */
+static uint32_t haptic_sharpness_mode = 1u;     /* 1 = CoreHaptics sharpness-aware wav 1/2/3 selection */
+static uint32_t haptic_gain_scale_pct = 100u;   /* 50..100% tactile intensity scale (<= stock 0x80 cap) */
 
 /* every line to the loader's log as well (and to the console when that may be written) */
 static int say(const char *format, ...) __printflike(1, 2);
@@ -367,6 +382,10 @@ regs_write(uint8_t reg, const uint8_t *values, unsigned count)
 #define AW_RAMADDRL             0x41
 #define AW_RAMDATA              0x42
 #define AW_SYSCTRL3             0x45            /* [5] standby, [2] the RAM open for loading */
+#define AW_DETCFG1              0x4d            /* [1:0] DET_GO for VBAT/LRA ADC */
+#define AW_DETCFG2              0x4e            /* [6:3] DET_MODE (0 = VBAT), [2:0] D2S_GAIN */
+#define AW_DET_VBAT             0x4f            /* [1:0] VBAT[9:8] */
+#define AW_DET_VBAT_L           0x50            /* [7:0] VBAT[7:0] */
 #define AW_TMCFG                0x5b            /* 0x7d opens the analog registers 0x70.. for writing, 0 closes them */
 #define AW_TRIM_LRA             0x79            /* the motor's f0 calibration */
 #define AW_CHIPIDH              0x57
@@ -388,6 +407,7 @@ enum {
 	HCACHE_WAVCFG2,
 	HCACHE_WAVCFG9,
 	HCACHE_PLAYCFG2,
+	HCACHE_PLAYCFG1,
 	HCACHE_SLOTS
 };
 
@@ -409,6 +429,9 @@ haptic_cache_slot(uint8_t reg)
 	case AW_WAVCFG2:  return HCACHE_WAVCFG2;
 	case AW_WAVCFG9:  return HCACHE_WAVCFG9;
 	case AW_PLAYCFG2: return HCACHE_PLAYCFG2;
+#ifdef AW_PLAYCFG1
+	case AW_PLAYCFG1: return HCACHE_PLAYCFG1;
+#endif
 	default:          return -1;
 	}
 }
@@ -553,14 +576,14 @@ static const uint8_t android_regs_redwood[0x7d] = {
 static const uint8_t android_regs_nx789j[0x7d] = {
 	[0x00] = 0x82, [0x01] = 0x10, [0x02] = 0x00, [0x03] = 0xd9, [0x04] = 0x09, [0x05] = 0x00, [0x06] = 0x48, [0x07] = 0x80,
 	[0x08] = 0x00, [0x09] = 0x00, [0x0a] = 0x01, [0x18] = 0x1e, [0x19] = 0x8d, [0x1a] = 0x6a, [0x1b] = 0x06, [0x1c] = 0x58,
-	[0x1d] = 0xff, [0x1e] = 0x50, [0x1f] = 0x04, [0x20] = 0x06, [0x22] = 0x0c, [0x23] = 0x0c, [0x24] = 0x62, [0x2d] = 0x08,
-	[0x2f] = 0x46, [0x33] = 0x01, [0x34] = 0x01, [0x35] = 0x01, [0x36] = 0x01, [0x37] = 0x01, [0x38] = 0x01, [0x39] = 0x33,
-	[0x3a] = 0x30, [0x3b] = 0x05, [0x3c] = 0x08, [0x3e] = 0x1b, [0x40] = 0x08, [0x41] = 0x03, [0x45] = 0x12, [0x46] = 0x09,
-	[0x47] = 0x5a, [0x48] = 0xa0, [0x49] = 0x28, [0x4a] = 0xbf, [0x4b] = 0x32, [0x4c] = 0x40, [0x4d] = 0x24, [0x4e] = 0x04,
-	[0x52] = 0x80, [0x57] = 0x92, [0x58] = 0x70, [0x5d] = 0xf5, [0x5e] = 0x0d, [0x5f] = 0xf5, [0x60] = 0x41, [0x61] = 0xfa,
-	[0x62] = 0x5e, [0x63] = 0x0e, [0x64] = 0xf9, [0x68] = 0x05, [0x69] = 0x21, [0x6b] = 0x02, [0x6c] = 0x15, [0x6d] = 0x89,
-	[0x6e] = 0xc2, [0x6f] = 0x48, [0x70] = 0x07, [0x71] = 0x93, [0x72] = 0x69, [0x73] = 0xa4, [0x74] = 0x89, [0x75] = 0x88,
-	[0x77] = 0x40, [0x79] = 0x00,
+	[0x1d] = 0xff, [0x1e] = 0x26, [0x1f] = 0x04, [0x20] = 0x14, [0x21] = 0x00, [0x22] = 0x0c, [0x23] = 0x0c, [0x24] = 0x62,
+	[0x2d] = 0x08, [0x2f] = 0x46, [0x33] = 0x01, [0x34] = 0x01, [0x35] = 0x01, [0x36] = 0x01, [0x37] = 0x01, [0x38] = 0x01,
+	[0x39] = 0x33, [0x3a] = 0x30, [0x3b] = 0x05, [0x3c] = 0x08, [0x3e] = 0x1b, [0x40] = 0x08, [0x41] = 0x03, [0x45] = 0x12,
+	[0x46] = 0x09, [0x47] = 0x5a, [0x48] = 0xa0, [0x49] = 0x28, [0x4a] = 0xbf, [0x4b] = 0x32, [0x4c] = 0x00, [0x4d] = 0x24,
+	[0x4e] = 0x04, [0x52] = 0x80, [0x57] = 0x92, [0x58] = 0x70, [0x5d] = 0xf5, [0x5e] = 0x0d, [0x5f] = 0xf5, [0x60] = 0x41,
+	[0x61] = 0xfa, [0x62] = 0x5e, [0x63] = 0x0e, [0x64] = 0xf9, [0x68] = 0x05, [0x69] = 0x21, [0x6b] = 0x02, [0x6c] = 0x15,
+	[0x6d] = 0x89, [0x6e] = 0xc2, [0x6f] = 0x48, [0x70] = 0x07, [0x71] = 0x93, [0x72] = 0x69, [0x73] = 0xa4, [0x74] = 0x89,
+	[0x75] = 0x88, [0x77] = 0x40, [0x79] = 0x00,
 };
 
 static inline const uint8_t *
@@ -632,20 +655,25 @@ static const uint8_t android_analog_redwood[][2] = {
 
 static const uint8_t android_config_nx789j[][2] = {
 	{ 0x03, 0xd9 },         /* SYSINTM: NX789J Android interrupt mask */
-	{ 0x06, 0x48 },         /* PLAYCFG1: boost in bypass, vmax 0x48 (DTS aw8692x_bst_vol_default) */
+	{ 0x06, 0x48 },         /* PLAYCFG1: boost in bypass at idle, vmax 0x48 (DTS aw8692x_bst_vol_ram/default) */
 	{ 0x1a, 0x6a },         /* CONTCFG3 */
 	{ 0x1d, 0xff },         /* CONTCFG6 */
-	{ 0x1e, 0x50 },         /* CONTCFG7 */
+	{ 0x1e, 0x26 },         /* CONTCFG7: stock DTS aw8692x_cont_drv2_lvl = 0x26 */
+	{ 0x20, 0x14 },         /* CONTCFG9: stock DTS aw8692x_cont_drv2_time = 0x14 */
+	{ 0x21, 0x00 },         /* CONTCFG10: stock DTS aw8692x_cont_brk_time = 0x00 */
 	{ 0x2f, 0x46 },         /* RTPCFG2 */
 	{ 0x36, 0x01 }, { 0x37, 0x01 }, { 0x38, 0x01 },
 	{ 0x39, 0x00 }, { 0x3a, 0x00 },         /* keep hardware trigger pins off */
 	{ 0x46, 0x09 },         /* SYSCTRL4: 24 kHz RAM, gain direct */
 	{ 0x47, 0x5a },         /* SYSCTRL5 */
+	{ 0x4c, 0x00 },         /* SYSCTRL10: stock AW_VBAT_SW_COMP_MODE (bit 6 = 0) */
 };
 
 static const uint8_t android_analog_nx789j[][2] = {
+	{ 0x52, 0x80 },         /* ANACFG: stock aw8692x_misc_para_init (0x52 |= 0x80 under 0x5b=0x7d) */
+	{ 0x48, 0xa0 },         /* PRCTMODE: stock aw8692x_misc_para_init (0x48 = 0xa0 under 0x5b=0x7d) */
 	{ 0x70, 0x07 }, { 0x71, 0x93 }, { 0x72, 0x69 }, { 0x74, 0x89 }, { 0x75, 0x88 },
-	{ AW_TRIM_LRA, 0x00 },  /* NX789J Android f0_cali_data = 0x00 (lra_f0 = 167.2 Hz) */
+	{ AW_TRIM_LRA, 0x00 },  /* NX789J stock f0_cali_data = 0x00 (live lra_f0 = 169.3 Hz) */
 };
 
 /* The analog registers opened or closed for writing (AW_TMCFG reads back as 0 either way: what tells is that the writes stick). */
@@ -1015,10 +1043,13 @@ haptic_coalesce_tap_attack(const struct haptic_stream *s, struct haptic_period_i
 		if (nxt->strength > it->strength) {
 			it->strength = nxt->strength;
 			it->gain = nxt->gain;
+			it->sharp_hz = nxt->sharp_hz;
 			if (!nxt->off_res && it->off_res) {
 				it->off_res = 0u;
 				it->drive_us = nxt->drive_us;
 			}
+		} else if (nxt->strength == it->strength && nxt->sharp_hz > it->sharp_hz) {
+			it->sharp_hz = nxt->sharp_hz;
 		}
 		if (nxt->peak > it->peak) {
 			it->peak = nxt->peak;
@@ -1238,12 +1269,72 @@ static const struct cdevsw haptic_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+/*
+ * Wave-64 idle-only AW86927 internal 10-bit VBAT ADC sampler (exact sequence from stock
+ * haptic.ko aw8692x_get_vbat). Called ONLY when motor is in standby (boot + every 30 s in IDLE)
+ * so active taps incur 0 us extra latency. Uses non-fatal direct I2C so an auxiliary ADC hiccup
+ * can never disable the motor; always restores AW_SYSCTRL3 RAM/osc clock bit before returning.
+ */
+#define HAPTIC_VBAT_REFRESH_US  30000000ull
+
+static bool
+haptic_sample_vbat_mv(uint64_t now)
+{
+	uint8_t r45 = 0, r4d = 0, r4e = 0, buf[2] = { 0, 0 };
+	uint8_t v;
+	uint32_t mv;
+	bool ok = false;
+
+	if (broken || leaving || !wait_standby(20)) {
+		return false;
+	}
+	if (!regs_read(AW_SYSCTRL3, &r45, 1)) {
+		return false;
+	}
+	v = (uint8_t)(r45 | 0x04u);
+	if (!regs_write(AW_SYSCTRL3, &v, 1)) {
+		return false;
+	}
+	if (regs_read(AW_DETCFG2, &r4e, 1) && regs_read(AW_DETCFG1, &r4d, 1)) {
+		uint8_t det_mode = (uint8_t)(r4e & (uint8_t)~0x78u);
+		uint8_t det_go = (uint8_t)((r4d & (uint8_t)~0x03u) | 0x01u);
+		uint8_t det_stop = (uint8_t)(r4d & (uint8_t)~0x03u);
+
+		if (regs_write(AW_DETCFG2, &det_mode, 1) &&
+		    regs_write(AW_DETCFG1, &det_go, 1)) {
+			wait_ms(4);
+			(void)regs_write(AW_DETCFG1, &det_stop, 1);
+			if (regs_read(AW_DET_VBAT, buf, 2)) {
+				uint32_t code = (((uint32_t)buf[0] & 0x03u) << 8) | (uint32_t)buf[1];
+				mv = haptic_aw8692x_vbat_from_regs(buf[0], buf[1]);
+				if (mv >= HAPTIC_VBAT_MIN_MV && mv <= HAPTIC_VBAT_MAX_MV) {
+					vbat_mv_seen = mv;
+					vbat_code_seen = code;
+					vbat_reads++;
+					vbat_last_us = now;
+					ok = true;
+				}
+			}
+		}
+	}
+	v = (uint8_t)(r45 & (uint8_t)~0x04u);
+	(void)regs_write(AW_SYSCTRL3, &v, 1);
+	if (!ok) {
+		vbat_last_us = now;
+	}
+	return ok;
+}
+
 /* Start a waveform without waiting for it: once, or (`forever') until stopped. */
 static bool
-start_waveform(unsigned waveform, bool forever, uint8_t gain)
+start_waveform(unsigned waveform, bool forever, uint8_t raw_gain, uint8_t *applied_gain_out)
 {
 	uint8_t go = 0x01;
 	uint8_t top = active_regs()[AW_PLAYCFG2];
+	uint8_t playcfg1 = haptic_w64_playcfg1_for(active_regs()[AW_PLAYCFG1], sm8750, forever, haptic_boost_en);
+	bool boost_active = (playcfg1 & HAPTIC_PLAYCFG1_BST_EN) != 0u;
+	uint8_t gain = haptic_w64_compensate_gain(raw_gain, top, vbat_mv_seen,
+	    boost_active, haptic_vbat_comp_en, haptic_gain_scale_pct);
 
 	if (waveform < 1 || waveform > loaded_wavs) {
 		waveform = 1;
@@ -1254,15 +1345,27 @@ start_waveform(unsigned waveform, bool forever, uint8_t gain)
 	if (gain > top) {
 		gain = top;
 	}
-	if (!put_cached(AW_PLAYCFG3, 0x04) || !put_cached(AW_WAVCFG1, (uint8_t)waveform) ||
-	    !put_cached(AW_WAVCFG2, 0x00) || !put_cached(AW_WAVCFG9, forever ? 0xf0 : 0x00) ||
-	    !put_cached(AW_PLAYCFG2, gain)) {
+	if (!put_cached(AW_PLAYCFG1, playcfg1) || !put_cached(AW_PLAYCFG3, 0x04) ||
+	    !put_cached(AW_WAVCFG1, (uint8_t)waveform) || !put_cached(AW_WAVCFG2, 0x00) ||
+	    !put_cached(AW_WAVCFG9, forever ? 0xf0 : 0x00) || !put_cached(AW_PLAYCFG2, gain)) {
 		return false;
 	}
 	if (!regs_write(AW_PLAYCFG4, &go, 1)) {
 		haptic_cache_invalidate(&reg_cache);
 		give_up("the start was not acknowledged");
 		return false;
+	}
+	last_playcfg1_seen = playcfg1;
+	if (boost_active) {
+		boost_taps++;
+	} else if (gain != raw_gain && haptic_vbat_comp_en != 0u) {
+		vbat_comp_events++;
+	}
+	if (waveform >= 1u && waveform <= 4u) {
+		wav_counts[waveform - 1u]++;
+	}
+	if (applied_gain_out != NULL) {
+		*applied_gain_out = gain;
 	}
 	return true;
 }
@@ -1315,6 +1418,8 @@ serve(void)
 	haptic_drop_tracker_reset(&drop_tracker);
 	lck_spin_unlock(&haptic_stream_lock);
 	haptic_cache_invalidate(&reg_cache);
+	last_playcfg1_seen = active_regs()[AW_PLAYCFG1];
+	(void)haptic_sample_vbat_mv(now_us());
 
 	dev_ready = true;
 	for (unsigned tries = 0; tries < 20 && !ahs_published; tries++) {
@@ -1324,9 +1429,10 @@ serve(void)
 		}
 	}
 	say("haptic: THE MOTOR PLAYS WHAT IOS PLAYS ON ITS ACTUATOR (/dev/redwood-haptic, f0=%u.%uHz period=%uus "
-	    "taps=1..%u loop=%u top=%#04x thresh=%u ahs=%u, event-driven linear)\n",
+	    "taps=1..%u loop=%u top=%#04x boost=%u vbat=%umV(0x%03x) sharp=%u thresh=%u ahs=%u, event-driven linear)\n",
 	    hstream.lra_f0_decihz / 10u, hstream.lra_f0_decihz % 10u, hstream.lra_period_us,
-	    sm8750 && loaded_wavs >= 3 ? 3u : 1u, loop_wav, active_regs()[AW_PLAYCFG2], haptic_thresh,
+	    sm8750 && loaded_wavs >= 3 ? 3u : 1u, loop_wav, active_regs()[AW_PLAYCFG2],
+	    haptic_boost_en, vbat_mv_seen, vbat_code_seen, haptic_sharpness_mode, haptic_thresh,
 	    ahs_published ? 1u : 0u);
 
 	while (!broken && !leaving) {
@@ -1370,14 +1476,16 @@ serve(void)
 		case IDLE:
 		case TAP:
 			if (has_item && (state == IDLE || it.burst_id != active_burst_id)) {
-				unsigned wav = haptic_stream_tap_waveform(it.strength, sm8750, loaded_wavs);
+				unsigned wav = haptic_stream_tap_waveform_sharp(it.strength, it.sharp_hz,
+				    sm8750, loaded_wavs, haptic_sharpness_mode);
 				uint32_t hz = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
 				bool p_off = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
+				uint8_t applied_gain = it.gain;
 
 				if (state == TAP && !wait_standby(0) && !stop_waveform()) {
 					break;
 				}
-				if (!start_waveform(wav, false, it.gain)) {
+				if (!start_waveform(wav, false, it.gain, &applied_gain)) {
 					break;
 				}
 				state = TAP;
@@ -1385,18 +1493,19 @@ serve(void)
 				since = now;
 				next_us = now + hstream.lra_period_us;
 				tap_done_us = now + haptic_stream_tap_duration_us(wav, sm8750);
-				playing_gain = it.gain;
+				playing_gain = applied_gain;
 				last_peak_seen = it.peak;
 				last_strength_seen = it.strength;
-				last_gain_seen = it.gain;
+				last_gain_seen = applied_gain;
 				last_hz_seen = hz;
+				last_sharp_hz_seen = it.sharp_hz;
 				last_wav_seen = wav;
 				taps++;
-				haptic_record_event(now, 'T', it.src, it.peak, it.strength, hz, wav, it.gain, p_off);
+				haptic_record_event(now, 'T', it.src, it.peak, it.strength, hz, wav, applied_gain, p_off);
 				if (taps + loops <= TOLD_EVENTS || p_off) {
-					say("haptic: tap %u%s (src=%c): peak=%u str=%u (~%uHz) -> wav %u gain=%#04x state=%u\n",
-					    taps, p_off ? " [screen-off]" : "", it.src, it.peak, it.strength, hz, wav,
-					    it.gain, chip_state());
+					say("haptic: tap %u%s (src=%c): peak=%u str=%u (~%uHz shz=%u) -> wav %u gain=%#04x pcfg1=%#04x state=%u\n",
+					    taps, p_off ? " [screen-off]" : "", it.src, it.peak, it.strength, hz,
+					    it.sharp_hz, wav, applied_gain, last_playcfg1_seen, chip_state());
 				}
 				break;
 			}
@@ -1405,30 +1514,38 @@ serve(void)
 				if (it.age >= HAPTIC_STREAM_TRANSIENT) {
 					uint32_t hz = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
 					bool p_off = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
+					uint8_t applied_gain = it.gain;
 
-					if ((wait_standby(0) || stop_waveform()) && start_waveform(loop_wav, true, it.gain)) {
+					if ((wait_standby(0) || stop_waveform()) &&
+					    start_waveform(loop_wav, true, it.gain, &applied_gain)) {
 						state = LOOP;
 						since = now;
-						playing_gain = it.gain;
+						playing_gain = applied_gain;
 						last_peak_seen = it.peak;
 						last_strength_seen = it.strength;
-						last_gain_seen = it.gain;
+						last_gain_seen = applied_gain;
 						last_hz_seen = hz;
+						last_sharp_hz_seen = it.sharp_hz;
 						last_wav_seen = loop_wav;
 						follows = 0;
 						loops++;
-						haptic_record_event(now, 'L', it.src, it.peak, it.strength, hz, loop_wav, it.gain, p_off);
+						haptic_record_event(now, 'L', it.src, it.peak, it.strength, hz, loop_wav, applied_gain, p_off);
 						if (taps + loops <= TOLD_EVENTS || p_off) {
-							say("haptic: vibration %u%s (src=%c): peak=%u str=%u (~%uHz%s) -> wav %u loop gain=%#04x max=%ums\n",
+							say("haptic: vibration %u%s (src=%c): peak=%u str=%u (~%uHz%s) -> wav %u loop gain=%#04x pcfg1=%#04x max=%ums\n",
 							    loops, p_off ? " [screen-off]" : "", it.src, it.peak, it.strength, hz,
-							    it.off_res ? " off-res" : "", loop_wav, it.gain, HAPTIC_MAX_MS);
+							    it.off_res ? " off-res" : "", loop_wav, applied_gain, last_playcfg1_seen, HAPTIC_MAX_MS);
 						}
 					}
-				} else if (it.gain >= playing_gain + 3u) {
-					if (put_cached(AW_PLAYCFG2, it.gain)) {
-						playing_gain = it.gain;
-						last_strength_seen = it.strength;
-						last_gain_seen = it.gain;
+				} else {
+					bool boost_active = (last_playcfg1_seen & HAPTIC_PLAYCFG1_BST_EN) != 0u;
+					uint8_t adj_gain = haptic_w64_compensate_gain(it.gain, active_regs()[AW_PLAYCFG2],
+					    vbat_mv_seen, boost_active, haptic_vbat_comp_en, haptic_gain_scale_pct);
+					if (adj_gain >= playing_gain + 3u) {
+						if (put_cached(AW_PLAYCFG2, adj_gain)) {
+							playing_gain = adj_gain;
+							last_strength_seen = it.strength;
+							last_gain_seen = adj_gain;
+						}
 					}
 				}
 				break;
@@ -1438,17 +1555,23 @@ serve(void)
 					state = IDLE;
 				}
 			}
+			if (state == IDLE && !burst && queued == 0 &&
+			    now >= vbat_last_us + HAPTIC_VBAT_REFRESH_US) {
+				(void)haptic_sample_vbat_mv(now);
+			}
 			break;
 		case LOOP: {
 			bool cut = (now - since > HAPTIC_MAX_MS * 1000ull);
 
 			if (has_item && !cut) {
 				if (it.burst_id != active_burst_id) {
-					unsigned wav = haptic_stream_tap_waveform(it.strength, sm8750, loaded_wavs);
+					unsigned wav = haptic_stream_tap_waveform_sharp(it.strength, it.sharp_hz,
+					    sm8750, loaded_wavs, haptic_sharpness_mode);
 					uint32_t hz = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
 					bool p_off = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
+					uint8_t applied_gain = it.gain;
 
-					if (!stop_waveform() || !start_waveform(wav, false, it.gain)) {
+					if (!stop_waveform() || !start_waveform(wav, false, it.gain, &applied_gain)) {
 						break;
 					}
 					state = TAP;
@@ -1456,27 +1579,33 @@ serve(void)
 					since = now;
 					next_us = now + hstream.lra_period_us;
 					tap_done_us = now + haptic_stream_tap_duration_us(wav, sm8750);
-					playing_gain = it.gain;
+					playing_gain = applied_gain;
 					last_peak_seen = it.peak;
 					last_strength_seen = it.strength;
-					last_gain_seen = it.gain;
+					last_gain_seen = applied_gain;
 					last_hz_seen = hz;
+					last_sharp_hz_seen = it.sharp_hz;
 					last_wav_seen = wav;
 					taps++;
-					haptic_record_event(now, 'T', it.src, it.peak, it.strength, hz, wav, it.gain, p_off);
+					haptic_record_event(now, 'T', it.src, it.peak, it.strength, hz, wav, applied_gain, p_off);
 					break;
 				}
 				next_us = now + hstream.lra_period_us;
-				if (it.gain >= playing_gain + 2u || playing_gain >= it.gain + 2u) {
-					if (!put_cached(AW_PLAYCFG2, it.gain)) {
-						break;
+				{
+					uint8_t adj_gain = haptic_w64_compensate_gain(it.gain, active_regs()[AW_PLAYCFG2],
+					    vbat_mv_seen, false, haptic_vbat_comp_en, haptic_gain_scale_pct);
+					if (adj_gain >= playing_gain + 2u || playing_gain >= adj_gain + 2u) {
+						if (!put_cached(AW_PLAYCFG2, adj_gain)) {
+							break;
+						}
+						playing_gain = adj_gain;
+						last_peak_seen = it.peak;
+						last_strength_seen = it.strength;
+						last_gain_seen = adj_gain;
+						last_hz_seen = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
+						last_sharp_hz_seen = it.sharp_hz;
+						follows++;
 					}
-					playing_gain = it.gain;
-					last_peak_seen = it.peak;
-					last_strength_seen = it.strength;
-					last_gain_seen = it.gain;
-					last_hz_seen = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
-					follows++;
 				}
 			}
 			if (cut || (!has_item && queued == 0 && !burst && now >= next_us)) {
@@ -1544,7 +1673,7 @@ static int
 sysctl_nx789j_haptic_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[448];
+	char buf[640];
 	uint32_t drops, periods, off_res, pdrop, tail_drops;
 	uint64_t frames;
 
@@ -1560,13 +1689,20 @@ sysctl_nx789j_haptic_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 	int len = snprintf(buf, sizeof(buf),
 	    "mode=%u sm8750=%u found=%u chip=0x%04x nwav=%u ready=%u ahs=%u broken=%u taps=%u loops=%u capped=%u "
 	    "dropped=%u thresh=%u frames=%llu last_peak=%u last_gain=0x%02x linear=1 last_str=%u last_hz=%u "
-	    "last_wav=%u periods=%u off_res=%u pdrop=%u tail=%u icache=%u/%u",
+	    "last_wav=%u periods=%u off_res=%u pdrop=%u tail=%u icache=%u/%u "
+	    "f0=%u.%u boost=%u b_taps=%u pcfg1=0x%02x vbat_comp=%u vbat_mv=%u vbat_rd=%u vcomp_ev=%u "
+	    "sharp=%u last_shz=%u scale=%u wavs=%u/%u/%u/%u",
 	    level, sm8750 ? 1 : 0, chip_found ? 1 : 0, chip_id_seen, loaded_wavs,
 	    dev_ready ? 1 : 0, ahs_published ? 1 : 0, broken ? 1 : 0,
 	    taps, loops, capped, drops, haptic_thresh,
 	    (unsigned long long)frames, last_peak_seen, last_gain_seen,
 	    last_strength_seen, last_hz_seen, last_wav_seen, periods, off_res, pdrop,
-	    tail_drops, reg_cache.hits, reg_cache.misses);
+	    tail_drops, reg_cache.hits, reg_cache.misses,
+	    hstream.lra_f0_decihz / 10u, hstream.lra_f0_decihz % 10u,
+	    haptic_boost_en, boost_taps, last_playcfg1_seen,
+	    haptic_vbat_comp_en, vbat_mv_seen, vbat_reads, vbat_comp_events,
+	    haptic_sharpness_mode, last_sharp_hz_seen, haptic_gain_scale_pct,
+	    wav_counts[0], wav_counts[1], wav_counts[2], wav_counts[3]);
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -1622,6 +1758,79 @@ sysctl_nx789j_haptic_thresh(struct sysctl_oid *oidp, __unused void *arg1, __unus
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_haptic_thresh,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_haptic_thresh, "I", "NX789J haptic noise threshold (128..8192)");
+
+static int
+sysctl_nx789j_haptic_boost(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)haptic_boost_en;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		haptic_boost_en = val != 0 ? 1u : 0u;
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_haptic_boost,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_haptic_boost, "I", "NX789J AW86927 short-tap boost mode (0=bypass 0x48, 1=stock boost 0xC8)");
+
+static int
+sysctl_nx789j_haptic_vbat_comp(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)haptic_vbat_comp_en;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		haptic_vbat_comp_en = val != 0 ? 1u : 0u;
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_haptic_vbat_comp,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_haptic_vbat_comp, "I", "NX789J AW86927 bypass ram_vbat_comp (0=off, 1=stock 4500mV comp)");
+
+static int
+sysctl_nx789j_haptic_sharpness(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)haptic_sharpness_mode;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		haptic_sharpness_mode = val != 0 ? 1u : 0u;
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_haptic_sharpness,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_haptic_sharpness, "I", "NX789J CoreHaptics sharpness waveform map (0=legacy, 1=sharpness-aware)");
+
+static int
+sysctl_nx789j_haptic_gain_scale(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)haptic_gain_scale_pct;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 50) {
+			val = 50;
+		} else if (val > 100) {
+			val = 100;
+		}
+		haptic_gain_scale_pct = (uint32_t)val;
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_haptic_gain_scale,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_haptic_gain_scale, "I", "NX789J haptic intensity scale percent (50..100, <= stock 0x80 cap)");
 
 static void
 haptic_thread(__unused void *parameter, __unused wait_result_t result)
