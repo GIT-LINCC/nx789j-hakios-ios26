@@ -54,6 +54,7 @@ extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 extern uint32_t hakios_dada_panel_get_brightness(void) __attribute__((weak));
 extern bool MiniAppleARMBacklightSetAutoMillinits(uint32_t millinits) __attribute__((weak));
 extern bool MiniAppleARMBacklightSetAutoMillinitsEx(uint32_t millinits, uint32_t expected_manual_seq) __attribute__((weak));
+extern void hakios_dada_panel_als_lux_hint(uint32_t lux_milli, uint64_t now_ms) __attribute__((weak));
 extern uint32_t MiniAppleARMBacklightGetManualSeq(void) __attribute__((weak));
 extern uint32_t MiniAppleARMBacklightGetCurrentDBV(void) __attribute__((weak));
 #else
@@ -6919,6 +6920,9 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			g_sns.als_acc = ev.has_accuracy ? ev.accuracy : 0;
 			g_sns.als_valid = true;
 			g_sns.als_filter.last_crosstalk_mlux = rw_als_white_crosstalk_mlux(panel_dbv);
+			if (hakios_dada_panel_als_lux_hint != NULL && !g_sns.panel_dark) {
+				hakios_dada_panel_als_lux_hint(lux_m, now_ms);
+			}
 
 			if (rw_sensors_als_should_push_dev(g_sns.als_dev_pushed_valid,
 			    g_sns.als_dev_last_lux_milli, g_sns.als_dev_last_push_ms, lux_m, now_ms)) {

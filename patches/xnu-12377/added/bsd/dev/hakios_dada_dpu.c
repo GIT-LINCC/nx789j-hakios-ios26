@@ -550,6 +550,29 @@ nx789j_dsi_read_dcs(vm_offset_t dsi, uint8_t cmd)
 	return -5;
 }
 
+static const uint8_t nx789j_60hz_cmds[72][2] = {
+	{0xfe,0x00}, {0x2f,0x07}, {0xfe,0x5a}, {0x4a,0x1a}, {0x4b,0x00}, {0x52,0x00}, {0x53,0x08}, {0x55,0x00},
+	{0x5e,0x00}, {0x60,0x04}, {0x61,0x04}, {0x66,0x00}, {0x69,0x00}, {0x6e,0x00}, {0x70,0x00}, {0x76,0x00},
+	{0x78,0x00}, {0x7e,0x00}, {0x86,0x00}, {0x91,0x10}, {0x92,0x00}, {0x93,0x10}, {0x94,0x06}, {0x98,0x00},
+	{0x99,0x00}, {0x9b,0x00}, {0x9c,0x00}, {0xa2,0x00}, {0xa7,0x00}, {0xaa,0x00}, {0xab,0x00}, {0xb0,0x00},
+	{0xb3,0x00}, {0xb8,0x00}, {0xba,0x00}, {0xc0,0x00}, {0xc8,0x00}, {0xd0,0x00}, {0xdb,0x30}, {0xdc,0x3d},
+	{0xdd,0x20}, {0xde,0x00}, {0xe2,0x30}, {0xe3,0x30}, {0xe4,0x20}, {0xe5,0x00}, {0xe6,0x00}, {0xea,0x10},
+	{0xeb,0x1a}, {0xf0,0x00}, {0xf3,0x0d}, {0xf4,0x02}, {0xf9,0x00}, {0xfe,0x5b}, {0x01,0x0d}, {0x02,0x0a},
+	{0x07,0x00}, {0x09,0x06}, {0x0f,0x00}, {0x11,0x06}, {0x19,0x00}, {0x36,0x00}, {0x37,0x00}, {0x3f,0x00},
+	{0x45,0xf9}, {0x46,0x00}, {0x47,0x00}, {0x4d,0xf9}, {0x55,0xfb}, {0x56,0xff}, {0x5e,0xfc}, {0xfe,0x00}
+};
+
+static const uint8_t nx789j_90hz_cmds[64][2] = {
+	{0xfe,0x00}, {0x2f,0x06}, {0xfe,0x5a}, {0x4a,0x00}, {0x4b,0x00}, {0x52,0x00}, {0x53,0x00}, {0x55,0x00},
+	{0x60,0x00}, {0x61,0x00}, {0x66,0x00}, {0x6e,0x00}, {0x70,0x00}, {0x76,0x00}, {0x7e,0x00}, {0x86,0x00},
+	{0x91,0x12}, {0x92,0x0a}, {0x93,0x00}, {0x94,0x00}, {0x98,0x10}, {0x99,0x06}, {0x9b,0x00}, {0x9c,0x00},
+	{0xab,0x00}, {0xb0,0x00}, {0xb8,0x00}, {0xba,0x00}, {0xc0,0x00}, {0xc8,0x00}, {0xd0,0x00}, {0xdb,0x66},
+	{0xdc,0x5a}, {0xdd,0x26}, {0xde,0x00}, {0xe2,0x55}, {0xe3,0x2e}, {0xe4,0x36}, {0xe5,0x00}, {0xe6,0x00},
+	{0xea,0x20}, {0xeb,0x14}, {0xf3,0x15}, {0xf4,0x12}, {0xf9,0x00}, {0xfe,0x5b}, {0x01,0x12}, {0x02,0x12},
+	{0x07,0x00}, {0x09,0x08}, {0x0f,0x00}, {0x11,0x0a}, {0x19,0x06}, {0x36,0x10}, {0x37,0x00}, {0x3f,0x00},
+	{0x45,0xfe}, {0x46,0x00}, {0x47,0x00}, {0x4d,0xfa}, {0x55,0x00}, {0x56,0x00}, {0x5e,0x00}, {0xfe,0x00}
+};
+
 static const uint8_t nx789j_120hz_cmds[72][2] = {
 	{0xfe,0x00}, {0x2f,0x05}, {0xfe,0x5a}, {0x4a,0x1a}, {0x4b,0x00}, {0x52,0x06}, {0x53,0x08}, {0x55,0x00},
 	{0x5e,0x00}, {0x60,0x00}, {0x61,0x00}, {0x66,0x00}, {0x69,0x00}, {0x6e,0x00}, {0x70,0x00}, {0x76,0x00},
@@ -561,6 +584,12 @@ static const uint8_t nx789j_120hz_cmds[72][2] = {
 	{0x07,0x00}, {0x09,0x0d}, {0x0f,0x00}, {0x11,0x0a}, {0x19,0x06}, {0x36,0x10}, {0x37,0x00}, {0x3f,0x00},
 	{0x45,0xfe}, {0x46,0x00}, {0x47,0x00}, {0x4d,0xfa}, {0x55,0x00}, {0x56,0x00}, {0x5e,0x00}, {0xfe,0x00}
 };
+
+#ifdef KERNEL
+static uint32_t dpu_ar_base_reg;
+static volatile uint32_t dpu_ar_cur_div = 1u;
+static volatile uint32_t dpu_panel_active_hz = 60u;
+#endif
 
 static void
 nx789j_configure_refresh(void)
@@ -581,6 +610,13 @@ nx789j_configure_refresh(void)
 		sc.tear_modified = true;
 		(void)intf1_measure_100ms();
 	}
+#ifdef KERNEL
+	if ((ar_1x & 0x80000000u) != 0u) {
+		dpu_ar_base_reg = (ar_1x & ~0xffffu) | 1u;
+	}
+	dpu_ar_cur_div = 1u;
+	dpu_panel_active_hz = 60u;
+#endif
 	{
 		bool has_hz = PE_parse_boot_argn("nx789j_panel_hz", &panel_hz, sizeof(panel_hz));
 		panel_hz = dpu_nx_panel_hz(has_hz, panel_hz, dpu_is_nx789j_board());
@@ -641,6 +677,11 @@ nx789j_configure_refresh(void)
 			d3 = intf1_measure_100ms();
 			say("intf1 rate after 60Hz revert: +%u frames in 100 ms (~%u Hz)\n", d3, d3 * 10u);
 		}
+#ifdef KERNEL
+		else {
+			dpu_panel_active_hz = 120u;
+		}
+#endif
 	}
 }
 
@@ -662,8 +703,405 @@ nx789j_configure_refresh(void)
  * The commands go as the 120 Hz switch's do: INTF1's autorefresh paused for the transfer (well under a millisecond),
  * page 0 (fe 00) first.
  */
+/* ---- Pure Wave-65 display parity helpers (host-testable, FP_ARITH=0) --------------------------- */
+#define NX789J_BL_EYE_MIN               4u      /* RM692H5 true low-night eye-care floor (stock min=1) */
+#define NX789J_BL_LOW_KNEE              96u     /* smooth dark-tail remap [16..96]->[4..96], >=96 identity */
+#define NX789J_BL_HBM_MAX               0x0fe0u /* stock BF237_RM692H5 zte,mdss-dsi-hbm-on-commands (4064) */
+#define NX789J_BL_HBM_THERM_HOLD        3700u   /* OLED burn-in endurance ceiling after 10 min continuous HBM */
+#define NX789J_HBM_ENTER_LUX_M          15000000u /* 15,000 lux direct sunlight entry */
+#define NX789J_HBM_EXIT_LUX_M           10000000u /* 10,000 lux exit hysteresis */
+#define NX789J_HBM_ENTER_DWELL_MS       2000ULL
+#define NX789J_HBM_EXIT_DWELL_MS        3000ULL
+#define NX789J_HBM_SUSTAIN_MAX_MS       600000ULL /* 10 min max peak overdrive before gentle step-down */
+#define NX789J_HBM_USER_ENTER_DBV       2400u   /* only auto-HBM when user/ALS already near bright range */
+#define NX789J_HBM_USER_EXIT_DBV        2200u   /* respect manual dim-down outdoors */
+#define NX789J_HBM_BATT_TRIP_DC         420     /* 42.0 C battery hard thermal trip */
+#define NX789J_HBM_BATT_REL_DC          395     /* 39.5 C battery thermal release */
+#define NX789J_HBM_SOC_TRIP_DC          650     /* 65.0 C SoC hard thermal trip */
+#define NX789J_HBM_SOC_REL_DC           580     /* 58.0 C SoC thermal release */
+
+static inline uint32_t
+dpu_w65_idle_ar_div(uint32_t idle_drop_en, uint32_t base_hz, uint64_t period_ns, uint64_t base_ns,
+    bool panel_off_now, bool shutting_down)
+{
+	uint64_t ratio;
+
+	if (idle_drop_en == 0u || panel_off_now || shutting_down || base_ns == 0ULL || period_ns <= base_ns) {
+		return 1u;
+	}
+	if (base_hz < 60u) {
+		return 1u;
+	}
+	ratio = (period_ns + base_ns / 2ULL) / base_ns;
+	if (base_hz >= 110u) {
+		/* 120 Hz native -> 60 Hz (div=2) -> 30 Hz (div=4) */
+		if (ratio >= 4ULL) {
+			return 4u;
+		}
+		if (ratio >= 2ULL) {
+			return 2u;
+		}
+		return 1u;
+	}
+	if (base_hz >= 85u) {
+		/* 90 Hz native -> 45 Hz (div=2) -> 30 Hz (div=3) */
+		if (ratio >= 3ULL) {
+			return 3u;
+		}
+		if (ratio >= 2ULL) {
+			return 2u;
+		}
+		return 1u;
+	}
+	/* 60 Hz native -> 30 Hz (div=2) */
+	return ratio >= 2ULL ? 2u : 1u;
+}
+
+/*
+ * Wave-65b self-driving DPU idle refresh cadence (independent of backboardd VSync registration
+ * and resilient to 1-20 Hz overlays such as FPSMeter / widgets / blinking cursors):
+ *   - Touch (< 2 s) or sustained high-rate motion (>= 40 FPS, dt <= 25 ms): div=1 (120 Hz).
+ *   - Sustained 22-40 FPS video/media (25 < dt <= 46 ms) untouched >= 2 s:  div=2 (60 Hz).
+ *   - Static (0 FPS) or low-rate overlay (< 22 FPS) untouched 2..5 s:       div=2 (60 Hz).
+ *   - Static or low-rate overlay untouched >= 5 s:                          max_div (30 Hz).
+ */
+#define DPU_W65_FAST_GAP_MS             25ULL   /* >= 40 FPS = active 60/120 Hz game/scroll/UI */
+#define DPU_W65_MOD_GAP_MS              46ULL   /* 22..40 FPS = 24/30 FPS video */
+#define DPU_W65_STREAK_MIN              3u      /* >= 3 consecutive fast/mod frames to promote */
+#define DPU_W65_IDLE_STEP1_MS           2000ULL /* 120 -> 60 Hz after 2 s */
+#define DPU_W65_IDLE_STEP2_MS           5000ULL /* 60  -> 30 Hz after 5 s */
+
+static inline uint32_t
+dpu_w65_max_idle_div(uint32_t base_hz)
+{
+	if (base_hz >= 110u) {
+		return 4u;      /* 120 -> 30 Hz */
+	}
+	if (base_hz >= 85u) {
+		return 3u;      /* 90 -> 30 Hz */
+	}
+	if (base_hz >= 55u) {
+		return 2u;      /* 60 -> 30 Hz */
+	}
+	return 1u;
+}
+
+static inline uint32_t
+dpu_w65_self_idle_div(uint32_t idle_drop_en, uint32_t base_hz, uint64_t idle_active_ms,
+    uint64_t idle_mod_ms, uint64_t idle_touch_ms, bool panel_off_now, bool shutting_down)
+{
+	uint32_t max_div = dpu_w65_max_idle_div(base_hz);
+
+	if (idle_drop_en == 0u || panel_off_now || shutting_down || max_div <= 1u) {
+		return 1u;
+	}
+	if (idle_touch_ms < DPU_W65_IDLE_STEP1_MS || idle_active_ms < DPU_W65_IDLE_STEP1_MS) {
+		return 1u;
+	}
+	if (idle_mod_ms < DPU_W65_IDLE_STEP1_MS) {
+		return max_div >= 2u ? 2u : 1u;
+	}
+	if (idle_touch_ms < DPU_W65_IDLE_STEP2_MS || idle_active_ms < DPU_W65_IDLE_STEP2_MS) {
+		return max_div >= 2u ? 2u : 1u;
+	}
+	return max_div;
+}
+
+struct dpu_w65_flip_tracker {
+	uint64_t last_flip_ms;
+	uint64_t last_active_ms;
+	uint64_t last_mod_ms;
+	uint32_t fast_streak;
+	uint32_t mod_streak;
+};
+
+/* Classify a frame flip by cadence; returns 2=promote 120Hz, 1=promote 60Hz, 0=overlay/static (no snap). */
+static inline uint32_t
+dpu_w65_track_flip(struct dpu_w65_flip_tracker *tr, uint64_t now_ms)
+{
+	uint64_t dt_ms;
+
+	if (tr == NULL) {
+		return 0u;
+	}
+	if (tr->last_flip_ms == 0ULL || now_ms < tr->last_flip_ms) {
+		tr->last_flip_ms = now_ms;
+		tr->last_active_ms = now_ms;
+		tr->fast_streak = 0u;
+		tr->mod_streak = 0u;
+		return 2u;
+	}
+	dt_ms = now_ms - tr->last_flip_ms;
+	tr->last_flip_ms = now_ms;
+	if (dt_ms <= DPU_W65_FAST_GAP_MS) {
+		if (tr->fast_streak < 255u) {
+			tr->fast_streak++;
+		}
+		tr->mod_streak = 0u;
+		if (tr->fast_streak >= DPU_W65_STREAK_MIN) {
+			tr->last_active_ms = now_ms;
+			return 2u;
+		}
+		return 0u;
+	}
+	tr->fast_streak = 0u;
+	if (dt_ms <= DPU_W65_MOD_GAP_MS) {
+		if (tr->mod_streak < 255u) {
+			tr->mod_streak++;
+		}
+		if (tr->mod_streak >= DPU_W65_STREAK_MIN) {
+			tr->last_mod_ms = now_ms;
+			return 1u;
+		}
+		return 0u;
+	}
+	tr->mod_streak = 0u;
+	return 0u;
+}
+
+static inline uint32_t
+dpu_w65_low_floor_dbv(uint32_t logical_dbv, bool low_floor_en)
+{
+	if (logical_dbv == 0u) {
+		return 0u;
+	}
+	if (!low_floor_en) {
+		return logical_dbv < 16u ? 16u : (logical_dbv > 0xdbbu ? 0xdbbu : logical_dbv);
+	}
+	if (logical_dbv <= 16u) {
+		return logical_dbv < NX789J_BL_EYE_MIN ? NX789J_BL_EYE_MIN :
+		    (logical_dbv == 16u ? NX789J_BL_EYE_MIN : logical_dbv);
+	}
+	if (logical_dbv >= NX789J_BL_LOW_KNEE) {
+		return logical_dbv > 0xdbbu ? 0xdbbu : logical_dbv;
+	}
+	/* Strictly monotone linear remap [16..96] -> [4..96], exact continuity at 96 */
+	return NX789J_BL_EYE_MIN +
+	    ((logical_dbv - 16u) * (NX789J_BL_LOW_KNEE - NX789J_BL_EYE_MIN) + 40u) / 80u;
+}
+
+static inline uint8_t
+dpu_w65_dim_cmd_byte(bool dim_en, bool hbm_active)
+{
+	/* Stock BF237_RM692H5: 0x53=0x28 smooth DDIC ramp in normal range; 0x20 instant in HBM/off. */
+	return (dim_en && !hbm_active) ? 0x28u : 0x20u;
+}
+
+static inline uint8_t
+dpu_w65_acl_cmd_byte(uint32_t acl_level)
+{
+	/* Exact stock BF237_RM692H5 DTS: 0=off(0x10), 1=low(0x13), 2=mid(0x12), 3=high(0x11). */
+	switch (acl_level) {
+	case 1u:
+		return 0x13u;
+	case 2u:
+		return 0x12u;
+	case 3u:
+		return 0x11u;
+	default:
+		return 0x10u;
+	}
+}
+
+static inline uint32_t
+dpu_w65_vsync_cnt_for_hz(uint32_t saved_60hz_vsync, uint32_t target_hz)
+{
+	uint32_t cnt = saved_60hz_vsync & 0x7ffffu;
+	uint32_t new_cnt = cnt;
+
+	if (cnt < 60u || cnt > 240u) {
+		return saved_60hz_vsync;
+	}
+	if (target_hz == 120u) {
+		new_cnt = cnt / 2u;
+	} else if (target_hz == 90u) {
+		new_cnt = (cnt * 2u + 1u) / 3u;
+	} else {
+		new_cnt = cnt;
+	}
+	return (saved_60hz_vsync & ~0x7ffffu) | (new_cnt & 0x7ffffu);
+}
+
+struct dpu_w65_hbm_state {
+	bool     active;
+	bool     therm_capped;
+	uint32_t boost_dbv;
+	uint64_t enter_since_ms;
+	uint64_t exit_since_ms;
+	uint64_t active_since_ms;
+	uint32_t enter_cnt;
+	uint32_t exit_cnt;
+	uint32_t therm_cap_cnt;
+};
+
+static inline uint32_t
+dpu_w65_hbm_lux_to_dbv(uint32_t lux_milli)
+{
+	if (lux_milli <= NX789J_HBM_ENTER_LUX_M) {
+		return 3620u;
+	}
+	if (lux_milli >= 50000000u) {
+		return NX789J_BL_HBM_MAX;
+	}
+	if (lux_milli <= 30000000u) {
+		uint64_t pos = (uint64_t)(lux_milli - NX789J_HBM_ENTER_LUX_M);
+		return (uint32_t)(3620ULL + (pos * 220ULL + 7500000ULL) / 15000000ULL);
+	}
+	{
+		uint64_t pos = (uint64_t)(lux_milli - 30000000u);
+		return (uint32_t)(3840ULL + (pos * (uint64_t)(NX789J_BL_HBM_MAX - 3840u) + 10000000ULL) / 20000000ULL);
+	}
+}
+
+static inline uint32_t
+dpu_w65_hbm_eval(struct dpu_w65_hbm_state *st, uint32_t mode, uint32_t lux_milli, uint32_t user_dbv,
+    int32_t batt_dc, int32_t soc_dc, bool panel_off_now, uint64_t now_ms)
+{
+	bool batt_valid = (batt_dc > -1000);
+	bool soc_valid = (soc_dc > -1000);
+	bool hot = (batt_valid && batt_dc >= NX789J_HBM_BATT_TRIP_DC) ||
+	    (soc_valid && soc_dc >= NX789J_HBM_SOC_TRIP_DC);
+	bool cooled = (!batt_valid || batt_dc <= NX789J_HBM_BATT_REL_DC) &&
+	    (!soc_valid || soc_dc <= NX789J_HBM_SOC_REL_DC);
+
+	if (st == NULL) {
+		return 0u;
+	}
+	if (hot) {
+		if (!st->therm_capped) {
+			st->therm_capped = true;
+			st->therm_cap_cnt++;
+		}
+	} else if (st->therm_capped && cooled) {
+		st->therm_capped = false;
+	}
+
+	if (panel_off_now || mode == 0u || st->therm_capped) {
+		if (st->active) {
+			st->active = false;
+			st->exit_cnt++;
+		}
+		st->boost_dbv = 0u;
+		st->enter_since_ms = 0ULL;
+		st->exit_since_ms = 0ULL;
+		st->active_since_ms = 0ULL;
+		return 0u;
+	}
+
+	if (mode == 1u) {
+		/* Manual force HBM (thermal-guarded & 10-min OLED endurance capped) */
+		uint32_t target = NX789J_BL_HBM_MAX;
+		if (!st->active) {
+			st->active = true;
+			st->active_since_ms = now_ms;
+			st->enter_cnt++;
+		}
+		st->enter_since_ms = 0ULL;
+		st->exit_since_ms = 0ULL;
+		if (now_ms >= st->active_since_ms &&
+		    (now_ms - st->active_since_ms) >= NX789J_HBM_SUSTAIN_MAX_MS &&
+		    target > NX789J_BL_HBM_THERM_HOLD) {
+			target = NX789J_BL_HBM_THERM_HOLD;
+		}
+		st->boost_dbv = target;
+		return target;
+	}
+
+	/* mode >= 2: Auto outdoor sunlight HBM with dwell & hysteresis */
+	if (user_dbv < NX789J_HBM_USER_EXIT_DBV) {
+		if (st->active) {
+			st->active = false;
+			st->exit_cnt++;
+		}
+		st->boost_dbv = 0u;
+		st->enter_since_ms = 0ULL;
+		st->exit_since_ms = 0ULL;
+		st->active_since_ms = 0ULL;
+		return 0u;
+	}
+
+	if (!st->active) {
+		st->exit_since_ms = 0ULL;
+		if (lux_milli >= NX789J_HBM_ENTER_LUX_M && user_dbv >= NX789J_HBM_USER_ENTER_DBV) {
+			if (st->enter_since_ms == 0ULL) {
+				st->enter_since_ms = now_ms;
+			} else if (now_ms >= st->enter_since_ms &&
+			    (now_ms - st->enter_since_ms) >= NX789J_HBM_ENTER_DWELL_MS) {
+				st->active = true;
+				st->active_since_ms = now_ms;
+				st->enter_since_ms = 0ULL;
+				st->enter_cnt++;
+			}
+		} else {
+			st->enter_since_ms = 0ULL;
+		}
+		if (!st->active) {
+			st->boost_dbv = 0u;
+			return 0u;
+		}
+	} else {
+		if (lux_milli < NX789J_HBM_EXIT_LUX_M) {
+			if (st->exit_since_ms == 0ULL) {
+				st->exit_since_ms = now_ms;
+			} else if (now_ms >= st->exit_since_ms &&
+			    (now_ms - st->exit_since_ms) >= NX789J_HBM_EXIT_DWELL_MS) {
+				st->active = false;
+				st->exit_since_ms = 0ULL;
+				st->active_since_ms = 0ULL;
+				st->boost_dbv = 0u;
+				st->exit_cnt++;
+				return 0u;
+			}
+		} else {
+			st->exit_since_ms = 0ULL;
+		}
+	}
+
+	{
+		uint32_t target = dpu_w65_hbm_lux_to_dbv(lux_milli);
+		if (now_ms >= st->active_since_ms &&
+		    (now_ms - st->active_since_ms) >= NX789J_HBM_SUSTAIN_MAX_MS &&
+		    target > NX789J_BL_HBM_THERM_HOLD) {
+			target = NX789J_BL_HBM_THERM_HOLD;
+		}
+		st->boost_dbv = target;
+		return target;
+	}
+}
+/* ---- End pure Wave-65 display parity helpers --------------------------------------------------- */
+
 static LCK_GRP_DECLARE(panel_group, "dada panel");
 static LCK_MTX_DECLARE(panel_lock, &panel_group);
+#ifdef KERNEL
+static LCK_SPIN_DECLARE(dpu_ar_lock, &panel_group);
+static volatile uint32_t dpu_ar_hw_paused = 0u;
+static volatile uint32_t dpu_idle_drop_cfg = 1u;
+static uint64_t dpu_idle_d60_cnt, dpu_idle_d30_cnt, dpu_idle_snap_cnt;
+static volatile uint32_t panel_dim_cfg = 1u;
+static volatile uint32_t panel_acl_cfg = 0u;
+static volatile uint32_t panel_low_floor_cfg = 1u;
+static volatile uint32_t panel_hbm_cfg = 2u;
+static volatile uint32_t panel_hbm_active_flag = 0u;
+static uint8_t panel_dim_applied = 0x20u;
+static uint8_t panel_acl_applied = 0x10u;
+static uint32_t panel_phys_dbv_applied = 0u;
+static struct dpu_w65_hbm_state panel_hbm_st;
+static volatile uint32_t panel_als_lux_milli = 0u;
+static volatile uint64_t panel_als_now_ms = 0u;
+static thread_call_t panel_hbm_call;
+static thread_call_t dpu_idle_ar_call;
+static volatile uint32_t dpu_idle_ar_armed = 0u;
+static struct dpu_w65_flip_tracker dpu_flip_tr;
+static uint64_t panel_hbm_last_eval_ms = 0ULL;
+static uint64_t dpu_w65_now_ms(void);
+static void panel_hbm_eval_cb(thread_call_param_t p0, thread_call_param_t p1);
+static void dpu_w65_idle_ar_cb(thread_call_param_t p0, thread_call_param_t p1);
+static void dpu_w65_arm_idle_timer(uint32_t delay_ms);
+static void dpu_w65_note_flip_fast(void);
+static int panel_send_reg_vblank_locked(uint8_t reg, uint8_t val);
+static void panel_sync_dim_acl_locked(bool force);
+static bool dpu_w65_snap_ar_1x_fast(void);
+#endif
 static vm_offset_t panel_dsi;
 static uint32_t panel_bl;               /* the DBV asked for (nx789j_bl / CoreBrightness), 0: never set */
 static bool panel_off, panel_ours, panel_in_sleep;
@@ -715,9 +1153,25 @@ panel_resume_ar_locked(void)
 {
 	uint32_t i = INTF(1);
 
+#ifdef KERNEL
+	lck_spin_lock(&dpu_ar_lock);
+	if ((panel_saved_ar & 0x80000000u) != 0u) {
+		panel_saved_ar = (panel_saved_ar & ~0xffffu) | 1u;
+		if (dpu_ar_base_reg == 0u) {
+			dpu_ar_base_reg = panel_saved_ar;
+		}
+	}
+	if (sc.mdss != 0 && (panel_saved_ar & 0x80000000u) != 0u) {
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, panel_saved_ar);
+	}
+	__atomic_store_n(&dpu_ar_cur_div, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&dpu_ar_hw_paused, 0u, __ATOMIC_RELEASE);
+	lck_spin_unlock(&dpu_ar_lock);
+#else
 	if (sc.mdss != 0 && (panel_saved_ar & 0x80000000u) != 0) {
 		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, panel_saved_ar);
 	}
+#endif
 }
 
 /*
@@ -740,11 +1194,30 @@ panel_dcs_run(const struct panel_dcs_cmd *cmds, unsigned count, bool keep_paused
 			return -12;
 		}
 	}
+#ifdef KERNEL
+	{
+		bool ar_locked = allow_sleep ? (lck_spin_lock(&dpu_ar_lock), true) : lck_spin_try_lock(&dpu_ar_lock);
+		__atomic_store_n(&dpu_ar_hw_paused, 1u, __ATOMIC_RELEASE);
+		ar = dpu(i + INTF_TEAR_AUTOREFRESH_CONFIG);
+		if (ar & 0x80000000u) {
+			uint32_t ar_1x = (ar & ~0xffffu) | 1u;
+			panel_saved_ar = ar_1x;
+			if (dpu_ar_base_reg == 0u) {
+				dpu_ar_base_reg = ar_1x;
+			}
+			wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar & ~0x80000000u);
+		}
+		if (ar_locked) {
+			lck_spin_unlock(&dpu_ar_lock);
+		}
+	}
+#else
 	ar = dpu(i + INTF_TEAR_AUTOREFRESH_CONFIG);
 	if (ar & 0x80000000u) {
 		panel_saved_ar = ar;
 		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar & ~0x80000000u);
 	}
+#endif
 	for (unsigned w = 0; w < 4000 && (rd(panel_dsi + 0x08) & 6u) != 0; w++) {
 		delay(10);
 	}
@@ -755,10 +1228,24 @@ panel_dcs_run(const struct panel_dcs_cmd *cmds, unsigned count, bool keep_paused
 		}
 	}
 	if (!keep_paused) {
+#ifdef KERNEL
+		bool ar_locked = allow_sleep ? (lck_spin_lock(&dpu_ar_lock), true) : lck_spin_try_lock(&dpu_ar_lock);
+		uint32_t restore = (ar & 0x80000000u) ? ((ar & ~0xffffu) | 1u) :
+		    ((panel_saved_ar & 0x80000000u) ? ((panel_saved_ar & ~0xffffu) | 1u) : 0u);
+		if (restore & 0x80000000u) {
+			wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, restore);
+		}
+		__atomic_store_n(&dpu_ar_cur_div, 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&dpu_ar_hw_paused, 0u, __ATOMIC_RELEASE);
+		if (ar_locked) {
+			lck_spin_unlock(&dpu_ar_lock);
+		}
+#else
 		uint32_t restore = (ar & 0x80000000u) ? ar : panel_saved_ar;
 		if (restore & 0x80000000u) {
 			wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, restore);
 		}
+#endif
 	}
 	return rc;
 }
@@ -866,10 +1353,22 @@ panel_init(void)
 
 		panel_bl = MIN(dbv, NX789J_BL_MAX);
 		lck_mtx_lock(&panel_lock);
+#ifdef KERNEL
+		{
+			uint32_t phys = dpu_w65_low_floor_dbv(panel_bl, panel_low_floor_cfg != 0u);
+			rc = panel_brightness_locked(phys);
+			if (rc == 0) {
+				panel_phys_dbv_applied = phys;
+				panel_bl_blanked = false;
+			}
+			panel_sync_dim_acl_locked(true);
+		}
+#else
 		rc = panel_brightness_locked(panel_bl);
 		if (rc == 0) {
 			panel_bl_blanked = false;
 		}
+#endif
 		lck_mtx_unlock(&panel_lock);
 		say("panel: brightness DBV %u (%#x) of %#x (nx789j_bl): %d\n", panel_bl, panel_bl, NX789J_BL_MAX, rc);
 	}
@@ -883,6 +1382,13 @@ panel_init(void)
 		if (panel_verify_call == NULL) {
 			panel_verify_call = thread_call_allocate(&panel_verify_120hz_cb, NULL);
 		}
+		if (panel_hbm_call == NULL) {
+			panel_hbm_call = thread_call_allocate(&panel_hbm_eval_cb, NULL);
+		}
+		if (dpu_idle_ar_call == NULL) {
+			dpu_idle_ar_call = thread_call_allocate(&dpu_w65_idle_ar_cb, NULL);
+		}
+		dpu_w65_arm_idle_timer(DPU_W65_IDLE_STEP1_MS);
 	}
 #endif
 	say("panel: display power requests from iOS %s (fb_power=%u)\n", panel_power_on ? "followed" : "ignored", panel_power_on);
@@ -1020,8 +1526,9 @@ panel_verify_120hz_cb(thread_call_param_t p0 __unused, thread_call_param_t p1)
 		absolutetime_to_nanoseconds(now - panel_verify_t0_abs, &elapsed_ns);
 	}
 	elapsed_ms = elapsed_ns / NSEC_PER_MSEC;
-	if (dada_dpu_verify_120hz_rate_ok(d, elapsed_ms)) {
+	if (dpu_panel_active_hz != 120u || dada_dpu_verify_120hz_rate_ok(d, elapsed_ms)) {
 		panel_verify_ok_cnt++;
+		panel_sync_dim_acl_locked(true);
 		lck_mtx_unlock(&panel_lock);
 		return;
 	}
@@ -1029,9 +1536,12 @@ panel_verify_120hz_cb(thread_call_param_t p0 __unused, thread_call_param_t p1)
 	say("panel: post-wake async refresh dropped (+%u frames/%llu ms), re-sending 120Hz DCS sequence\n",
 	    d, (unsigned long long)elapsed_ms);
 	ar = dpu(i + INTF_TEAR_AUTOREFRESH_CONFIG);
+	lck_spin_lock(&dpu_ar_lock);
+	__atomic_store_n(&dpu_ar_hw_paused, 1u, __ATOMIC_RELEASE);
 	if (ar & 0x80000000u) {
 		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar & ~0x80000000u);
 	}
+	lck_spin_unlock(&dpu_ar_lock);
 	for (unsigned w = 0; w < 4000 && (rd(panel_dsi + 0x08) & 6u) != 0; w++) {
 		delay(10);
 	}
@@ -1045,7 +1555,12 @@ panel_verify_120hz_cb(thread_call_param_t p0 __unused, thread_call_param_t p1)
 		delay(20);
 	}
 	if (!hakios_dada_panel_is_shutting_down() && (ar & 0x80000000u)) {
-		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar);
+		lck_spin_lock(&dpu_ar_lock);
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, (ar & ~0xffffu) | 1u);
+		__atomic_store_n(&dpu_ar_cur_div, 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&dpu_ar_hw_paused, 0u, __ATOMIC_RELEASE);
+		lck_spin_unlock(&dpu_ar_lock);
+		panel_sync_dim_acl_locked(true);
 	}
 	lck_mtx_unlock(&panel_lock);
 	if (!hakios_dada_panel_is_shutting_down()) {
@@ -1155,6 +1670,21 @@ hakios_dada_panel_power(bool on)
 			panel_off_cnt++;
 #ifdef KERNEL
 			(void)__atomic_add_fetch(&panel_wake_gen, 1u, __ATOMIC_ACQ_REL);
+			if (panel_hbm_st.active) {
+				panel_hbm_st.active = false;
+				panel_hbm_st.exit_cnt++;
+			}
+			panel_hbm_st.boost_dbv = 0u;
+			panel_hbm_st.enter_since_ms = 0ULL;
+			panel_hbm_st.exit_since_ms = 0ULL;
+			panel_hbm_st.active_since_ms = 0ULL;
+			__atomic_store_n(&panel_hbm_active_flag, 0u, __ATOMIC_RELEASE);
+			if (dpu_idle_ar_call != NULL) {
+				(void)thread_call_cancel(dpu_idle_ar_call);
+			}
+			__atomic_store_n(&dpu_idle_ar_armed, 0u, __ATOMIC_RELEASE);
+			panel_dim_applied = 0x20u;
+			panel_phys_dbv_applied = 0u;
 #endif
 			/* Read back DCS 0x0A on every screen-off to confirm DISON=0 (never reuse stale wake cache). */
 			panel_read_power_mode_locked("off");
@@ -1162,9 +1692,14 @@ hakios_dada_panel_power(bool on)
 	} else {
 		bool woke_from_sleep = panel_in_sleep;
 		uint32_t dbv = panel_bl != 0 ? panel_bl : 900u;
+#ifdef KERNEL
+		uint32_t wake_phys = dpu_w65_low_floor_dbv(dbv, panel_low_floor_cfg != 0u);
+#else
+		uint32_t wake_phys = dbv;
+#endif
 		const struct panel_dcs_cmd bcmds[2] = {
 			{ 2, { 0xfe, 0x00, 0x00 }, 0 },
-			{ 3, { 0x51, (uint8_t)(dbv >> 8), (uint8_t)dbv }, 0 },
+			{ 3, { 0x51, (uint8_t)(wake_phys >> 8), (uint8_t)wake_phys }, 0 },
 		};
 
 		if (panel_in_sleep) {
@@ -1193,12 +1728,34 @@ hakios_dada_panel_power(bool on)
 		}
 		(void)panel_dcs_run(bcmds, 2, true, true);
 		panel_bl_blanked = false;
+#ifdef KERNEL
+		panel_phys_dbv_applied = wake_phys;
+		panel_dim_applied = 0x20u;
+		if (!woke_from_sleep) {
+			/* Re-arm ACL/dim when waking from shallow display-off (non-SLPIN). */
+			uint8_t want_acl = dpu_w65_acl_cmd_byte(panel_acl_cfg);
+			uint8_t want_dim = dpu_w65_dim_cmd_byte(panel_dim_cfg != 0u, false);
+			const struct panel_dcs_cmd pcmds[3] = {
+				{ 2, { 0xfe, 0x00, 0x00 }, 0 },
+				{ 2, { 0x55, want_acl, 0x00 }, 0 },
+				{ 2, { 0x53, want_dim, 0x00 }, 0 },
+			};
+			if (panel_dcs_run(pcmds, 3, true, true) == 0) {
+				panel_acl_applied = want_acl;
+				panel_dim_applied = want_dim;
+			}
+		}
+#endif
 		if (panel_on_cnt == 0u || (woke_from_sleep && panel_on_cnt <= 2u)) {
 			panel_read_power_mode_locked("on");
 		}
 		panel_resume_ar_locked();
 		panel_off = false;
 		panel_on_cnt++;
+#ifdef KERNEL
+		dpu_flip_tr.last_active_ms = dpu_w65_now_ms();
+		dpu_w65_arm_idle_timer(DPU_W65_IDLE_STEP1_MS);
+#endif
 		if (woke_from_sleep) {
 #ifdef KERNEL
 			if (panel_verify_async_arm_locked(&async_verify_gen)) {
@@ -1410,6 +1967,39 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 		return true;
 	}
 	panel_bl = dbv;
+#ifdef KERNEL
+	{
+		uint32_t phys_dbv = dpu_w65_low_floor_dbv(dbv, panel_low_floor_cfg != 0u);
+		bool hbm_drop = false;
+
+		(void)dpu_w65_snap_ar_1x_fast();
+		if (panel_hbm_st.active) {
+			if (panel_hbm_cfg == 2u && dbv < NX789J_HBM_USER_EXIT_DBV) {
+				panel_hbm_st.active = false;
+				panel_hbm_st.boost_dbv = 0u;
+				panel_hbm_st.enter_since_ms = 0ULL;
+				panel_hbm_st.exit_since_ms = 0ULL;
+				panel_hbm_st.active_since_ms = 0ULL;
+				panel_hbm_st.exit_cnt++;
+				__atomic_store_n(&panel_hbm_active_flag, 0u, __ATOMIC_RELEASE);
+				hbm_drop = true;
+			} else if (panel_hbm_st.boost_dbv > NX789J_BL_MAX) {
+				phys_dbv = panel_hbm_st.boost_dbv;
+			}
+		}
+		rc = panel_brightness_locked(phys_dbv);
+		if (rc == 0) {
+			panel_phys_dbv_applied = phys_dbv;
+			panel_bl_blanked = false;
+			panel_bl_ok++;
+			if (hbm_drop) {
+				panel_sync_dim_acl_locked(false);
+			}
+		} else {
+			panel_bl_err++;
+		}
+	}
+#else
 	rc = panel_brightness_locked(dbv);
 	if (rc == 0) {
 		panel_bl_blanked = false;
@@ -1417,6 +2007,7 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 	} else {
 		panel_bl_err++;
 	}
+#endif
 	lck_mtx_unlock(&panel_lock);
 	return rc == 0;
 }
@@ -1505,6 +2096,631 @@ sysctl_nx789j_shutdown_blank SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_shutdown_blank, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_shutdown_blank, "I", "NX789J irreversible OLED shutdown blank latch (1=latch, root/SpringBoard only)");
+
+#ifdef KERNEL
+/* ---- Wave-65 runtime display parity engines (idle AR divider, DIM/ACL, HBM, live Hz) ---------- */
+
+static uint64_t
+dpu_w65_now_ms(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+static bool
+dpu_w65_snap_ar_1x_fast(void)
+{
+	bool snapped = false;
+
+	if (__atomic_load_n(&dpu_ar_cur_div, __ATOMIC_ACQUIRE) <= 1u) {
+		return false;
+	}
+	lck_spin_lock(&dpu_ar_lock);
+	if (__atomic_load_n(&dpu_ar_cur_div, __ATOMIC_RELAXED) > 1u &&
+	    __atomic_load_n(&dpu_ar_hw_paused, __ATOMIC_ACQUIRE) == 0u &&
+	    !panel_off && !hakios_dada_panel_is_shutting_down() &&
+	    sc.mdss != 0 && (dpu_ar_base_reg & 0x80000000u) != 0u) {
+		wr(sc.mdss + INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG, dpu_ar_base_reg);
+		__atomic_store_n(&dpu_ar_cur_div, 1u, __ATOMIC_RELEASE);
+		dpu_idle_snap_cnt++;
+		snapped = true;
+	}
+	lck_spin_unlock(&dpu_ar_lock);
+	return snapped;
+}
+
+static void
+dpu_w65_arm_idle_timer(uint32_t delay_ms)
+{
+	uint64_t deadline = 0;
+
+	if (dpu_idle_ar_call == NULL || panel_off || hakios_dada_panel_is_shutting_down() ||
+	    __atomic_load_n(&dpu_idle_drop_cfg, __ATOMIC_RELAXED) == 0u) {
+		return;
+	}
+	if (__atomic_exchange_n(&dpu_idle_ar_armed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+		return;
+	}
+	if (delay_ms < 250u) {
+		delay_ms = 250u;
+	}
+	clock_interval_to_deadline(delay_ms, NSEC_PER_MSEC, &deadline);
+	(void)thread_call_enter_delayed(dpu_idle_ar_call, deadline);
+}
+
+static void
+dpu_w65_apply_ar_div(uint32_t target)
+{
+	if (__atomic_load_n(&dpu_ar_cur_div, __ATOMIC_ACQUIRE) == target) {
+		return;
+	}
+	lck_spin_lock(&dpu_ar_lock);
+	if (__atomic_load_n(&dpu_ar_hw_paused, __ATOMIC_ACQUIRE) == 0u &&
+	    !panel_off && !hakios_dada_panel_is_shutting_down() &&
+	    sc.mdss != 0 && (dpu_ar_base_reg & 0x80000000u) != 0u) {
+		uint32_t cur = __atomic_load_n(&dpu_ar_cur_div, __ATOMIC_RELAXED);
+		if (cur != target) {
+			wr(sc.mdss + INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG, (dpu_ar_base_reg & ~0xffffu) | target);
+			__atomic_store_n(&dpu_ar_cur_div, target, __ATOMIC_RELEASE);
+			if (target == 1u) {
+				dpu_idle_snap_cnt++;
+			} else if (target == 2u) {
+				dpu_idle_d60_cnt++;
+			} else {
+				dpu_idle_d30_cnt++;
+			}
+		}
+	}
+	lck_spin_unlock(&dpu_ar_lock);
+}
+
+static void
+dpu_w65_idle_ar_cb(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	extern uint64_t redwood_touch_last __attribute__((weak));
+	uint64_t now_abs = mach_absolute_time(), now_ms = dpu_w65_now_ms();
+	uint64_t idle_touch_ms = 60000ULL;
+	uint64_t last_act_ms, last_mod_ms, idle_act_ms, idle_mod_ms;
+	uint32_t hz, max_div, target;
+
+	__atomic_store_n(&dpu_idle_ar_armed, 0u, __ATOMIC_RELEASE);
+	if (!sc.ready || panel_off || hakios_dada_panel_is_shutting_down()) {
+		return;
+	}
+	if (&redwood_touch_last != NULL) {
+		uint64_t lt = __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED);
+		if (lt != 0ULL && now_abs >= lt) {
+			uint64_t dt_ns = 0;
+			absolutetime_to_nanoseconds(now_abs - lt, &dt_ns);
+			idle_touch_ms = dt_ns / NSEC_PER_MSEC;
+		}
+	}
+	lck_spin_lock(&dpu_ar_lock);
+	last_act_ms = dpu_flip_tr.last_active_ms;
+	last_mod_ms = dpu_flip_tr.last_mod_ms;
+	lck_spin_unlock(&dpu_ar_lock);
+
+	idle_act_ms = (last_act_ms != 0ULL && now_ms >= last_act_ms) ? (now_ms - last_act_ms) : 60000ULL;
+	idle_mod_ms = (last_mod_ms != 0ULL && now_ms >= last_mod_ms) ? (now_ms - last_mod_ms) : 60000ULL;
+	hz = __atomic_load_n(&dpu_panel_active_hz, __ATOMIC_ACQUIRE);
+	max_div = dpu_w65_max_idle_div(hz);
+	target = dpu_w65_self_idle_div(__atomic_load_n(&dpu_idle_drop_cfg, __ATOMIC_RELAXED),
+	    hz, idle_act_ms, idle_mod_ms, idle_touch_ms, panel_off, hakios_dada_panel_is_shutting_down());
+	dpu_w65_apply_ar_div(target);
+
+	/* Re-arm ONLY until deep idle (max_div) is reached -> 0 periodic wakeups on static screen! */
+	if (__atomic_load_n(&dpu_idle_drop_cfg, __ATOMIC_RELAXED) != 0u && target < max_div) {
+		uint64_t recent = idle_touch_ms < idle_act_ms ? idle_touch_ms : idle_act_ms;
+		uint32_t next_ms;
+		if (target == 1u) {
+			next_ms = (recent < DPU_W65_IDLE_STEP1_MS) ?
+			    (uint32_t)(DPU_W65_IDLE_STEP1_MS - recent + 50ULL) : 500u;
+		} else {
+			next_ms = (recent < DPU_W65_IDLE_STEP2_MS) ?
+			    (uint32_t)(DPU_W65_IDLE_STEP2_MS - recent + 50ULL) : 500u;
+		}
+		dpu_w65_arm_idle_timer(next_ms);
+	}
+}
+
+static void
+dpu_w65_note_flip_fast(void)
+{
+	uint64_t now_ms = dpu_w65_now_ms();
+	uint32_t promo;
+
+	lck_spin_lock(&dpu_ar_lock);
+	promo = dpu_w65_track_flip(&dpu_flip_tr, now_ms);
+	lck_spin_unlock(&dpu_ar_lock);
+	if (promo >= 2u) {
+		(void)dpu_w65_snap_ar_1x_fast();
+		dpu_w65_arm_idle_timer(DPU_W65_IDLE_STEP1_MS);
+	} else if (promo == 1u) {
+		if (__atomic_load_n(&dpu_ar_cur_div, __ATOMIC_ACQUIRE) > 2u) {
+			dpu_w65_apply_ar_div(2u);
+		}
+		dpu_w65_arm_idle_timer(DPU_W65_IDLE_STEP1_MS);
+	} else if (__atomic_load_n(&dpu_ar_cur_div, __ATOMIC_ACQUIRE) <
+	    dpu_w65_max_idle_div(__atomic_load_n(&dpu_panel_active_hz, __ATOMIC_ACQUIRE))) {
+		dpu_w65_arm_idle_timer(DPU_W65_IDLE_STEP1_MS);
+	}
+}
+
+void hakios_dada_dpu_snap_active_ar(void);
+void
+hakios_dada_dpu_snap_active_ar(void)
+{
+	uint64_t now_ms = dpu_w65_now_ms();
+
+	lck_spin_lock(&dpu_ar_lock);
+	dpu_flip_tr.last_active_ms = now_ms;
+	lck_spin_unlock(&dpu_ar_lock);
+	(void)dpu_w65_snap_ar_1x_fast();
+	dpu_w65_arm_idle_timer(DPU_W65_IDLE_STEP1_MS);
+}
+
+void hakios_dada_dpu_set_idle_cadence(uint64_t period_ns, uint64_t base_ns);
+void
+hakios_dada_dpu_set_idle_cadence(uint64_t period_ns, uint64_t base_ns)
+{
+	uint32_t target = dpu_w65_idle_ar_div(__atomic_load_n(&dpu_idle_drop_cfg, __ATOMIC_RELAXED),
+	    __atomic_load_n(&dpu_panel_active_hz, __ATOMIC_ACQUIRE), period_ns, base_ns,
+	    panel_off, hakios_dada_panel_is_shutting_down());
+
+	if (target > 1u) {
+		dpu_w65_apply_ar_div(target);
+	} else if (__atomic_load_n(&dpu_ar_cur_div, __ATOMIC_ACQUIRE) <
+	    dpu_w65_max_idle_div(__atomic_load_n(&dpu_panel_active_hz, __ATOMIC_ACQUIRE))) {
+		dpu_w65_arm_idle_timer(DPU_W65_IDLE_STEP1_MS);
+	}
+}
+
+/* VBlank-synced page-0 + 2-byte DCS write without pausing INTF1 autorefresh (caller holds panel_lock). */
+static int
+panel_send_reg_vblank_locked(uint8_t reg, uint8_t val)
+{
+	const uint8_t p0[2] = { 0xfe, 0x00 };
+	const uint8_t kv[2] = { reg, val };
+	int rc;
+
+	if (sc.mdss == 0) {
+		return -19;
+	}
+	if (panel_dsi == 0) {
+		panel_dsi = ml_io_map(DSI0_PHYS, DSI0_SIZE);
+		if (panel_dsi == 0) {
+			return -12;
+		}
+	}
+	if (panel_off || hakios_dada_panel_is_shutting_down()) {
+		return -19;
+	}
+	(void)dpu_w65_snap_ar_1x_fast();
+	if ((dpu(INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG) & 0x80000000u) != 0u) {
+		bool saw_mdp = (rd(panel_dsi + 0x08) & 4u) != 0u;
+
+		if (!saw_mdp) {
+			for (unsigned w = 0; w < 150 && (rd(panel_dsi + 0x08) & 4u) == 0u; w++) {
+				delay(20);
+			}
+			saw_mdp = (rd(panel_dsi + 0x08) & 4u) != 0u;
+		}
+		if (saw_mdp) {
+			for (unsigned w = 0; w < 240 && (rd(panel_dsi + 0x08) & 6u) != 0u; w++) {
+				delay(50);
+			}
+		}
+	}
+	rc = nx789j_dsi_send_dcs(panel_dsi, p0, 2);
+	if (rc == 0) {
+		delay(5);
+		rc = nx789j_dsi_send_dcs(panel_dsi, kv, 2);
+	}
+	return rc;
+}
+
+static void
+panel_sync_dim_acl_locked(bool force)
+{
+	uint8_t want_dim, want_acl;
+
+	if (!sc.ready || !panel_ours || panel_off || hakios_dada_panel_is_shutting_down()) {
+		return;
+	}
+	want_dim = dpu_w65_dim_cmd_byte(__atomic_load_n(&panel_dim_cfg, __ATOMIC_RELAXED) != 0u, panel_hbm_st.active);
+	want_acl = dpu_w65_acl_cmd_byte(__atomic_load_n(&panel_acl_cfg, __ATOMIC_RELAXED));
+	if (force || panel_dim_applied != want_dim) {
+		if (panel_send_reg_vblank_locked(0x53u, want_dim) == 0) {
+			panel_dim_applied = want_dim;
+		}
+	}
+	if (force || panel_acl_applied != want_acl) {
+		if (panel_send_reg_vblank_locked(0x55u, want_acl) == 0) {
+			panel_acl_applied = want_acl;
+		}
+	}
+}
+
+static void
+panel_hbm_eval_locked(uint32_t lux_milli, uint64_t now_ms)
+{
+	extern int redwood_battery_temperature(void) __attribute__((weak));
+	extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
+	int32_t batt_dc = -2730, soc_dc = -2730;
+	bool was_active = panel_hbm_st.active;
+	uint32_t prev_boost = panel_hbm_st.boost_dbv;
+	uint32_t new_boost;
+
+	if (!sc.ready || !panel_ours || panel_off || hakios_dada_panel_is_shutting_down()) {
+		return;
+	}
+	if (redwood_battery_temperature != NULL) {
+		batt_dc = (int32_t)redwood_battery_temperature();
+	}
+	if (hakios_dada_cpu_soc_temp_dc != NULL) {
+		soc_dc = (int32_t)hakios_dada_cpu_soc_temp_dc();
+	}
+	new_boost = dpu_w65_hbm_eval(&panel_hbm_st,
+	    __atomic_load_n(&panel_hbm_cfg, __ATOMIC_RELAXED),
+	    lux_milli, panel_bl, batt_dc, soc_dc, panel_off, now_ms);
+	__atomic_store_n(&panel_hbm_active_flag, panel_hbm_st.active ? 1u : 0u, __ATOMIC_RELEASE);
+
+	if (new_boost > NX789J_BL_MAX) {
+		/* Entering or updating outdoor HBM: ensure instant 0x53=0x20 first, then drive DBV up to 0x0fe0 */
+		if (panel_dim_applied != 0x20u) {
+			if (panel_send_reg_vblank_locked(0x53u, 0x20u) == 0) {
+				panel_dim_applied = 0x20u;
+			}
+		}
+		if (!was_active || new_boost != prev_boost || panel_phys_dbv_applied != new_boost) {
+			(void)dpu_w65_snap_ar_1x_fast();
+			if (panel_brightness_locked(new_boost) == 0) {
+				panel_phys_dbv_applied = new_boost;
+				panel_bl_blanked = false;
+				panel_bl_ok++;
+			} else {
+				panel_bl_err++;
+			}
+		}
+	} else if (was_active) {
+		/* Exiting HBM: restore user physical DBV & re-arm DDIC smooth dimming */
+		uint32_t restore = panel_bl != 0u ?
+		    dpu_w65_low_floor_dbv(panel_bl, __atomic_load_n(&panel_low_floor_cfg, __ATOMIC_RELAXED) != 0u) : 900u;
+		(void)dpu_w65_snap_ar_1x_fast();
+		if (panel_brightness_locked(restore) == 0) {
+			panel_phys_dbv_applied = restore;
+			panel_bl_blanked = false;
+			panel_bl_ok++;
+		} else {
+			panel_bl_err++;
+		}
+		panel_sync_dim_acl_locked(false);
+	}
+}
+
+static void
+panel_hbm_eval_cb(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	uint32_t lux = __atomic_load_n(&panel_als_lux_milli, __ATOMIC_ACQUIRE);
+	uint64_t ms = __atomic_load_n(&panel_als_now_ms, __ATOMIC_ACQUIRE);
+
+	if (ms == 0ULL) {
+		ms = dpu_w65_now_ms();
+	}
+	lck_mtx_lock(&panel_lock);
+	panel_hbm_eval_locked(lux, ms);
+	lck_mtx_unlock(&panel_lock);
+}
+
+void hakios_dada_panel_als_lux_hint(uint32_t lux_milli, uint64_t now_ms);
+void
+hakios_dada_panel_als_lux_hint(uint32_t lux_milli, uint64_t now_ms)
+{
+	__atomic_store_n(&panel_als_lux_milli, lux_milli, __ATOMIC_RELAXED);
+	__atomic_store_n(&panel_als_now_ms, now_ms, __ATOMIC_RELEASE);
+
+	if (!sc.ready || !panel_ours || panel_off || hakios_dada_panel_is_shutting_down() || panel_hbm_call == NULL) {
+		return;
+	}
+	/* Zero idle wakeups indoors: only schedule HBM evaluation when lux is near HBM range or HBM is active/forced. */
+	uint32_t mode = __atomic_load_n(&panel_hbm_cfg, __ATOMIC_RELAXED);
+	if (mode == 0u) {
+		return;
+	}
+	if (mode >= 2u && __atomic_load_n(&panel_hbm_active_flag, __ATOMIC_ACQUIRE) == 0u &&
+	    lux_milli < NX789J_HBM_EXIT_LUX_M) {
+		return;
+	}
+	if (now_ms >= panel_hbm_last_eval_ms && (now_ms - panel_hbm_last_eval_ms) < 250ULL) {
+		return;
+	}
+	panel_hbm_last_eval_ms = now_ms;
+	(void)thread_call_enter(panel_hbm_call);
+}
+
+static int
+panel_switch_hz_locked(uint32_t target_hz)
+{
+	extern void hakios_fb_set_active_hz(uint32_t hz) __attribute__((weak));
+	const uint8_t (*cmds)[2] = NULL;
+	unsigned ncmds = 0;
+	uint32_t i = INTF(1), vs_new, d_meas;
+	int rc = 0;
+
+	if (!sc.ready || !panel_ours || panel_off || hakios_dada_panel_is_shutting_down()) {
+		return ENXIO;
+	}
+	if (target_hz == 60u) {
+		cmds = nx789j_60hz_cmds;
+		ncmds = (unsigned)(sizeof(nx789j_60hz_cmds) / sizeof(nx789j_60hz_cmds[0]));
+	} else if (target_hz == 90u) {
+		cmds = nx789j_90hz_cmds;
+		ncmds = (unsigned)(sizeof(nx789j_90hz_cmds) / sizeof(nx789j_90hz_cmds[0]));
+	} else if (target_hz == 120u) {
+		cmds = nx789j_120hz_cmds;
+		ncmds = (unsigned)(sizeof(nx789j_120hz_cmds) / sizeof(nx789j_120hz_cmds[0]));
+	} else {
+		return EINVAL;
+	}
+	if (dpu_panel_active_hz == target_hz) {
+		return 0;
+	}
+	if (panel_dsi == 0) {
+		panel_dsi = ml_io_map(DSI0_PHYS, DSI0_SIZE);
+		if (panel_dsi == 0) {
+			return ENOMEM;
+		}
+	}
+	lck_spin_lock(&dpu_ar_lock);
+	__atomic_store_n(&dpu_ar_hw_paused, 1u, __ATOMIC_RELEASE);
+	if (dpu_ar_base_reg & 0x80000000u) {
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, dpu_ar_base_reg & ~0x80000000u);
+	}
+	lck_spin_unlock(&dpu_ar_lock);
+
+	for (unsigned w = 0; w < 4000 && (rd(panel_dsi + 0x08) & 6u) != 0u; w++) {
+		delay(10);
+	}
+	for (unsigned k = 0; k < ncmds; k++) {
+		rc = nx789j_dsi_send_dcs2(panel_dsi, cmds[k][0], cmds[k][1]);
+		delay(20);
+		if (rc != 0) {
+			break;
+		}
+	}
+	vs_new = dpu_w65_vsync_cnt_for_hz(sc.saved_vsync, target_hz);
+	if (rc == 0) {
+		wr(sc.mdss + i + INTF_TEAR_SYNC_CONFIG_VSYNC, vs_new);
+		sc.tear_modified = true;
+	}
+	lck_spin_lock(&dpu_ar_lock);
+	if (dpu_ar_base_reg & 0x80000000u) {
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, dpu_ar_base_reg);
+	}
+	__atomic_store_n(&dpu_ar_cur_div, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&dpu_ar_hw_paused, 0u, __ATOMIC_RELEASE);
+	lck_spin_unlock(&dpu_ar_lock);
+
+	if (rc != 0) {
+		return EIO;
+	}
+	d_meas = intf1_measure_100ms();
+	if (d_meas == 0u) {
+		say("panel: live %u Hz switch stalled INTF1, reverting to 60 Hz\n", target_hz);
+		lck_spin_lock(&dpu_ar_lock);
+		__atomic_store_n(&dpu_ar_hw_paused, 1u, __ATOMIC_RELEASE);
+		if (dpu_ar_base_reg & 0x80000000u) {
+			wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, dpu_ar_base_reg & ~0x80000000u);
+		}
+		lck_spin_unlock(&dpu_ar_lock);
+		for (unsigned k = 0; k < sizeof(nx789j_60hz_cmds) / sizeof(nx789j_60hz_cmds[0]); k++) {
+			(void)nx789j_dsi_send_dcs2(panel_dsi, nx789j_60hz_cmds[k][0], nx789j_60hz_cmds[k][1]);
+			delay(20);
+		}
+		wr(sc.mdss + i + INTF_TEAR_SYNC_CONFIG_VSYNC, sc.saved_vsync);
+		lck_spin_lock(&dpu_ar_lock);
+		if (dpu_ar_base_reg & 0x80000000u) {
+			wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, dpu_ar_base_reg);
+		}
+		__atomic_store_n(&dpu_ar_cur_div, 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&dpu_ar_hw_paused, 0u, __ATOMIC_RELEASE);
+		lck_spin_unlock(&dpu_ar_lock);
+		dpu_panel_active_hz = 60u;
+		panel_want_120hz = false;
+		if (hakios_fb_set_active_hz != NULL) {
+			hakios_fb_set_active_hz(60u);
+		}
+		return EIO;
+	}
+	dpu_panel_active_hz = target_hz;
+	panel_want_120hz = (target_hz == 120u);
+	if (hakios_fb_set_active_hz != NULL) {
+		hakios_fb_set_active_hz(target_hz);
+	}
+	say("panel: live refresh switched to %u Hz (+%u frames/100ms, vsync=%08x)\n", target_hz, d_meas, vs_new);
+	return 0;
+}
+
+static int
+sysctl_nx789j_dpu_idle_drop SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = (int)__atomic_load_n(&dpu_idle_drop_cfg, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val != 0 && val != 1) {
+			return EINVAL;
+		}
+		__atomic_store_n(&dpu_idle_drop_cfg, (uint32_t)val, __ATOMIC_RELEASE);
+		if (val == 0) {
+			(void)dpu_w65_snap_ar_1x_fast();
+		} else {
+			dpu_w65_arm_idle_timer(500u);
+		}
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_dpu_idle_drop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_dpu_idle_drop, "I", "NX789J command-mode DPU static autorefresh drop (0=off, 1=120/60/30Hz)");
+
+static int
+sysctl_nx789j_panel_dim SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = (int)__atomic_load_n(&panel_dim_cfg, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val != 0 && val != 1) {
+			return EINVAL;
+		}
+		__atomic_store_n(&panel_dim_cfg, (uint32_t)val, __ATOMIC_RELEASE);
+		lck_mtx_lock(&panel_lock);
+		panel_sync_dim_acl_locked(false);
+		lck_mtx_unlock(&panel_lock);
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_panel_dim, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_panel_dim, "I", "NX789J RM692H5 hardware DDIC smooth dimming (0=off 0x20, 1=on 0x28)");
+
+static int
+sysctl_nx789j_panel_acl SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = (int)__atomic_load_n(&panel_acl_cfg, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 0 || val > 3) {
+			return EINVAL;
+		}
+		__atomic_store_n(&panel_acl_cfg, (uint32_t)val, __ATOMIC_RELEASE);
+		lck_mtx_lock(&panel_lock);
+		panel_sync_dim_acl_locked(false);
+		lck_mtx_unlock(&panel_lock);
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_panel_acl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_panel_acl, "I", "NX789J RM692H5 OLED ACL level (0=off 0x10, 1=low 0x13, 2=mid 0x12, 3=high 0x11)");
+
+static int
+sysctl_nx789j_panel_low_floor SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = (int)__atomic_load_n(&panel_low_floor_cfg, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val != 0 && val != 1) {
+			return EINVAL;
+		}
+		__atomic_store_n(&panel_low_floor_cfg, (uint32_t)val, __ATOMIC_RELEASE);
+		lck_mtx_lock(&panel_lock);
+		if (!panel_off && panel_bl != 0u && !panel_hbm_st.active) {
+			uint32_t phys = dpu_w65_low_floor_dbv(panel_bl, val != 0);
+			if (phys != panel_phys_dbv_applied) {
+				(void)dpu_w65_snap_ar_1x_fast();
+				if (panel_brightness_locked(phys) == 0) {
+					panel_phys_dbv_applied = phys;
+					panel_bl_ok++;
+				}
+			}
+		}
+		lck_mtx_unlock(&panel_lock);
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_panel_low_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_panel_low_floor, "I", "NX789J low-night eye-care DBV floor (0=legacy 16, 1=smooth 4..96)");
+
+static int
+sysctl_nx789j_panel_hbm SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = (int)__atomic_load_n(&panel_hbm_cfg, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 0 || val > 2) {
+			return EINVAL;
+		}
+		__atomic_store_n(&panel_hbm_cfg, (uint32_t)val, __ATOMIC_RELEASE);
+		lck_mtx_lock(&panel_lock);
+		panel_hbm_eval_locked(__atomic_load_n(&panel_als_lux_milli, __ATOMIC_RELAXED), dpu_w65_now_ms());
+		lck_mtx_unlock(&panel_lock);
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_panel_hbm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_panel_hbm, "I", "NX789J outdoor HBM overdrive 0xdbb..0x0fe0 (0=off, 1=force, 2=auto_als)");
+
+static int
+sysctl_nx789j_panel_hz SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = (int)dpu_panel_active_hz;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val != 60 && val != 90 && val != 120) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&panel_lock);
+		err = panel_switch_hz_locked((uint32_t)val);
+		lck_mtx_unlock(&panel_lock);
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_panel_hz, "I", "NX789J live panel refresh rate (60, 90, or 120 Hz)");
+
+static int
+sysctl_nx789j_disp_w65_stats SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	char buf[384];
+	uint32_t ar_live = (sc.mdss != 0) ? dpu(INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG) : 0u;
+	uint32_t fc_live = (sc.mdss != 0) ? dpu(INTF(1) + INTF_FRAME_COUNT) : 0u;
+
+	snprintf(buf, sizeof(buf),
+	    "hz=%u ar_div=%u ar=0x%08x idle_drop=%u d60=%llu d30=%llu snap=%llu "
+	    "dim=%u(0x%02x) acl=%u(0x%02x) low_fl=%u dbv=%u phys=%u "
+	    "hbm=%u act=%u hbm_dbv=%u hbm_max=%u hbm_en=%u/%u thcap=%u/%u lux=%u intf1_fc=%u",
+	    dpu_panel_active_hz,
+	    __atomic_load_n(&dpu_ar_cur_div, __ATOMIC_RELAXED),
+	    ar_live,
+	    __atomic_load_n(&dpu_idle_drop_cfg, __ATOMIC_RELAXED),
+	    (unsigned long long)dpu_idle_d60_cnt,
+	    (unsigned long long)dpu_idle_d30_cnt,
+	    (unsigned long long)dpu_idle_snap_cnt,
+	    __atomic_load_n(&panel_dim_cfg, __ATOMIC_RELAXED), (unsigned)panel_dim_applied,
+	    __atomic_load_n(&panel_acl_cfg, __ATOMIC_RELAXED), (unsigned)panel_acl_applied,
+	    __atomic_load_n(&panel_low_floor_cfg, __ATOMIC_RELAXED),
+	    panel_bl, panel_phys_dbv_applied,
+	    __atomic_load_n(&panel_hbm_cfg, __ATOMIC_RELAXED),
+	    panel_hbm_st.active ? 1u : 0u,
+	    panel_hbm_st.boost_dbv, NX789J_BL_HBM_MAX,
+	    panel_hbm_st.enter_cnt, panel_hbm_st.exit_cnt,
+	    panel_hbm_st.therm_capped ? 1u : 0u, panel_hbm_st.therm_cap_cnt,
+	    __atomic_load_n(&panel_als_lux_milli, __ATOMIC_RELAXED) / 1000u,
+	    fc_live);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_disp_w65_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_disp_w65_stats, "A", "NX789J Wave-65 display parity telemetry (AR drop, DIM, ACL, HBM, live Hz)");
+#endif
 
 int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes);
 int
@@ -1835,6 +3051,14 @@ hakios_dada_scanout_wait_latch(uint32_t limit_us)
 	if (hakios_dada_panel_is_shutting_down() || panel_off) {
 		return false;
 	}
+#ifdef KERNEL
+	{
+		uint32_t div = __atomic_load_n(&dpu_ar_cur_div, __ATOMIC_ACQUIRE);
+		if (div > 1u && limit_us < div * 12000u) {
+			limit_us = div * 12000u;
+		}
+	}
+#endif
 	if (flush_taken(limit_us)) {
 		__atomic_store_n(&sc.pending, false, __ATOMIC_RELEASE);
 		if (!__atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE)) {
@@ -1857,8 +3081,18 @@ hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t
 	    sc.buffer[slot] == NULL || cx < 0) {
 		return false;
 	}
+#ifdef KERNEL
+	dpu_w65_note_flip_fast();
+	uint32_t cur_div = __atomic_load_n(&dpu_ar_cur_div, __ATOMIC_ACQUIRE);
+	uint32_t latch_lim = (cur_div > 1u) ? (cur_div * 12000u) : 20000u;
+	if (latch_lim < 20000u) {
+		latch_lim = 20000u;
+	}
+#else
+	uint32_t latch_lim = 20000u;
+#endif
 	if (__atomic_load_n(&sc.pending, __ATOMIC_ACQUIRE)) {
-		if (panel_off || !flush_taken(20000)) {
+		if (panel_off || !flush_taken(latch_lim)) {
 			sc.waits_long++;
 			return false;
 		}
@@ -1866,7 +3100,7 @@ hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t
 		if (!__atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE)) {
 			__atomic_store_n(&sc.boot_fb_free, true, __ATOMIC_RELEASE);
 		}
-	} else if (!flush_taken(20000)) {
+	} else if (!flush_taken(latch_lim)) {
 		return false;
 	}
 	__builtin_arm_dsb(0xf);
@@ -1923,9 +3157,23 @@ hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h)
 	uint32_t dy = h < sc.panel_h ? (sc.panel_h - h) / 2 : 0;
 	int next = sc.shown == 0 ? 1 : 0;
 
-	if (hakios_dada_panel_is_shutting_down() || !sc.ready || cx < 0 || !flush_taken(20000)) {
+	if (hakios_dada_panel_is_shutting_down() || !sc.ready || cx < 0) {
 		return false;
 	}
+#ifdef KERNEL
+	dpu_w65_note_flip_fast();
+	{
+		uint32_t cur_div = __atomic_load_n(&dpu_ar_cur_div, __ATOMIC_ACQUIRE);
+		uint32_t lim = (cur_div > 1u) ? (cur_div * 12000u) : 20000u;
+		if (!flush_taken(lim < 20000u ? 20000u : lim)) {
+			return false;
+		}
+	}
+#else
+	if (!flush_taken(20000)) {
+		return false;
+	}
+#endif
 	__builtin_arm_dsb(0xf);         /* (the copy's writes out of the write buffers before the display reads them) */
 	for (unsigned p = 0; p < PIPES; p++) {
 		vm_offset_t b = sc.mdss + MDP + sspp[p].base;
@@ -1978,7 +3226,10 @@ hakios_dada_scanout_panel(void)
 	if (hakios_dada_panel_is_shutting_down()) {
 		return;
 	}
-	if (sc.ready && !__atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE) && flush_taken(20000)) {
+#ifdef KERNEL
+	(void)dpu_w65_snap_ar_1x_fast();
+#endif
+	if (sc.ready && !__atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE) && flush_taken(40000)) {
 		__atomic_store_n(&sc.boot_fb_free, false, __ATOMIC_RELEASE);
 		__builtin_arm_dsb(0xf);
 		pipes_to_panel();
@@ -2019,6 +3270,9 @@ hakios_dada_scanout_end(uint8_t *fb, uint32_t row_bytes)
 	if (hakios_dada_panel_is_shutting_down()) {
 		return;
 	}
+#ifdef KERNEL
+	__atomic_store_n(&dpu_ar_hw_paused, 1u, __ATOMIC_RELEASE);
+#endif
 	if (panel_off) {
 		(void)hakios_dada_panel_power(true);    /* (the loader's menu and the next kernel need a lit panel) */
 	}

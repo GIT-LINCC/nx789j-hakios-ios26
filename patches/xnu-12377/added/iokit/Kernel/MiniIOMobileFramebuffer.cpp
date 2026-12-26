@@ -63,6 +63,8 @@ bool hakios_dada_panel_is_shutting_down(void);
 void hakios_dada_panel_register_fb(uint8_t * fb, uint32_t row_bytes);
 void hakios_dada_panel_shutdown_blank(uint8_t * fb, uint32_t row_bytes, bool allow_sleep);
 void hakios_dada_panel_poweroff(uint8_t * fb, uint32_t row_bytes);
+void hakios_dada_dpu_set_idle_cadence(uint64_t period_ns, uint64_t base_ns) __attribute__((weak));
+void hakios_dada_dpu_snap_active_ar(void) __attribute__((weak));
 uint64_t kvtophys(vm_offset_t va);
 kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority, thread_t * new_thread);
 }
@@ -373,6 +375,18 @@ fb_log_verbose_5s_detail_w29(uint32_t fbtrace)
 /* ---- End pure v58-w29 FB serial noise budget helpers ----------------------------------------- */
 
 static uint32_t gResolvedRefreshHz = 0;
+
+extern "C" void hakios_fb_set_active_hz(uint32_t hz);
+extern "C" void
+hakios_fb_set_active_hz(uint32_t hz)
+{
+	if (hz >= 30u && hz <= 240u) {
+		__atomic_store_n(&gResolvedRefreshHz, hz, __ATOMIC_RELEASE);
+		if (hakios_dada_dpu_snap_active_ar != NULL) {
+			hakios_dada_dpu_snap_active_ar();
+		}
+	}
+}
 static uint64_t gPresentedFrames;
 static uint64_t gPresentedWait;
 static uint64_t gSlowIntervals;
@@ -3175,6 +3189,9 @@ extern "C" void hakios_fb_touch_kick(void);
 extern "C" void
 hakios_fb_touch_kick(void)
 {
+	if (hakios_dada_dpu_snap_active_ar != NULL) {
+		hakios_dada_dpu_snap_active_ar();
+	}
 	if (__atomic_load_n(&gFBVsyncSlowed, __ATOMIC_ACQUIRE) != 0u) {
 		fbVsyncKickAsync();
 	}
@@ -3313,6 +3330,9 @@ IOMobileFramebufferUserClient::armVSync(void)
 			sinceT = ~0ULL; /* never touched: only the swaps count */
 		}
 		period_ns = fb_vsync_idle_period_ns(base_ns, sinceP, sinceT, gVsyncIdleHz);
+		if (hakios_dada_dpu_set_idle_cadence != NULL) {
+			hakios_dada_dpu_set_idle_cadence(period_ns, base_ns);
+		}
 		if (period_ns > base_ns) {
 			if (__atomic_exchange_n(&gFBVsyncSlowed, 1u, __ATOMIC_ACQ_REL) == 0u) {
 				(void) __atomic_add_fetch(&gFBVsyncSlowArms, 1u, __ATOMIC_RELAXED);

@@ -188,6 +188,7 @@ HOST_SUITES=(
   scripts/kernel/test_audio_smartpa_lowlat_w63_host.py
   scripts/kernel/test_haptic_t128_host.py
   scripts/kernel/test_haptic_parity_w64_host.py
+  scripts/kernel/test_display_parity_w65_host.py
 )
 
 copy_missing_tree() {
