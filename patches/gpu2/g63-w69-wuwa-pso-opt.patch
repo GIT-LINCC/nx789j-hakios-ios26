@@ -1,0 +1,1814 @@
+--- a/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/llvm.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+@@ -683,6 +683,25 @@
+         })
+     }
+ 
++    /// The signature of the declaration an older LLVM wrote for a memory intrinsic, which has an
++    /// `i32` alignment before the volatile flag; `None` for any other operation.
++    pub(super) fn legacy_signature(&self) -> Option<Signature> {
++        let sig = self.signature()?;
++        let (ret, params) = (sig.ret, sig.params());
++        match self {
++            LlvmIntrinsic::Memset { .. }
++            | LlvmIntrinsic::Memcpy { .. }
++            | LlvmIntrinsic::Memmove { .. } => {
++                let (head, flag) = params.split_at(params.len().checked_sub(1)?);
++                let mut legacy = head.to_vec();
++                legacy.push(Operand::Imm(ImmKind::I32));
++                legacy.extend_from_slice(flag);
++                Some(Signature::new(ret, &legacy))
++            }
++            _ => None,
++        }
++    }
++
+     /// Read the call's immediates into the variant.
+     pub(super) fn bind(self, imm: &Immediates<'_>) -> Result<LlvmIntrinsic, IntrinsicError> {
+         Ok(match self {
+--- a/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/mod.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/mod.rs
+@@ -456,7 +456,14 @@
+         match llvm::parse(rest, sym, types, fn_ty) {
+             Ok(llvm::Parsed::Dropped(d)) => DeclClass::Drop(d),
+             Ok(llvm::Parsed::Kept(op)) => match op.signature() {
+-                Some(sig) if !sig.matches(types, fn_ty) => DeclClass::Mismatch,
++                Some(sig)
++                    if !sig.matches(types, fn_ty)
++                        && !op
++                            .legacy_signature()
++                            .is_some_and(|legacy| legacy.matches(types, fn_ty)) =>
++                {
++                    DeclClass::Mismatch
++                }
+                 _ => DeclClass::Llvm(op),
+             },
+             Err(llvm::Fail::Unknown) => DeclClass::Unknown,
+@@ -540,3 +547,62 @@
+         DeclClass::Drop(_) | DeclClass::Unknown => Ok(Bound::Unknown),
+     }
+ }
++
++/// What upgrading a legacy memory intrinsic's call removed: the alignment it stated, and the
++/// operand position it held.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct LegacyAlignment {
++    /// The alignment; `None` for an alignment of 0, which states none.
++    pub align: Option<crate::ir::Align>,
++    /// The position of the removed operand (3), whose attributes go with it.
++    pub removed: usize,
++    /// The pointer operands it applies to: the destination, and the source of a copy.
++    pub pointers: usize,
++}
++
++/// Why a legacy memory intrinsic's call is not upgraded.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) enum LegacyAlignmentError {
++    /// The alignment is not a constant ([`IntrinsicError::ImmediateNotConstant`]).
++    Intrinsic(IntrinsicError),
++    /// The alignment is a constant that is not a power of two, or is above 2^32: a malformed
++    /// record, as an `align` attribute of that value is.
++    Malformed,
++}
++
++/// Upgrade a call of a memory intrinsic declared with an `i32` alignment before the volatile flag
++/// (`llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i32, i1)`) to the current form, as LLVM's reader
++/// upgrades it (`UpgradeIntrinsicCall`).
++pub(crate) fn upgrade_legacy_memory(
++    class: DeclClass,
++    args: &mut Vec<Value>,
++    consts: &ConstTable,
++) -> Result<Option<LegacyAlignment>, LegacyAlignmentError> {
++    let DeclClass::Llvm(op) = class else {
++        return Ok(None);
++    };
++    let Some(legacy) = op
++        .legacy_signature()
++        .filter(|legacy| legacy.params().len() == args.len())
++    else {
++        return Ok(None);
++    };
++    let removed = args.len().saturating_sub(2);
++    let bytes = Immediates::new(legacy, args, consts)
++        .get(removed)
++        .map_err(LegacyAlignmentError::Intrinsic)?;
++    let align = match bytes {
++        0 => None,
++        bytes => Some(crate::ir::Align::from_bytes(bytes).ok_or(LegacyAlignmentError::Malformed)?),
++    };
++    args.remove(removed);
++    let pointers = match op {
++        LlvmIntrinsic::Memset { .. } => 1,
++        _ => 2,
++    };
++    Ok(Some(LegacyAlignment {
++        align,
++        removed,
++        pointers,
++    }))
++}
+--- a/metal2vulkan/crates/metal2vulkan-air/src/bitcode/function.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/bitcode/function.rs
+@@ -68,11 +68,12 @@
+ use crate::budget::Meter;
+ use crate::error::{BitcodeError, DiagName, InputError, InputErrorKind, IntrinsicError, Location};
+ use crate::error::{Error, Feature, Limit};
+-use crate::intrinsics::{self, Bound, DeclClass};
++use crate::intrinsics::{self, Bound, DeclClass, LegacyAlignmentError};
+ use crate::ir::{
+     AddrSpace, Align, Arena, Atomic, AtomicRmwOp, Block, BlockId, Body, Call, CallAttrs, Callee,
+     CastOp, Const, ConstId, ConstTable, FastMath, FloatPredicate, FuncId, Function, Inst, InstId,
+-    InstKind, IntFlags, IntPredicate, LoopHints, Md, MdId, Ordering, RangeMd, Sym, Symbols,
++    InstKind, IntFlags, IntPredicate, LoopHints, Md, MdId, Ordering, ParamAttrs, RangeMd, Sym,
++    Symbols,
+     SyncScope, TailKind, Type, TypeId, TypeTable, Unroll, Value,
+ };
+ 
+@@ -1421,7 +1422,7 @@
+             return self.drop_call(s, cx, m);
+         }
+         let mut enums = SiteEnums::default();
+-        let attrs = match list {
++        let mut attrs = match list {
+             None => None,
+             Some(list) => {
+                 let bc_params = cx.bc_types.params(fn_bc).unwrap_or(&[]);
+@@ -1444,6 +1445,22 @@
+                 }))
+             }
+         };
++        if let Target::Intrinsic(_, class) = &target {
++            // An older LLVM's memory intrinsic takes its alignment as an operand; the current
++            // form states it as the pointers' `align` attribute, which lowering reads. A constant
++            // alignment that is not a power of two is a malformed record, as an `align`
++            // attribute of that value is.
++            let upgraded = intrinsics::upgrade_legacy_memory(*class, &mut args, cx.consts)
++                .map_err(|e| match e {
++                    LegacyAlignmentError::Intrinsic(e) => {
++                        Error::from(InputError::new(InputErrorKind::Intrinsic(e), s.location()))
++                    }
++                    LegacyAlignmentError::Malformed => bad(),
++                })?;
++            if let Some(legacy) = upgraded {
++                attrs = upgrade_legacy_attrs(attrs, &mut enums, legacy, m)?;
++            }
++        }
+         let callee = match target {
+             Target::Callee(c) => c,
+             Target::Intrinsic(f, class) => match intrinsics::bind(class, &args, cx.consts) {
+@@ -1622,6 +1639,46 @@
+     }
+ }
+ 
++/// `attrs` and `enums` of a legacy memory intrinsic's call, upgraded as LLVM's reader does: the
++/// removed alignment operand's attributes go with it, the later positions move down, and the
++/// leading pointer operands' `align` is the alignment the operand stated (replacing their own,
++/// none for an alignment of 0).
++pub(super) fn upgrade_legacy_attrs(
++    attrs: Option<Box<CallAttrs>>,
++    enums: &mut SiteEnums,
++    legacy: intrinsics::LegacyAlignment,
++    m: &mut Meter,
++) -> Result<Option<Box<CallAttrs>>, Error> {
++    if enums.params.len() > legacy.removed {
++        enums.params.remove(legacy.removed);
++    }
++    let CallAttrs { func, ret, params } = match attrs {
++        Some(a) => *a,
++        None if legacy.align.is_none() => return Ok(None),
++        None => {
++            m.charge(std::mem::size_of::<CallAttrs>())?;
++            CallAttrs::default()
++        }
++    };
++    let mut params = params.into_vec();
++    if params.len() > legacy.removed {
++        params.remove(legacy.removed);
++    }
++    if legacy.align.is_some() {
++        let missing = legacy.pointers.saturating_sub(params.len());
++        m.reserve(&mut params, missing)?;
++        params.resize(params.len().max(legacy.pointers), ParamAttrs::default());
++    }
++    for p in params.iter_mut().take(legacy.pointers) {
++        p.align = legacy.align;
++    }
++    Ok(Some(Box::new(CallAttrs {
++        func,
++        ret,
++        params: params.into_boxed_slice(),
++    })))
++}
++
+ /// What a call's callee operand names, before its arguments are read.
+ enum Target {
+     /// A direct or indirect call.
+--- a/metal2vulkan/crates/metal2vulkan-air/src/ir/verify.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/ir/verify.rs
+@@ -38,6 +38,7 @@
+ use crate::error::Error;
+ use crate::error::{DiagName, InputError, InputErrorKind, Location, VerifyError};
+ use crate::graph::{Cfg, DomTree};
++use crate::intrinsics::{LlvmIntrinsic, Template};
+ 
+ /// A verified AIR module. Immutable: passes consume it with [`Module::into_parts`] and build a
+ /// new one through [`Module::new`].
+@@ -916,6 +917,45 @@
+                 let Some((ret, params, vararg)) = fn_sig(types, fn_ty) else {
+                     return operand(false);
+                 };
++                // A memory intrinsic declared with an alignment operand (an older LLVM's form,
++                // its `i32` alignment before the `i1` volatile flag) is called without it: decode
++                // moved its value to the pointers' `align`. So is one whose volatile flag is not
++                // yet a constant (`Callee::Unbound`), which specialization binds as it binds the
++                // current form's.
++                let upgraded: Vec<TypeId>;
++                let legacy = |params: &[TypeId]| match params {
++                    [.., align, flag] if params.len() == 5 => {
++                        self.ty(*align) == Some(&Type::Int(32)) && self.is_i1(*flag)
++                    }
++                    _ => false,
++                };
++                let params = match call.callee {
++                    Callee::Llvm {
++                        op:
++                            LlvmIntrinsic::Memset { .. }
++                            | LlvmIntrinsic::Memcpy { .. }
++                            | LlvmIntrinsic::Memmove { .. },
++                        ..
++                    }
++                    | Callee::Unbound {
++                        template:
++                            Template::Llvm(
++                                LlvmIntrinsic::Memset { .. }
++                                | LlvmIntrinsic::Memcpy { .. }
++                                | LlvmIntrinsic::Memmove { .. },
++                            ),
++                        ..
++                    } if !vararg && call.args.len() + 1 == params.len() && legacy(params) => {
++                        upgraded = params
++                            .iter()
++                            .enumerate()
++                            .filter(|&(i, _)| i + 2 != params.len())
++                            .map(|(_, &p)| p)
++                            .collect();
++                        &upgraded[..]
++                    }
++                    _ => params,
++                };
+                 let arity_ok = if vararg {
+                     call.args.len() >= params.len()
+                 } else {
+--- a/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -1410,3 +1410,117 @@
+         assert_eq!(AirIntrinsic::parse(bad), None, "{bad}");
+     }
+ }
++
++#[test]
++fn legacy_five_operand_memory_intrinsics_classify_and_upgrade() {
++    use crate::ir::{Align, ArgIdx};
++
++    let mut types = TypeTable::new();
++    let m = &mut meter();
++    let void = types.intern(Type::Void, m).unwrap();
++    let p0 = types.intern(Type::Ptr { space: AddrSpace::Thread }, m).unwrap();
++    let p1 = types.intern(Type::Ptr { space: AddrSpace::Device }, m).unwrap();
++    let i8t = types.intern(Type::Int(8), m).unwrap();
++    let i32t = types.intern(Type::Int(32), m).unwrap();
++    let i64t = types.intern(Type::Int(64), m).unwrap();
++    let i1t = types.intern(Type::Int(1), m).unwrap();
++
++    let mut syms = crate::ir::Symbols::new();
++    let s_memset = syms.intern(b"llvm.memset.p0i8.i64", m).unwrap();
++    let s_memcpy = syms.intern(b"llvm.memcpy.p0i8.p1i8.i64", m).unwrap();
++
++    // Legacy 5-arg llvm.memset.p0i8.i64(ptr, i8, i64, i32 align, i1 volatile)
++    let memset_ty = types
++        .intern(
++            Type::Function {
++                ret: void,
++                params: [p0, i8t, i64t, i32t, i1t].into(),
++                vararg: false,
++            },
++            m,
++        )
++        .unwrap();
++    let cls = classify(b"llvm.memset.p0i8.i64", s_memset, memset_ty, &types).expect("classified");
++    assert!(matches!(
++        cls,
++        DeclClass::Llvm(LlvmIntrinsic::Memset {
++            dst: AddrSpace::Thread,
++            ..
++        })
++    ));
++
++    let mut consts = ConstTable::new();
++    let c_align4 = consts.intern(Constant { ty: i32t, value: Const::Int(4) }, m).unwrap();
++    let c_align0 = consts.intern(Constant { ty: i32t, value: Const::Int(0) }, m).unwrap();
++    let c_align3 = consts.intern(Constant { ty: i32t, value: Const::Int(3) }, m).unwrap();
++    let c_false = consts.intern(Constant { ty: i1t, value: Const::Int(0) }, m).unwrap();
++    let c_val = consts.intern(Constant { ty: i8t, value: Const::Int(0) }, m).unwrap();
++    let c_len = consts.intern(Constant { ty: i64t, value: Const::Int(64) }, m).unwrap();
++    let dst = Value::Arg(ArgIdx::new(0));
++
++    let mut args = vec![
++        dst,
++        Value::Const(c_val),
++        Value::Const(c_len),
++        Value::Const(c_align4),
++        Value::Const(c_false),
++    ];
++    let up = upgrade_legacy_memory(cls, &mut args, &consts)
++        .expect("align=4 ok")
++        .expect("upgraded");
++    assert_eq!(up.align, Align::from_bytes(4));
++    assert_eq!(up.removed, 3);
++    assert_eq!(up.pointers, 1);
++    assert_eq!(args.len(), 4);
++
++    let mut args0 = vec![
++        dst,
++        Value::Const(c_val),
++        Value::Const(c_len),
++        Value::Const(c_align0),
++        Value::Const(c_false),
++    ];
++    let up0 = upgrade_legacy_memory(cls, &mut args0, &consts)
++        .expect("align=0 ok")
++        .expect("upgraded");
++    assert_eq!(up0.align, None);
++    assert_eq!(args0.len(), 4);
++
++    let mut args_bad = vec![
++        dst,
++        Value::Const(c_val),
++        Value::Const(c_len),
++        Value::Const(c_align3),
++        Value::Const(c_false),
++    ];
++    assert_eq!(
++        upgrade_legacy_memory(cls, &mut args_bad, &consts),
++        Err(LegacyAlignmentError::Malformed)
++    );
++
++    // Legacy 5-arg llvm.memcpy.p0i8.p1i8.i64(ptr, ptr, i64, i32 align, i1 volatile)
++    let memcpy_ty = types
++        .intern(
++            Type::Function {
++                ret: void,
++                params: [p0, p1, i64t, i32t, i1t].into(),
++                vararg: false,
++            },
++            m,
++        )
++        .unwrap();
++    let cls_cp = classify(b"llvm.memcpy.p0i8.p1i8.i64", s_memcpy, memcpy_ty, &types)
++        .expect("classified");
++    let mut args_cp = vec![
++        dst,
++        Value::Arg(ArgIdx::new(1)),
++        Value::Const(c_len),
++        Value::Const(c_align4),
++        Value::Const(c_false),
++    ];
++    let up_cp = upgrade_legacy_memory(cls_cp, &mut args_cp, &consts)
++        .expect("memcpy ok")
++        .expect("upgraded");
++    assert_eq!(up_cp.pointers, 2);
++    assert_eq!(args_cp.len(), 4);
++}
+--- a/metal2vulkan/crates/metal2vulkan/src/library/function.rs
++++ b/metal2vulkan/crates/metal2vulkan/src/library/function.rs
+@@ -38,11 +38,70 @@
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Library(Arc<LibraryInner>);
+ 
++/// Immutable backing bytes for a [`Library`]: either a heap-owned slice or a caller-owned
++/// shared buffer (such as a read-only file `mmap` or retained `dispatch_data_t`) viewed through
++/// `range`.
++enum LibraryBytes {
++    Owned(Box<[u8]>),
++    Shared {
++        owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
++        range: Range<usize>,
++    },
++}
++
++impl LibraryBytes {
++    fn as_slice(&self) -> &[u8] {
++        match self {
++            LibraryBytes::Owned(b) => b,
++            LibraryBytes::Shared { owner, range } => &owner.as_ref().as_ref()[range.clone()],
++        }
++    }
++}
++
++impl std::ops::Deref for LibraryBytes {
++    type Target = [u8];
++
++    fn deref(&self) -> &[u8] {
++        self.as_slice()
++    }
++}
++
++impl std::fmt::Debug for LibraryBytes {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_tuple("LibraryBytes")
++            .field(&self.as_slice().len())
++            .finish()
++    }
++}
++
++impl PartialEq for LibraryBytes {
++    fn eq(&self, other: &Self) -> bool {
++        self.as_slice() == other.as_slice()
++    }
++}
++
++impl Eq for LibraryBytes {}
++
++/// Build a sorted index into `functions` for O(log N) name lookups (4 B/entry, zero string copy).
++fn build_name_order(functions: &[FunctionEntry]) -> Box<[u32]> {
++    let mut order: Vec<u32> = (0..functions.len()).map(|i| i as u32).collect();
++    order.sort_unstable_by(|&a, &b| {
++        functions[a as usize]
++            .name
++            .as_str()
++            .cmp(functions[b as usize].name.as_str())
++            .then_with(|| a.cmp(&b))
++    });
++    order.into_boxed_slice()
++}
++
+ #[derive(Debug, PartialEq, Eq)]
+ struct LibraryInner {
+-    bytes: Box<[u8]>,
++    bytes: LibraryBytes,
+     content_hash: Hash256,
+     functions: Vec<FunctionEntry>,
++    /// Indices into `functions` sorted by `FunctionEntry::name` for O(log N) `Library::function`.
++    name_order: Box<[u32]>,
+     /// What a metallib says of dynamic libraries; a bare module says nothing.
+     dynamic: Dynamic,
+ }
+@@ -169,6 +228,63 @@
+         })
+     }
+ 
++    /// Zero-copy [`Library::from_metallib`] backed by an immutable shared byte owner (e.g. a
++    /// read-only file `mmap` or retained `dispatch_data_t`). For universal files, keeps a range
++    /// view of the AIR slice inside `bytes` without copying.
++    pub fn from_metallib_shared(
++        bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
++    ) -> Result<Library, Error> {
++        crate::pipeline::compile::guarded(|| {
++            let slice = bytes.as_ref().as_ref();
++            let (parsed, whole) = parse_hashed(slice);
++            match parsed? {
++                Container::Metallib(ml) => {
++                    let range = range_in(slice, ml.bytes)?;
++                    from_metallib_with_storage(
++                        &ml,
++                        whole,
++                        LibraryBytes::Shared {
++                            owner: Arc::clone(&bytes),
++                            range,
++                        },
++                    )
++                }
++                Container::Module(_) => Err(InputError::new(
++                    InputErrorKind::Container(ContainerError::BadMagic),
++                    Location::container(0),
++                )
++                .into()),
++            }
++        })
++    }
++
++    /// Zero-copy [`Library::from_air`] backed by an immutable shared byte owner.
++    pub fn from_air_shared(
++        bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
++    ) -> Result<Library, Error> {
++        crate::pipeline::compile::guarded(|| {
++            let slice = bytes.as_ref().as_ref();
++            match container::parse(slice)? {
++                Container::Module(module) => {
++                    let range = 0..slice.len();
++                    from_module_with_storage(
++                        slice,
++                        module.hash,
++                        LibraryBytes::Shared {
++                            owner: Arc::clone(&bytes),
++                            range,
++                        },
++                    )
++                }
++                Container::Metallib(_) => Err(InputError::new(
++                    InputErrorKind::Container(ContainerError::BadMagic),
++                    Location::container(0),
++                )
++                .into()),
++            }
++        })
++    }
++
+     /// The container bytes the library was parsed from: of a universal file, its AIR slice.
+     pub fn bytes(&self) -> &[u8] {
+         &self.0.bytes
+@@ -197,18 +313,24 @@
+     /// The function named `name` (`newFunctionWithName:`). No match is
+     /// `InvalidDescriptor(EntryNotFound)`; more than one is `InvalidDescriptor(AmbiguousEntry)`.
+     pub fn function(&self, name: &str) -> Result<Function, Error> {
+-        let mut found = (0u32..)
+-            .zip(&self.0.functions)
+-            .filter(|(_, f)| f.name == name);
+-        match (found.next(), found.next()) {
+-            (Some((index, _)), None) => Ok(Function {
+-                library: self.clone(),
+-                index,
+-            }),
+-            (Some(_), Some(_)) => Err(Error::InvalidDescriptor(DescriptorError::AmbiguousEntry {
+-                requested: DiagName::new(name),
+-            })),
+-            (None, _) => Err(self.not_found(DiagName::new(name))),
++        let order = &self.0.name_order;
++        let funcs = &self.0.functions;
++        match order.binary_search_by(|&idx| funcs[idx as usize].name.as_str().cmp(name)) {
++            Ok(pos) => {
++                let dup_left = pos > 0 && funcs[order[pos - 1] as usize].name == name;
++                let dup_right =
++                    pos + 1 < order.len() && funcs[order[pos + 1] as usize].name == name;
++                if dup_left || dup_right {
++                    return Err(Error::InvalidDescriptor(DescriptorError::AmbiguousEntry {
++                        requested: DiagName::new(name),
++                    }));
++                }
++                Ok(Function {
++                    library: self.clone(),
++                    index: order[pos],
++                })
++            }
++            Err(_) => Err(self.not_found(DiagName::new(name))),
+         }
+     }
+ 
+@@ -339,6 +461,14 @@
+ /// The library of the metallib `ml`, its content hash `whole` where [`parse_hashed`] computed it
+ /// over `ml`'s bytes, else computed here.
+ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result<Library, Error> {
++    from_metallib_with_storage(ml, whole, LibraryBytes::Owned(ml.bytes.into()))
++}
++
++fn from_metallib_with_storage(
++    ml: &container::Metallib<'_>,
++    whole: Option<Hash256>,
++    storage: LibraryBytes,
++) -> Result<Library, Error> {
+     let bytes = ml.bytes;
+     let mut functions = Vec::with_capacity(ml.functions.len());
+     for f in &ml.functions {
+@@ -401,15 +531,25 @@
+             .map(|module| range_in(bytes, module))
+             .transpose()?,
+     };
++    let name_order = build_name_order(&functions);
+     Ok(Library(Arc::new(LibraryInner {
+-        bytes: bytes.into(),
++        bytes: storage,
+         content_hash: whole.unwrap_or_else(|| container::sha256(bytes)),
+         functions,
++        name_order,
+         dynamic,
+     })))
+ }
+ 
+ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
++    from_module_with_storage(bytes, hash, LibraryBytes::Owned(bytes.into()))
++}
++
++fn from_module_with_storage(
++    bytes: &[u8],
++    hash: Hash256,
++    storage: LibraryBytes,
++) -> Result<Library, Error> {
+     let mut m = Meter::new(&Budget::standard());
+     let decoded = crate::air::decode(bytes, &mut m)?;
+     let abi = &decoded.abi;
+@@ -458,10 +598,12 @@
+             source: EntrySource::Visible { index },
+         });
+     }
++    let name_order = build_name_order(&functions);
+     Ok(Library(Arc::new(LibraryInner {
+-        bytes: bytes.into(),
++        bytes: storage,
+         content_hash: hash,
+         functions,
++        name_order,
+         dynamic: Dynamic::none(),
+     })))
+ }
+@@ -832,3 +974,50 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod w69_name_index_tests {
++    use super::*;
++
++    fn dummy_entry(name: &str) -> FunctionEntry {
++        FunctionEntry {
++            name: name.to_string(),
++            stage: FunctionStage::Vertex,
++            air_hash: Hash256::from([0u8; 32]),
++            constants: Vec::new(),
++            bitcode: 0..0,
++            source: EntrySource::Module { index: 0 },
++        }
++    }
++
++    #[test]
++    fn sorted_name_order_handles_hit_miss_and_ambiguity() {
++        let functions = vec![
++            dummy_entry("z_frag"),
++            dummy_entry("dup_fn"),
++            dummy_entry("a_vert"),
++            dummy_entry("dup_fn"),
++            dummy_entry("mid_kernel"),
++        ];
++        let name_order = build_name_order(&functions);
++        let lib = Library(Arc::new(LibraryInner {
++            bytes: LibraryBytes::Owned(Box::new([])),
++            content_hash: Hash256::from([0u8; 32]),
++            functions,
++            name_order,
++            dynamic: Dynamic::none(),
++        }));
++
++        assert_eq!(lib.function("a_vert").expect("hit a_vert").index(), 2);
++        assert_eq!(lib.function("mid_kernel").expect("hit mid_kernel").index(), 4);
++        assert_eq!(lib.function("z_frag").expect("hit z_frag").index(), 0);
++        assert!(matches!(
++            lib.function("dup_fn"),
++            Err(Error::InvalidDescriptor(DescriptorError::AmbiguousEntry { .. }))
++        ));
++        assert!(matches!(
++            lib.function("missing_fn"),
++            Err(Error::InvalidDescriptor(DescriptorError::EntryNotFound { .. }))
++        ));
++    }
++}
+--- a/metal2vulkan/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/metal2vulkan/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6075,7 +6075,9 @@
+ method	metal2vulkan-runtime::Library::content_hash	pub fn content_hash(&self) -> &Hash256
+ method	metal2vulkan-runtime::Library::dependencies	pub fn dependencies(&self) -> impl Iterator<Item = &str>
+ method	metal2vulkan-runtime::Library::from_air	pub fn from_air(bytes: &[u8]) -> Result<Library, Error>
++method	metal2vulkan-runtime::Library::from_air_shared	pub fn from_air_shared(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Library, Error>
+ method	metal2vulkan-runtime::Library::from_metallib	pub fn from_metallib(bytes: &[u8]) -> Result<Library, Error>
++method	metal2vulkan-runtime::Library::from_metallib_shared	pub fn from_metallib_shared(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Library, Error>
+ method	metal2vulkan-runtime::Library::function	pub fn function(&self, name: &str) -> Result<Function, Error>
+ method	metal2vulkan-runtime::Library::function_at	pub fn function_at(&self, index: u32) -> Result<Function, Error>
+ method	metal2vulkan-runtime::Library::functions	pub fn functions(&self) -> impl Iterator<Item = FunctionInfo<'_>>
+@@ -6436,7 +6438,9 @@
+ method	metal2vulkan::library::Library::content_hash	pub fn content_hash(&self) -> &Hash256
+ method	metal2vulkan::library::Library::dependencies	pub fn dependencies(&self) -> impl Iterator<Item = &str>
+ method	metal2vulkan::library::Library::from_air	pub fn from_air(bytes: &[u8]) -> Result<Library, Error>
++method	metal2vulkan::library::Library::from_air_shared	pub fn from_air_shared(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Library, Error>
+ method	metal2vulkan::library::Library::from_metallib	pub fn from_metallib(bytes: &[u8]) -> Result<Library, Error>
++method	metal2vulkan::library::Library::from_metallib_shared	pub fn from_metallib_shared(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Library, Error>
+ method	metal2vulkan::library::Library::function	pub fn function(&self, name: &str) -> Result<Function, Error>
+ method	metal2vulkan::library::Library::function_at	pub fn function_at(&self, index: u32) -> Result<Function, Error>
+ method	metal2vulkan::library::Library::functions	pub fn functions(&self) -> impl Iterator<Item = FunctionInfo<'_>>
+--- a/metal2vulkan/crates/metal2vulkan/src/tests/library_hash_beside.rs
++++ b/metal2vulkan/crates/metal2vulkan/src/tests/library_hash_beside.rs
+@@ -102,3 +102,79 @@
+         "the same refusal, its hash beside or not"
+     );
+ }
++
++#[test]
++fn shared_metallib_is_zero_copy_equal_and_releases_after_last_function() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++
++    struct TrackedBytes {
++        data: Vec<u8>,
++        drops: Arc<AtomicUsize>,
++    }
++    impl AsRef<[u8]> for TrackedBytes {
++        fn as_ref(&self) -> &[u8] {
++            &self.data
++        }
++    }
++    impl Drop for TrackedBytes {
++        fn drop(&mut self) {
++            self.drops.fetch_add(1, Ordering::SeqCst);
++        }
++    }
++
++    // 1. Thin large metallib (>= HASHED_BESIDE): zero-copy pointer identity + lifetime across Function
++    let raw = library_of(64, 32 << 10);
++    let owned = Library::from_metallib(&raw).expect("owned parses");
++    let drops = Arc::new(AtomicUsize::new(0));
++    let backing = Arc::new(TrackedBytes {
++        data: raw.clone(),
++        drops: Arc::clone(&drops),
++    });
++    let backing_ptr = backing.data.as_ptr();
++    let shared_owner: Arc<dyn AsRef<[u8]> + Send + Sync> = backing;
++    let shared = Library::from_metallib_shared(Arc::clone(&shared_owner)).expect("shared parses");
++    drop(shared_owner);
++
++    assert_eq!(shared, owned);
++    assert_eq!(shared.content_hash(), owned.content_hash());
++    assert_eq!(shared.bytes().as_ptr(), backing_ptr, "thin shared library must be zero-copy");
++    assert_eq!(drops.load(Ordering::SeqCst), 0);
++
++    let func = shared.function("kernel_0007").expect("function lookup");
++    drop(shared);
++    assert_eq!(drops.load(Ordering::SeqCst), 0, "Function keeps backing alive after Library drops");
++    drop(func);
++    assert_eq!(drops.load(Ordering::SeqCst), 1, "Backing releases once last Function drops");
++
++    // 2. Universal Mach-O metallib: zero-copy sub-slice inside backing buffer
++    let wrapped = universal(UniversalHeader::MachO, &[(AIR_SLICE, &raw)]);
++    let drops_u = Arc::new(AtomicUsize::new(0));
++    let backing_u = Arc::new(TrackedBytes {
++        data: wrapped,
++        drops: Arc::clone(&drops_u),
++    });
++    let u_start = backing_u.data.as_ptr() as usize;
++    let u_end = u_start + backing_u.data.len();
++    let shared_u = Library::from_metallib_shared(backing_u).expect("universal shared parses");
++    assert_eq!(shared_u, owned);
++    let slice_ptr = shared_u.bytes().as_ptr() as usize;
++    assert!(
++        slice_ptr >= u_start && slice_ptr + shared_u.bytes().len() <= u_end,
++        "universal shared library must view sub-slice without copying"
++    );
++    drop(shared_u);
++    assert_eq!(drops_u.load(Ordering::SeqCst), 1);
++
++    // 3. Corrupted metallib error path still drops backing cleanly
++    let mut bad = raw;
++    let last = bad.len() - 1;
++    bad[last] ^= 1;
++    let drops_err = Arc::new(AtomicUsize::new(0));
++    let backing_err = Arc::new(TrackedBytes {
++        data: bad,
++        drops: Arc::clone(&drops_err),
++    });
++    assert!(Library::from_metallib_shared(backing_err).is_err());
++    assert_eq!(drops_err.load(Ordering::SeqCst), 1);
++}
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/render.rs
+@@ -225,10 +225,111 @@
+ 
+ /// What one render pipeline content compiles to, shared by every state of it and held by the
+ /// device's map of contents until the map forgets it.
++/// Live Vulkan shader modules shared across concurrent `vkCreateGraphicsPipelines` calls;
++/// destroying `LiveStages` immediately frees Turnip's uncompressed `vk_shader_module` SPIR-V
++/// copies once no pipeline creation is referencing them.
++struct LiveStages {
++    core: Arc<Core>,
++    modules: Vec<Module>,
++}
++
++impl Drop for LiveStages {
++    fn drop(&mut self) {
++        for stage in &self.modules {
++            // SAFETY: `LiveStages` only drops after every `Arc<LiveStages>` held by
++            // `vkCreateGraphicsPipelines` returns; Vulkan permits destroying `VkShaderModule`
++            // immediately after pipeline creation while the `VkPipeline` remains live.
++            unsafe { self.core.device.destroy_shader_module(stage.module, None) };
++        }
++    }
++}
++
++fn parse_prune_shader_modules(val: Option<&str>) -> bool {
++    let Some(s) = val.map(str::trim).filter(|s| !s.is_empty()) else {
++        return true;
++    };
++    !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
++}
++
++fn prune_render_shader_modules_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        let env_val = std::env::var("M2V_PRUNE_RENDER_SHADER_MODULES").ok();
++        parse_prune_shader_modules(env_val.as_deref())
++    })
++}
++
++fn descriptor_is_reconstructible(descriptor: &RenderPipelineDescriptor) -> bool {
++    let is_fn = |s: &StageSource| matches!(s, StageSource::Function(_));
++    is_fn(&descriptor.vertex) && descriptor.fragment.as_ref().map_or(true, is_fn)
++}
++
++fn build_stage_modules(
++    core: &Arc<Core>,
++    pipeline: &RenderPipeline,
++    samples: u32,
++) -> Result<(LiveStages, Vec<PrecisionNote>), Error> {
++    let mut live = LiveStages {
++        core: Arc::clone(core),
++        modules: Vec::with_capacity(pipeline.stages.len()),
++    };
++    let mut notes = Vec::new();
++    for stage in &pipeline.stages {
++        let mut values = Vec::new();
++        for constant in &stage.specialization.constants {
++            let value: u32 = match (constant.key, constant.size) {
++                (SpecKey::SampleCount, 4) => samples,
++                (SpecKey::AmplificationCount, 4) => 1,
++                _ => {
++                    return Err(Error::Unsupported(Gap::RenderPipeline {
++                        kind: RenderPipelineKind::Specialization,
++                    }));
++                }
++            };
++            values.push((constant.id, u64::from(value)));
++        }
++        // The stage's constants fixed at the content's values, so the driver is handed no
++        // specialization, as a kernel's module is.
++        let words = specialize(&stage.spirv, &values).map_err(Error::translation)?;
++        // The translator's entry points hold no NUL; one that did would name no entry point.
++        let Ok(entry) = CString::new(stage.entry_point.as_str()) else {
++            return Err(Error::Unsupported(Gap::RenderPipeline {
++                kind: RenderPipelineKind::SynthesizedStages,
++            }));
++        };
++        let flags = vk::PipelineShaderStageCreateFlags::from_raw(stage.stage_flags.as_raw());
++        let kind = vk::ShaderStageFlags::from_raw(stage.stage.as_raw());
++        let info = vk::ShaderModuleCreateInfo::default().code(&words);
++        // SAFETY: the words are the translator's SPIR-V with its constants fixed, valid where
++        // the translator's are, for the features device creation enabled.
++        let module = unsafe { core.device.create_shader_module(&info, None) }.map_err(|result| {
++            Error::Vulkan {
++                call: "vkCreateShaderModule",
++                result,
++            }
++        })?;
++        live.modules.push(Module {
++            module,
++            entry,
++            stage: kind,
++            flags,
++            subgroup_size: stage.required_subgroup_size,
++        });
++        notes.extend(stage.precision_notes.iter().copied());
++    }
++    Ok((live, notes))
++}
++
+ pub(crate) struct RenderCompiled {
+     core: Arc<Core>,
+-    /// Each stage's module (its specialization constants fixed), entry point and stage.
+-    stages: Vec<Module>,
++    /// Each stage's live shader module while main pipelines are being built; pruned after
++    /// `finish()` when `rebuild` is present so Turnip's uncompressed `vk_shader_module` SPIR-V
++    /// copies do not stay resident across tens of thousands of precompiled PSOs.
++    stages: Mutex<Option<Arc<LiveStages>>>,
++    /// Lightweight original descriptor + content digest (`StageSource::Function` only) used to
++    /// materialize transient `vk::ShaderModule`s if a rare `later` variant is ever drawn after
++    /// `stages` was pruned.
++    rebuild: Option<Box<(RenderPipelineDescriptor, Hash256)>>,
+     /// The fixed-function state every `VkPipeline` of the content takes.
+     fixed: Fixed,
+     /// The create flags every `VkPipeline` of the content takes: the feedback loop's colour flag
+@@ -572,7 +673,7 @@
+                         lowered
+                     }
+                 };
+-                let compiled = RenderCompiled::of(core, &lowered, &budget)?;
++                let compiled = RenderCompiled::of(core, descriptor, content, &lowered, &budget)?;
+                 (core.kernels).keep_render(key, Arc::new(compiled), &core.counters)
+             }
+         };
+@@ -1170,6 +1271,8 @@
+     /// ([`lower_stages`], [`recorded`]), with its shader modules and no `VkPipeline` made.
+     fn of(
+         core: &Arc<Core>,
++        original: &RenderPipelineDescriptor,
++        content: &Hash256,
+         lowered: &RenderPipelineDescriptor,
+         budget: &Budget,
+     ) -> Result<RenderCompiled, Error> {
+@@ -1212,63 +1315,9 @@
+         let window = translator.profile().push_window();
+         let (draws, (numbered, constexprs)) = draws(&pipeline, nonzero_first_instance, window)?;
+         let samples = lowered.raster_sample_count;
+-        let mut stages = Vec::new();
++        let (live_stages, stage_notes) = build_stage_modules(core, &pipeline, samples)?;
+         let mut notes: Vec<_> = constexpr_notes(translator.profile(), &constexprs).collect();
+-        for stage in &pipeline.stages {
+-            let mut values = Vec::new();
+-            for constant in &stage.specialization.constants {
+-                let value: u32 = match (constant.key, constant.size) {
+-                    (SpecKey::SampleCount, 4) => samples,
+-                    (SpecKey::AmplificationCount, 4) => 1,
+-                    _ => {
+-                        release(core, &stages);
+-                        return Err(Error::Unsupported(Gap::RenderPipeline {
+-                            kind: RenderPipelineKind::Specialization,
+-                        }));
+-                    }
+-                };
+-                values.push((constant.id, u64::from(value)));
+-            }
+-            // The stage's constants fixed at the content's values, so the driver is handed no
+-            // specialization, as a kernel's module is.
+-            let words = match specialize(&stage.spirv, &values) {
+-                Ok(words) => words,
+-                Err(error) => {
+-                    release(core, &stages);
+-                    return Err(Error::translation(error));
+-                }
+-            };
+-            // The translator's entry points hold no NUL; one that did would name no entry point.
+-            let Ok(entry) = CString::new(stage.entry_point.as_str()) else {
+-                release(core, &stages);
+-                return Err(Error::Unsupported(Gap::RenderPipeline {
+-                    kind: RenderPipelineKind::SynthesizedStages,
+-                }));
+-            };
+-            let flags = vk::PipelineShaderStageCreateFlags::from_raw(stage.stage_flags.as_raw());
+-            let kind = vk::ShaderStageFlags::from_raw(stage.stage.as_raw());
+-            let info = vk::ShaderModuleCreateInfo::default().code(&words);
+-            // SAFETY: the words are the translator's SPIR-V with its constants fixed, valid where
+-            // the translator's are, for the features device creation enabled.
+-            let module = match unsafe { core.device.create_shader_module(&info, None) } {
+-                Ok(module) => module,
+-                Err(result) => {
+-                    release(core, &stages);
+-                    return Err(Error::Vulkan {
+-                        call: "vkCreateShaderModule",
+-                        result,
+-                    });
+-                }
+-            };
+-            stages.push(Module {
+-                module,
+-                entry,
+-                stage: kind,
+-                flags,
+-                subgroup_size: stage.required_subgroup_size,
+-            });
+-            notes.extend(stage.precision_notes.iter().copied());
+-        }
++        notes.extend(stage_notes);
+         notes.sort_unstable();
+         notes.dedup();
+         core.counters.rise(Gauge::RenderContents);
+@@ -1283,9 +1332,12 @@
+             (false, PrimitiveTopologyClass::Point) => Some(vk::PrimitiveTopology::POINT_LIST),
+             _ => None,
+         };
++        let rebuild = descriptor_is_reconstructible(original)
++            .then(|| Box::new((original.clone(), *content)));
+         Ok(RenderCompiled {
+             core: Arc::clone(core),
+-            stages,
++            stages: Mutex::new(Some(Arc::new(live_stages))),
++            rebuild,
+             fixed: Fixed::of(&pipeline),
+             flags: feedback_pipeline_flags(
+                 core.feedback_loop,
+@@ -1331,8 +1383,56 @@
+                 self.core.counters.finish_failed();
+                 Err(error)
+             }
+-            None => Ok(()),
+-        }
++            None => {
++                if self.rebuild.is_some()
++                    && prune_render_shader_modules_enabled()
++                    && self.primary.get().is_some()
++                    && self.named.as_ref().map_or(true, |(_, m)| m.get().is_some())
++                {
++                    let pruned = lock(&self.stages).take();
++                    drop(pruned);
++                }
++                Ok(())
++            }
++        }
++    }
++
++    fn rebuild_stages(&self) -> Result<Arc<LiveStages>, Error> {
++        let Some(rebuild) = &self.rebuild else {
++            return Err(Error::Vulkan {
++                call: "vkCreateShaderModule",
++                result: vk::Result::ERROR_OUT_OF_HOST_MEMORY,
++            });
++        };
++        let (descriptor, content) = rebuild.as_ref();
++        let core = &self.core;
++        let budget = Budget::standard();
++        let lowered = match recorded(core, descriptor, content) {
++            Some(lowered) => lowered,
++            None => {
++                let entries = &core.entries;
++                let keys = translating(core, || {
++                    (core.translator).render_variant_key(
++                        descriptor,
++                        &VariantKey::new(),
++                        &budget,
++                        entries,
++                    )
++                })
++                .map_err(Error::translation)?;
++                let lowered = lower_stages(core, descriptor, &keys, &budget, entries);
++                core.note_entries();
++                let (lowered, lowerings) = lowered?;
++                cache::keep_record(core, content, &lowerings);
++                lowered
++            }
++        };
++        let pipeline = translating(core, || {
++            core.translator.compile_render_pipeline(&lowered, &budget)
++        })
++        .map_err(Error::translation)?;
++        let (live, _notes) = build_stage_modules(core, &pipeline, self.samples)?;
++        Ok(Arc::new(live))
+     }
+ 
+     /// The list topology of `topology`'s class, which its `VkPipeline` is made with: a
+@@ -1463,9 +1563,18 @@
+         let core = &self.core;
+         let fixed = &self.fixed;
+         // A stage at the subgroup size the translator pins, as a kernel's is: one it pins none for
+-        // runs at the device's own size.
+-        let mut subgroups = subgroup_sizes(&self.stages);
+-        let stages = stage_infos(&self.stages, &mut subgroups);
++        // runs at the device's own size. Keep `live` alive across `vkCreateGraphicsPipelines`;
++        // if pruned after `finish()`, lazily materialize transient modules and drop them on return.
++        let live = {
++            let guard = lock(&self.stages);
++            guard.clone()
++        };
++        let live = match live {
++            Some(live) => live,
++            None => self.rebuild_stages()?,
++        };
++        let mut subgroups = subgroup_sizes(&live.modules);
++        let stages = stage_infos(&live.modules, &mut subgroups);
+         let mut divided = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+             .vertex_binding_divisors(&fixed.divisors);
+         let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+@@ -1571,7 +1680,8 @@
+     }
+ }
+ 
+-/// Gives `stages`' modules to the reaper: a creation that failed after making them.
++/// Gives `stages`' modules to the reaper (unused after Wave-69 RAII `LiveStages`).
++#[allow(dead_code)]
+ fn release(core: &Core, stages: &[Module]) {
+     for stage in stages {
+         core.reaper
+@@ -1725,7 +1835,8 @@
+         for pipeline in (self.primary.get().into_iter()).chain(named).chain(later) {
+             (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
+         }
+-        release(&self.core, &self.stages);
++        // Any remaining unpruned `LiveStages` inside `self.stages` frees its `vk::ShaderModule`s
++        // automatically on drop (zero double-free when already pruned in `finish()`).
+     }
+ }
+ 
+@@ -1884,3 +1995,20 @@
+         assert!(sample_msg.contains("samples=1") && sample_msg.contains("samples=4"), "{sample_msg}");
+     }
+ }
++
++#[cfg(test)]
++mod w69_shader_module_prune_tests {
++    use super::parse_prune_shader_modules;
++
++    #[test]
++    fn prune_shader_modules_env_defaults_on_with_kill_switch() {
++        assert!(parse_prune_shader_modules(None));
++        assert!(parse_prune_shader_modules(Some("")));
++        assert!(parse_prune_shader_modules(Some("1")));
++        assert!(parse_prune_shader_modules(Some("true")));
++        assert!(!parse_prune_shader_modules(Some("0")));
++        assert!(!parse_prune_shader_modules(Some("false")));
++        assert!(!parse_prune_shader_modules(Some("off")));
++        assert!(!parse_prune_shader_modules(Some("no")));
++    }
++}
+--- a/AdrenoMetal/bridge/NativeMetalLibrary.rs
++++ b/AdrenoMetal/bridge/NativeMetalLibrary.rs
+@@ -20,6 +20,22 @@
+ 
+     pub fn from_metallib(bytes: &[u8]) -> Result<Self, Error> {
+         AirLibrary::from_metallib(bytes).map(Self)
++    }
++
++    pub fn from_air_shared(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Self, Error> {
++        AirLibrary::from_air_shared(bytes).map(Self)
++    }
++
++    pub fn from_metallib_shared(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<Self, Error> {
++        AirLibrary::from_metallib_shared(bytes).map(Self)
++    }
++
++    pub fn function_count(&self) -> u32 {
++        self.0.len()
++    }
++
++    pub fn function_name(&self, index: u32) -> Option<&str> {
++        self.0.functions().nth(index as usize).map(|f| f.name)
+     }
+ 
+     pub fn function_names(&self) -> Vec<String> {
+@@ -174,4 +190,53 @@
+             .expect("specialized function");
+         assert!(spec.function_constants_dictionary().expect("specialized constants").is_empty());
+     }
+-}
++    #[test]
++    fn external_library_ffi_releases_on_error_and_after_last_function() {
++        use std::ffi::c_void;
++        use std::sync::atomic::{AtomicUsize, Ordering};
++
++        unsafe extern "C" fn count_release(ctx: *mut c_void) {
++            if !ctx.is_null() {
++                let counter = unsafe { &*(ctx as *const AtomicUsize) };
++                counter.fetch_add(1, Ordering::SeqCst);
++            }
++        }
++
++        // Error path (null device): release callback MUST still run exactly once.
++        let drops_err = AtomicUsize::new(0);
++        let null_lib = unsafe {
++            crate::objects::nmb_library_new_external(
++                std::ptr::null_mut(),
++                b"MTLB".as_ptr() as *const c_void,
++                4,
++                false,
++                (&drops_err as *const AtomicUsize) as *mut c_void,
++                Some(count_release),
++            )
++        };
++        assert!(null_lib.is_null());
++        assert_eq!(drops_err.load(Ordering::SeqCst), 1, "null-device failure must invoke release_fn once");
++
++        // Shared AIR zero-copy test through Library::from_air_shared + function_count/function_name
++        let mut air_len: usize = 0;
++        let air_ptr = unsafe { crate::objects::nmb_fixture_air(&mut air_len) };
++        let air = unsafe { std::slice::from_raw_parts(air_ptr as *const u8, air_len) }.to_vec();
++        struct TrackedAir(Vec<u8>, Arc<AtomicUsize>);
++        impl AsRef<[u8]> for TrackedAir {
++            fn as_ref(&self) -> &[u8] { &self.0 }
++        }
++        impl Drop for TrackedAir {
++            fn drop(&mut self) { self.1.fetch_add(1, Ordering::SeqCst); }
++        }
++        let drops_ok = Arc::new(AtomicUsize::new(0));
++        let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(TrackedAir(air, Arc::clone(&drops_ok)));
++        let lib = Library::from_air_shared(owner).expect("shared air parses");
++        assert!(lib.function_count() >= 1);
++        let first_name = lib.function_name(0).expect("index 0 name").to_owned();
++        let func = lib.new_function_with_name(&first_name).expect("function lookup");
++        drop(lib);
++        assert_eq!(drops_ok.load(Ordering::SeqCst), 0, "Function must retain external backing");
++        drop(func);
++        assert_eq!(drops_ok.load(Ordering::SeqCst), 1, "External backing must drop after last Function");
++    }
++}
+--- a/AdrenoMetal/bridge/NativeMetalObjects.h
++++ b/AdrenoMetal/bridge/NativeMetalObjects.h
+@@ -262,6 +262,12 @@
+ 
+ /* A metallib (a universal one gives its AIR64 slice), or with air set bare AIR bitcode. */
+ NmbLibrary *nmb_library_new(NmbDevice *, const void *bytes, size_t length, bool air);
++/* Zero-copy library over externally owned immutable bytes (e.g. read-only mmap / dispatch_data_t).
++ * Ownership of (release_ctx, release_fn) transfers unconditionally: release_fn(release_ctx) is
++ * always invoked even on error/null return, or after the last Library/Function reference drops. */
++typedef void (*NmbReleaseCallback)(void *ctx);
++NmbLibrary *nmb_library_new_external(NmbDevice *, const void *bytes, size_t length, bool air,
++                                     void *release_ctx, NmbReleaseCallback release_fn);
+ void nmb_library_release(NmbLibrary *);
+ uint32_t nmb_library_function_count(const NmbLibrary *);
+ size_t nmb_library_function_name(const NmbLibrary *, uint32_t index, char *out, size_t size);
+--- a/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -1591,8 +1591,42 @@
+ 
+ // ---- libraries and functions ----
+ 
+-pub struct NmbLibrary(Library, Vec<String>, Device);
++pub struct NmbLibrary(Library, Device);
+ pub struct NmbFunction(Function, Device);
++
++pub type NmbReleaseCallback = unsafe extern "C" fn(*mut c_void);
++
++struct ExternalLibraryBytes {
++    ptr: *const u8,
++    len: usize,
++    release_ctx: *mut c_void,
++    release_fn: Option<NmbReleaseCallback>,
++}
++
++// SAFETY: The caller guarantees immutable bytes for the full lifetime until `release_fn(release_ctx)`,
++// and that `release_fn` is thread-safe (e.g. ObjC ARC release / POSIX munmap).
++unsafe impl Send for ExternalLibraryBytes {}
++unsafe impl Sync for ExternalLibraryBytes {}
++
++impl AsRef<[u8]> for ExternalLibraryBytes {
++    fn as_ref(&self) -> &[u8] {
++        if self.len == 0 || self.ptr.is_null() {
++            &[]
++        } else {
++            // SAFETY: Validated non-null immutable slice alive until Drop invokes release_fn.
++            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
++        }
++    }
++}
++
++impl Drop for ExternalLibraryBytes {
++    fn drop(&mut self) {
++        if let Some(release_fn) = self.release_fn.take() {
++            // SAFETY: Ownership of release_ctx was transferred into ExternalLibraryBytes.
++            unsafe { release_fn(self.release_ctx) };
++        }
++    }
++}
+ 
+ /// # Safety
+ /// `bytes` holds `length` bytes.
+@@ -1610,8 +1644,45 @@
+         } else {
+             Library::from_metallib(crate::air_slice(bytes).ok_or("metallib without an AIR64 slice")?).map_err(e("metallib"))?
+         };
+-        let names = library.function_names();
+-        Ok(boxed(NmbLibrary(library, names, device)))
++        Ok(boxed(NmbLibrary(library, device)))
++    })
++}
++
++/// Zero-copy library backed by caller-owned immutable bytes (e.g. read-only `mmap` or retained
++/// `dispatch_data_t`). Ownership of `(release_ctx, release_fn)` transfers unconditionally so
++/// `release_fn(release_ctx)` always runs even on error or panic.
++///
++/// # Safety
++/// `bytes` holds `length` immutable bytes valid until `release_fn(release_ctx)` runs.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_library_new_external(
++    device: *mut NmbDevice,
++    bytes: *const c_void,
++    length: usize,
++    air: bool,
++    release_ctx: *mut c_void,
++    release_fn: Option<NmbReleaseCallback>,
++) -> *mut NmbLibrary {
++    let backing = Arc::new(ExternalLibraryBytes {
++        ptr: bytes as *const u8,
++        len: length,
++        release_ctx,
++        release_fn,
++    });
++    guard(std::ptr::null_mut(), move || {
++        let device = get(device)?.0.clone();
++        if bytes.is_null() || length == 0 {
++            return Err("no library bytes".into());
++        }
++        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = backing;
++        let library = if air {
++            Library::from_air_shared(shared).map_err(e("AIR"))?
++        } else {
++            let slice = shared.as_ref().as_ref();
++            crate::air_slice(slice).ok_or("metallib without an AIR64 slice")?;
++            Library::from_metallib_shared(shared).map_err(e("metallib"))?
++        };
++        Ok(boxed(NmbLibrary(library, device)))
+     })
+ }
+ 
+@@ -1622,14 +1693,14 @@
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_library_function_count(library: *const NmbLibrary) -> u32 {
+-    guard(0, || Ok(get(library)?.1.len() as u32))
++    guard(0, || Ok(get(library)?.0.function_count()))
+ }
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_library_function_name(library: *const NmbLibrary, index: u32, out: *mut c_char, size: usize) -> usize {
+     guard(0, || {
+-        let names = &get(library)?.1;
+-        Ok(copy_out(names.get(index as usize).ok_or("function index")?, out, size))
++        let lib = &get(library)?.0;
++        Ok(copy_out(lib.function_name(index).ok_or("function index")?, out, size))
+     })
+ }
+ 
+@@ -1645,7 +1716,7 @@
+         let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("function name"))?;
+         let library = get(library)?;
+         let function = library.0.new_function_with_name(name).map_err(e("function"))?;
+-        Ok(boxed(NmbFunction(function, library.2.clone())))
++        Ok(boxed(NmbFunction(function, library.1.clone())))
+     })
+ }
+ 
+@@ -1721,7 +1792,7 @@
+         }
+         let library = get(library)?;
+         let function = library.0.new_function_with_name_constant_values(name, &values).map_err(e("specialized function"))?;
+-        Ok(boxed(NmbFunction(function, library.2.clone())))
++        Ok(boxed(NmbFunction(function, library.1.clone())))
+     })
+ }
+ 
+@@ -1774,7 +1845,7 @@
+         }
+         // SAFETY: the caller's contract.
+         let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("function name"))?;
+-        let NmbLibrary(library, _, device) = get(library)?;
++        let NmbLibrary(library, device) = get(library)?;
+         let generic = library.new_function_with_name(name).map_err(e("function"))?;
+         let mut values = FunctionConstantValues::defaults();
+         let mut selected = one_index == u32::MAX;
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -3433,6 +3433,76 @@
+ @end
+ 
+ // ---- libraries, functions, states ----
++@interface NBMmappedStorage : NSObject
++@property(nonatomic,readonly) const void *bytes;
++@property(nonatomic,readonly) size_t length;
++- (instancetype)initWithMapBase:(void *)base length:(size_t)len;
++- (void)adviseDontNeed;
++@end
++
++@implementation NBMmappedStorage {
++ void *_mapBase;
++ size_t _mapLen;
++}
++- (instancetype)initWithMapBase:(void *)base length:(size_t)len {
++ if((self=[super init])) {
++  _mapBase=base;
++  _mapLen=len;
++ }
++ return self;
++}
++- (const void *)bytes { return _mapBase; }
++- (size_t)length { return _mapLen; }
++- (void)adviseDontNeed {
++ if(_mapBase && _mapLen >= (1u << 20)) {
++  madvise(_mapBase,_mapLen,MADV_RANDOM);
++  madvise(_mapBase,_mapLen,MADV_DONTNEED);
++ }
++}
++- (void)dealloc {
++ if(_mapBase && _mapLen) {
++  munmap(_mapBase,_mapLen);
++  _mapBase=nullptr;
++  _mapLen=0;
++ }
++}
++@end
++
++static void nbReleaseObjcObject(void *ctx) {
++ if(ctx) {
++  id obj=(__bridge_transfer id)ctx;
++  (void)obj;
++ }
++}
++
++// G62/W68: Direct read-only file mmap for regular metallib files >= 64 KiB so /private/var (HFS+)
++// shader chunks stay clean file-backed VM pages (0 B MALLOC_LARGE / phys_footprint) instead of
++// falling back to Foundation NSDataReadingMappedIfSafe -> read() into anonymous heap.
++static NBMmappedStorage *nbMapRegularFileReadOnly(NSString *path) {
++ const char *cpath=path.fileSystemRepresentation;
++ if(!cpath || !cpath[0])return nil;
++ const int fd=open(cpath,O_RDONLY);
++ if(fd<0)return nil;
++ struct stat st={};
++ if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<=0) {
++  close(fd);
++  return nil;
++ }
++ const uint64_t fsize64=static_cast<uint64_t>(st.st_size);
++ if(fsize64 < (64u << 10) || fsize64 > static_cast<uint64_t>(SIZE_MAX)) {
++  close(fd);
++  return nil;
++ }
++ const size_t fsize=static_cast<size_t>(fsize64);
++ void *base=mmap(nullptr,fsize,PROT_READ,MAP_PRIVATE,fd,0);
++ close(fd);
++ if(base==MAP_FAILED)return nil;
++ if(fsize >= (1u << 20)) {
++  madvise(base,fsize,MADV_SEQUENTIAL);
++ }
++ return [[NBMmappedStorage alloc] initWithMapBase:base length:fsize];
++}
++
+ @interface NBLibrary : NBObject
+ @property(nonatomic) NmbLibrary *handle;
+ @property(nonatomic,strong) id storage;          // what keeps the metallib's bytes mapped: its functions' bitcode, for stitching
+@@ -11028,7 +11098,14 @@
+   sliceBytes=static_cast<const uint8_t *>(bytes)+sliceOff;sliceLen=sliceSize;
+  }
+  const uint64_t libraryBegan=nowUs();
+- NmbLibrary *handle=nmb_library_new(gDevice,sliceBytes,sliceLen,false);gTimeLibrary.add(libraryBegan);
++ NmbLibrary *handle=nullptr;
++ if(mapped && sliceBytes && sliceLen) {
++  void *retained=(__bridge_retained void *)mapped;
++  handle=nmb_library_new_external(gDevice,sliceBytes,sliceLen,false,retained,nbReleaseObjcObject);
++ } else {
++  handle=nmb_library_new(gDevice,sliceBytes,sliceLen,false);
++ }
++ gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+  NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;libraryAirBytes(library,sliceBytes,sliceLen);
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+@@ -11060,8 +11137,13 @@
+  if(magic[0]=='M'&&magic[1]=='T'&&magic[2]=='L'&&magic[3]=='B')return true;
+  if((magic[0]==0xca&&magic[1]==0xfe&&magic[2]==0xba&&magic[3]==0xbe)||
+     (magic[0]==0xcf&&magic[1]==0xfa&&magic[2]==0xed&&magic[3]==0xfe)) {
++  size_t sliceOff=0,sliceSize=0;
++  if(NBMmappedStorage *ms=nbMapRegularFileReadOnly(p)) {
++   const bool ok=extractEmbeddedMtlbSlice(ms.bytes,ms.length,&sliceOff,&sliceSize);
++   [ms adviseDontNeed];
++   return ok;
++  }
+   NSData *mapped=[NSData dataWithContentsOfFile:p options:NSDataReadingMappedIfSafe error:nil];
+-  size_t sliceOff=0,sliceSize=0;
+   return mapped && extractEmbeddedMtlbSlice(mapped.bytes,mapped.length,&sliceOff,&sliceSize);
+  }
+  return false;
+@@ -11083,17 +11165,30 @@
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+  NSString *resolved=resolveCachedMetallibPath(path);
+  NSString *target=resolved?resolved:path;
+- NSData *bytes=target?[NSData dataWithContentsOfFile:target options:NSDataReadingMappedIfSafe error:error]:nil;
+- if(!bytes){if(target)reportUnreadableLibrary(target);return nil;}
++ if(!target)return nil;
++ NBMmappedStorage *mappedStorage=nbMapRegularFileReadOnly(target);
++ id backingStorage=mappedStorage;
++ const void *rawBytes=mappedStorage?mappedStorage.bytes:nullptr;
++ size_t rawLen=mappedStorage?mappedStorage.length:0;
++ if(!backingStorage) {
++  NSData *bytes=[NSData dataWithContentsOfFile:target options:NSDataReadingMappedIfSafe error:error];
++  if(!bytes){reportUnreadableLibrary(target);return nil;}
++  backingStorage=bytes;
++  rawBytes=bytes.bytes;
++  rawLen=bytes.length;
++ }
+  size_t sliceOff=0,sliceSize=0;
+- const void *sliceBytes=bytes.bytes;size_t sliceLen=bytes.length;
+- if(extractEmbeddedMtlbSlice(bytes.bytes,bytes.length,&sliceOff,&sliceSize)) {
+-  sliceBytes=static_cast<const uint8_t *>(bytes.bytes)+sliceOff;sliceLen=sliceSize;
++ const void *sliceBytes=rawBytes;size_t sliceLen=rawLen;
++ if(extractEmbeddedMtlbSlice(rawBytes,rawLen,&sliceOff,&sliceSize)) {
++  sliceBytes=static_cast<const uint8_t *>(rawBytes)+sliceOff;sliceLen=sliceSize;
+  }
+  const uint64_t libraryBegan=nowUs();
+- NmbLibrary *handle=nmb_library_new(gDevice,sliceBytes,sliceLen,false);gTimeLibrary.add(libraryBegan);
++ void *retained=(__bridge_retained void *)backingStorage;
++ NmbLibrary *handle=nmb_library_new_external(gDevice,sliceBytes,sliceLen,false,retained,nbReleaseObjcObject);
++ gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;libraryAirBytes(library,sliceBytes,sliceLen);
++ if(mappedStorage)[mappedStorage adviseDontNeed];
++ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=backingStorage;libraryAirBytes(library,sliceBytes,sliceLen);
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+ }
+ - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+@@ -11426,21 +11521,137 @@
+  gPipelines++;
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
++
++// Wave-69 (G63): Bounded multi-core async pipeline compiler pool.
++// Dedicated pthreads with 4 MiB stack (immune to iOS GCD's 512 KiB stack limit during deep
++// AIR/SPIR-V/NIR lowering) and QOS_CLASS_USER_INITIATED (pri=37: runs cleanly across Perf+Prime
++// without preempting RenderThread pri=47 or backboardd pri=63). Each job runs inside an
++// @autoreleasepool with caller-thread `[d copy]` descriptor snapshots so mutating a reused
++// MTLRenderPipelineDescriptor/MTLComputePipelineDescriptor (as UE4 FShaderPipelineCache does)
++// never races with background compilation.
++// Controlled by NATIVE_METAL_ASYNC_PIPELINE_THREADS (0=sync, 1..6=workers; default 0 if unset).
++namespace {
++struct NBAsyncPipelinePool {
++ std::mutex mu;
++ std::condition_variable cv;
++ std::deque<void *> queue;
++ bool started=false;
++ unsigned workers=0;
++
++ static unsigned configuredWorkers() {
++  const char *env=getenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS");
++  if(!env || !env[0])return 0;
++  char *end=nullptr;
++  long n=strtol(env,&end,10);
++  if(end==env || n<=0)return 0;
++  if(n>6)n=6;
++  return static_cast<unsigned>(n);
++ }
++
++ struct WorkerArg {
++  NBAsyncPipelinePool *pool;
++  unsigned idx;
++ };
++
++ static void *workerMain(void *raw) {
++  auto *arg=static_cast<WorkerArg *>(raw);
++  NBAsyncPipelinePool *pool=arg->pool;
++  const unsigned idx=arg->idx;
++  delete arg;
++  char name[24];
++  snprintf(name,sizeof name,"nmb-pso-%u",idx);
++#if defined(__APPLE__)
++  pthread_setname_np(name);
++#endif
++  for(;;) {
++   void *rawJob=nullptr;
++   {
++    std::unique_lock<std::mutex> lk(pool->mu);
++    pool->cv.wait(lk,[&]{return !pool->queue.empty();});
++    rawJob=pool->queue.front();
++    pool->queue.pop_front();
++   }
++   @autoreleasepool {
++    void (^job)(void)=(__bridge_transfer void (^)(void))rawJob;
++    if(job)job();
++   }
++  }
++  return nullptr;
++ }
++
++ bool enqueue(void (^job)(void)) {
++  if(!job)return true;
++  const unsigned want=configuredWorkers();
++  if(want==0)return false;
++  std::unique_lock<std::mutex> lk(mu);
++  if(!started) {
++   started=true;
++   pthread_attr_t attr;
++   pthread_attr_init(&attr);
++   pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
++   pthread_attr_setstacksize(&attr,4u<<20);
++#if defined(__APPLE__)
++   pthread_attr_set_qos_class_np(&attr,QOS_CLASS_USER_INITIATED,0);
++#endif
++   for(unsigned i=0;i<want;++i) {
++    auto *arg=new WorkerArg{this,i};
++    pthread_t th=nullptr;
++    if(pthread_create(&th,&attr,workerMain,arg)==0) {
++     ++workers;
++    } else {
++     delete arg;
++    }
++   }
++   pthread_attr_destroy(&attr);
++  }
++  if(workers==0)return false;
++  void *retained=(__bridge_retained void *)[job copy];
++  queue.push_back(retained);
++  lk.unlock();
++  cv.notify_one();
++  return true;
++ }
++};
++
++static NBAsyncPipelinePool &nbAsyncPipelinePool() {
++ static NBAsyncPipelinePool *pool=new NBAsyncPipelinePool();
++ return *pool;
++}
++
++static void nbRunAsyncPipeline(void (^job)(void)) {
++ if(!nbAsyncPipelinePool().enqueue(job)) {
++  @autoreleasepool {
++   if(job)job();
++  }
++ }
++}
++} // namespace
++
+ // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
+ // render server got nil and aborted with "Metal failed to build compute pipeline" on the first backdrop (a respring).
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(void (^)(id<MTLComputePipelineState>,NSError *))handler {
+- NSError *error=nil;
+- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+- if(handler)handler(state,error);
++ id<MTLDevice> dev=(id<MTLDevice>)self;
++ MTLComputePipelineDescriptor *snap=[d copy];
++ void (^cb)(id<MTLComputePipelineState>,NSError *)=[handler copy];
++ nbRunAsyncPipeline(^{
++  NSError *error=nil;
++  id<MTLComputePipelineState> state=[dev newComputePipelineStateWithDescriptor:snap options:MTLPipelineOptionNone reflection:nil error:&error];
++  if(cb)cb(state,error);
++ });
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
+  return [(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+ }
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ id<MTLDevice> dev=(id<MTLDevice>)self;
++ MTLComputePipelineDescriptor *snap=[d copy];
++ MTLNewComputePipelineStateWithReflectionCompletionHandler cb=[handler copy];
++ nbRunAsyncPipeline(^{
++  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
++  id<MTLComputePipelineState> state=[dev newComputePipelineStateWithDescriptor:snap options:options reflection:&reflection error:&error];
++  if(cb)cb(state,reflection,error);
++ });
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
+  return [(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+@@ -11552,29 +11763,56 @@
+ }
+ - (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                                completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
+- id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithTileDescriptor:d options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ id<MTLDevice> dev=(id<MTLDevice>)self;
++ MTLTileRenderPipelineDescriptor *snap=[d copy];
++ MTLNewRenderPipelineStateWithReflectionCompletionHandler cb=[handler copy];
++ nbRunAsyncPipeline(^{
++  NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
++  id<MTLRenderPipelineState> state=[dev newRenderPipelineStateWithTileDescriptor:snap options:options reflection:&reflection error:&error];
++  if(cb)cb(state,reflection,error);
++ });
+ }
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
+- NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d error:&error];
+- handler(state,error);
++ id<MTLDevice> dev=(id<MTLDevice>)self;
++ MTLRenderPipelineDescriptor *snap=[d copy];
++ MTLNewRenderPipelineStateCompletionHandler cb=[handler copy];
++ nbRunAsyncPipeline(^{
++  NSError *error=nil;
++  id<MTLRenderPipelineState> state=[dev newRenderPipelineStateWithDescriptor:snap error:&error];
++  if(cb)cb(state,error);
++ });
+ }
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
+- id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ id<MTLDevice> dev=(id<MTLDevice>)self;
++ MTLRenderPipelineDescriptor *snap=[d copy];
++ MTLNewRenderPipelineStateWithReflectionCompletionHandler cb=[handler copy];
++ nbRunAsyncPipeline(^{
++  NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
++  id<MTLRenderPipelineState> state=[dev newRenderPipelineStateWithDescriptor:snap options:options reflection:&reflection error:&error];
++  if(cb)cb(state,reflection,error);
++ });
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
+- NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
+- handler(state,error);
++ id<MTLDevice> dev=(id<MTLDevice>)self;
++ id<MTLFunction> fn=function;
++ MTLNewComputePipelineStateCompletionHandler cb=[handler copy];
++ nbRunAsyncPipeline(^{
++  NSError *error=nil;
++  id<MTLComputePipelineState> state=[dev newComputePipelineStateWithFunction:fn error:&error];
++  if(cb)cb(state,error);
++ });
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ id<MTLDevice> dev=(id<MTLDevice>)self;
++ id<MTLFunction> fn=function;
++ MTLNewComputePipelineStateWithReflectionCompletionHandler cb=[handler copy];
++ nbRunAsyncPipeline(^{
++  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
++  id<MTLComputePipelineState> state=[dev newComputePipelineStateWithFunction:fn options:options reflection:&reflection error:&error];
++  if(cb)cb(state,reflection,error);
++ });
+ }
+ // SPI: a precompiled pipeline library (RenderBox.framework/default.pipelinelib) holds Apple GPU binaries. None is opened; the caller logs the
+ // error and builds its pipelines from the shader library instead (RB::Device::render_pipeline_state).
+--- a/AdrenoMetal/bridge/m48_wave1_host.mm
++++ b/AdrenoMetal/bridge/m48_wave1_host.mm
+@@ -308,6 +308,7 @@
+ }
+ bool nmb_texture_get_bytes(const NmbTexture *, void *, uint64_t, uint64_t, uint64_t, const uint64_t[6], uint64_t, uint64_t) { return true; }
+ NmbLibrary *nmb_library_new(NmbDevice *, const void *, size_t, bool) { return nullptr; }
++NmbLibrary *nmb_library_new_external(NmbDevice *, const void *, size_t, bool, void *ctx, NmbReleaseCallback fn) { if (fn) fn(ctx); return nullptr; }
+ void nmb_library_release(NmbLibrary *) {}
+ uint32_t nmb_library_function_count(const NmbLibrary *) { return 0; }
+ size_t nmb_library_function_name(const NmbLibrary *, uint32_t, char *, size_t) { return 0; }
+--- a/AdrenoMetal/bridge/surface_use_cmdbuf_host.mm
++++ b/AdrenoMetal/bridge/surface_use_cmdbuf_host.mm
+@@ -289,6 +289,7 @@
+ bool nmb_texture_replace(NmbTexture *, const uint64_t region[6], uint64_t level, uint64_t slice, const void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t length) { return true; }
+ bool nmb_texture_get_bytes(const NmbTexture *, void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t length, const uint64_t region[6], uint64_t level, uint64_t slice) { return true; }
+ NmbLibrary *nmb_library_new(NmbDevice *, const void *bytes, size_t length, bool air) { return nullptr; }
++NmbLibrary *nmb_library_new_external(NmbDevice *, const void *, size_t, bool, void *ctx, NmbReleaseCallback fn) { if (fn) fn(ctx); return nullptr; }
+ void nmb_library_release(NmbLibrary *) {}
+ uint32_t nmb_library_function_count(const NmbLibrary *) { return 0; }
+ size_t nmb_library_function_name(const NmbLibrary *, uint32_t index, char *out, size_t size) { return 0; }
+--- a/AdrenoMetal/bridge/dawn_metal_selectors_host.mm
++++ b/AdrenoMetal/bridge/dawn_metal_selectors_host.mm
+@@ -324,6 +324,7 @@
+ }
+ bool nmb_texture_get_bytes(const NmbTexture *, void *, uint64_t, uint64_t, uint64_t, const uint64_t[6], uint64_t, uint64_t) { return true; }
+ NmbLibrary *nmb_library_new(NmbDevice *, const void *, size_t, bool) { return nullptr; }
++NmbLibrary *nmb_library_new_external(NmbDevice *, const void *, size_t, bool, void *ctx, NmbReleaseCallback fn) { if (fn) fn(ctx); return nullptr; }
+ void nmb_library_release(NmbLibrary *) {}
+ uint32_t nmb_library_function_count(const NmbLibrary *) { return 0; }
+ size_t nmb_library_function_name(const NmbLibrary *, uint32_t, char *, size_t) { return 0; }
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -42,7 +42,7 @@
+ // M36-4: Explicit NUL-terminated component ID in __TEXT,__cstring so live bundle probes never
+ // collide with non-NUL Rust &str literals in libnative_metal_bridge_gpu28.a.
+ __attribute__((used)) static const char kRedwoodMetalComponentId[] =
+-    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g60-v86";
++    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g63-w69";
+ __attribute__((used)) static const char *volatile kRedwoodMetalComponentIdRef = kRedwoodMetalComponentId;
+ static bool gFillsSystemCache;
+ static bool gSystemCacheReaderTried;
+@@ -171,6 +171,7 @@
+         "/Frameworks/UnityFramework.framework",
+         "/Frameworks/libUE4.dylib",
+         "/Frameworks/Unreal.framework",
++        "/Frameworks/UnrealEngine.framework",
+     };
+     for (const char *fw : kFrameworks) {
+         if (access((bundleRoot + fw).c_str(), F_OK) == 0) return true;
+@@ -521,12 +522,13 @@
+     else if (isAppMedium) setenv("M2V_BLOCK_MB", "8", 0);
+ 
+     if (bootArgValue("m2v-shader-cache-mb=", val, sizeof val)) setenv("M2V_SHADER_CACHE_MB", val, 1);
+-    else if (isHeavyGame) setenv("M2V_SHADER_CACHE_MB", "192", 0);
++    else if (isHeavyGame) setenv("M2V_SHADER_CACHE_MB", "768", 0);
+     else if (isAppMedium) setenv("M2V_SHADER_CACHE_MB", "96", 0);
+ 
+-    // G5/M5a + G17/v35 (C3): Bounded-LRU persistent disk cache cap (384 MiB shared/heavy,
+-    // 192 MiB per-sandbox AppMedium; configurable via m2v-disk-cache-mb= or REDWOOD_DISK_CACHE_MAX_MB).
++    // G5/M5a + G17/v35 (C3) + G63/w69: Bounded-LRU persistent disk cache cap (1024 MiB HeavyGame
++    // to retain 19k+ UE4 PSOs without mid-precompile eviction, 192 MiB AppMedium, 384 MiB Daemon).
+     if (bootArgValue("m2v-disk-cache-mb=", val, sizeof val)) setenv("REDWOOD_DISK_CACHE_MAX_MB", val, 1);
++    else if (isHeavyGame) setenv("REDWOOD_DISK_CACHE_MAX_MB", "1024", 0);
+     else if (isAppMedium) setenv("REDWOOD_DISK_CACHE_MAX_MB", "192", 0);
+     if (bootArgSet("m2v-disk-lru=0")) setenv("REDWOOD_DISK_LRU", "0", 1);
+ 
+@@ -534,6 +536,13 @@
+     // for foreground apps/games as well as backboardd (kill-switch: m2v-game-qos=0).
+     if (bootArgSet("m2v-game-qos=0")) setenv("REDWOOD_INTERACTIVE_WORKERS", "0", 1);
+     else if (isForegroundApp) setenv("REDWOOD_INTERACTIVE_WORKERS", "1", 0);
++
++    // G63/w69: Bounded multi-core async pipeline compiler pool (4 MiB stack, QOS_USER_INITIATED)
++    // so UE4/5 FShaderPipelineCache completionHandler: calls compile concurrently off RenderThread.
++    if (bootArgValue("m2v-async-pso=", val, sizeof val)) setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", val, 1);
++    else if (isHeavyGame) setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "4", 0);
++    else if (isAppMedium) setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "2", 0);
++    else setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "0", 0);
+ }
+ 
+ static void scheduleDiskCacheLruPruneOnce(const std::string &cacheDir, uint64_t capMB) {
+@@ -685,7 +694,7 @@
+             if (i == 0 && getuid() == 0) (void)chown(mesaDir.c_str(), 501, 501);
+             setenv("MESA_SHADER_CACHE_DIR", mesaDir.c_str(), 1);
+             // G4/M4b + G17/v35 (C3): Heavy 3D games 512M, AppMedium (App Store/WebKit.GPU) 192M, Daemons 256M.
+-            const char *mesaCap = (appTier == AppRenderTier::HeavyGame) ? "512M"
++            const char *mesaCap = (appTier == AppRenderTier::HeavyGame) ? "768M"
+                                 : (appTier == AppRenderTier::AppMedium) ? "192M" : "256M";
+             setenv("MESA_SHADER_CACHE_MAX_SIZE", mesaCap, 0);
+         }
+@@ -767,7 +776,7 @@
+ 
+     if (appTier != AppRenderTier::Daemon) {
+         const char *tierName = (appTier == AppRenderTier::HeavyGame) ? "heavy-game" : "app-medium";
+-        consoleLog("redwood-metal[%s %d]: tier=%s active (BLOCK_MB=%s IDLE_MS=%s LOW_MB=%s SHADER_MB=%s MESA_MAX=%s DISK_LRU_MB=%llu QOS=%s HONEST=%s SINGLE=%s AUTOTUNE=%s CACHE=%s)\n",
++        consoleLog("redwood-metal[%s %d]: tier=%s active (BLOCK_MB=%s IDLE_MS=%s LOW_MB=%s SHADER_MB=%s MESA_MAX=%s DISK_LRU_MB=%llu QOS=%s ASYNC_PSO=%s HONEST=%s SINGLE=%s AUTOTUNE=%s CACHE=%s)\n",
+                    me, getpid(), tierName, getenv("M2V_BLOCK_MB") ?: "4",
+                    getenv("METAL2VULKAN_RESERVE_IDLE_MS") ?: "5000",
+                    getenv("METAL2VULKAN_RESERVE_LOW_WATER_MB") ?: "1",
+@@ -775,6 +784,7 @@
+                    getenv("MESA_SHADER_CACHE_MAX_SIZE") ?: "256M",
+                    (unsigned long long)diskLruCapMB,
+                    getenv("REDWOOD_INTERACTIVE_WORKERS") ?: "0",
++                   getenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS") ?: "0",
+                    getenv("METAL2VULKAN_HONEST_SAMPLES") ?: "0",
+                    getenv("NATIVE_METAL_SINGLE_SAMPLE") ?: "1",
+                    getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+@@ -789,7 +799,7 @@
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+         const bool oopPrimerPresent = (access("/redwood/bin/redwood-metal-primer", X_OK) == 0);
+         const bool inProcPrimeEnabled = primeEnabled && (!oopPrimerPresent || bootArgSet("gpu-prime-inproc=1"));
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85+G60-v86 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85+G60-v86+G62-w68+G63-w69 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",

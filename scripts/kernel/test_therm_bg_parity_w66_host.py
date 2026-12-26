@@ -88,6 +88,8 @@ def gate1_static() -> tuple[str, str, str, str]:
     for tok in (
         "hakios_w66_should_block_bg_prime_hint",
         "hakios_w66_filter_bg_prime_spill",
+        "hakios_w69_should_block_bg_prime_hint",
+        "hakios_w69_filter_bg_prime_spill",
         "hakios_bg_prime_iso_get",
         "hakios_bg_prime_iso_set",
         "hakios_bg_sched_stats_w66",
@@ -276,6 +278,20 @@ int main(void) {{
     assert(hakios_w66_filter_bg_prime_spill(5, pmask, 4, 1, false) == 5);
     assert(hakios_w66_filter_bg_prime_spill(5, pmask, 4, 0, true) == 5);
 
+    /* 5b. Wave-69 active bright GPU/compute burst: BG<=10 still blocked, UT 11..20 allowed on Prime */
+    assert(hakios_w69_should_block_bg_prime_hint(5, all_idle, pmask, 4, 1, true, false, true));
+    assert(hakios_w69_should_block_bg_prime_hint(6, all_idle, pmask, 10, 2, true, false, true));
+    assert(hakios_w69_filter_bg_prime_spill(5, pmask, 4, 1, true, false, true) == -1);
+    assert(hakios_w69_filter_bg_prime_spill(6, pmask, 10, 2, true, false, true) == -1);
+    /* UT=11..20 (UE4 TaskGraphThreadBP / BackgroundThreadPool) allowed during bright active burst */
+    assert(!hakios_w69_should_block_bg_prime_hint(5, all_idle, pmask, 11, 1, true, false, true));
+    assert(!hakios_w69_should_block_bg_prime_hint(6, all_idle, pmask, 20, 2, true, false, true));
+    assert(hakios_w69_filter_bg_prime_spill(5, pmask, 20, 1, true, false, true) == 5);
+    assert(hakios_w69_filter_bg_prime_spill(6, pmask, 20, 2, true, false, true) == 6);
+    /* Dark screen ALWAYS blocks pri<=20 even if burst flag is set */
+    assert(hakios_w69_should_block_bg_prime_hint(5, all_idle, pmask, 20, 2, true, true, true));
+    assert(hakios_w69_filter_bg_prime_spill(6, pmask, 20, 2, true, true, true) == -1);
+
     /* 6. Sustained-gaming Smart Auto fan anti-thrash floor */
     assert(fan_game_hold_duty_w66(2, false, true, 340, 0) == 40);
     assert(fan_game_hold_duty_w66(2, false, true, 380, 65) == 65);
@@ -302,8 +318,11 @@ int main(void) {{
         assert(sl >= 3u && sl <= 14u);
         int pri = (int)(xrand() % 128u);
         int cpu = (int)(xrand() % 7u);
-        int out_c = hakios_w66_filter_bg_prime_spill(cpu, pmask, pri, prof == 0 ? 0 : 1, true);
-        if (prof != 0 && pri <= 20 && (cpu == 5 || cpu == 6)) {{
+        bool fdark = (xrand() & 1u) != 0u;
+        bool fburst = (xrand() & 1u) != 0u;
+        int out_c = hakios_w69_filter_bg_prime_spill(cpu, pmask, pri, prof == 0 ? 0 : 1, true, fdark, fburst);
+        int max_blk = (!fdark && fburst) ? 10 : 20;
+        if (prof != 0 && pri <= max_blk && (cpu == 5 || cpu == 6)) {{
             assert(out_c == -1);
         }} else {{
             assert(out_c == cpu);
