@@ -101,7 +101,7 @@ flowchart TD
    mkdir -p release work/backup
    ```
 3. **一次性组装 `system-full-t119.apfs` 的 Linux / WSL2 环境**：Ubuntu 24.04（`>= 16 GB` 内存、`>= 60 GB` 可用空间），自备合法的 `iPhone18,1_26.6.2_23G90_Restore.ipsw`。
-4. **无需任何 Mac 或 macOS 虚拟机！** 自 `v59`（`main` 阶段 A+B）起，Apple ID/iCloud 登录的 NAC 签名由机内 `redwood_nacd` 完成，App Store 的 16 字节个人 `credential.bin` 由机内 `redwood_anisetted`（`redwood_fp_enroll`）自动完成机器授权并解包生成。（仅需独立 APNs 推送证书签发或手工调试时才可选用到 macOS，详见 [docs/icloud_apns_guide.md](icloud_apns_guide.md) 与下文附录。）
+4. **无需任何 Mac 或 macOS 虚拟机！** 自 `main` 阶段 A+B+C 起，Apple ID/iCloud 登录的 NAC 签名与 1 年期独立 APNs 证书自动签发/续签均由机内 `redwood_nacd` 完成，App Store 的 16 字节个人 `credential.bin` 由机内 `redwood_anisetted`（`redwood_fp_enroll`）自动完成机器授权并解包生成（macOS 工具仅保留作离线手工回退或跨机对照，详见 [docs/icloud_apns_guide.md](icloud_apns_guide.md) 与下文附录）。
 
 ---
 

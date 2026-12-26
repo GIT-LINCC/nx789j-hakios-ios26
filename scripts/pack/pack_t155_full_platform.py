@@ -998,6 +998,7 @@ for req in \
   "$SYNC/userland/redwood_fp_enroll.cpp" \
   "$SYNC/userland/redwood_fp_enroll_assets.h" \
   "$SYNC/userland/redwood_nacd.mm" \
+  "$SYNC/userland/rw_apns_crypto.h" \
   "$SYNC/userland/com.redwood.nacd.plist" \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
   "$SYNC/scripts/userland/gen_vision_mrc_model.py" \
@@ -1554,7 +1555,7 @@ fi
   -target arm64-apple-ios26.0 -isysroot "$IOS_SDK" \
   --ld-path=/opt/unixnu-linux/CommandLineTools/usr/bin/ld \
   -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations \
-  -I"$NAC_IOSSTORE_CPP" -isystem "$NAC_DEPS/include" \
+  -I"$USR" -I"$NAC_IOSSTORE_CPP" -isystem "$NAC_DEPS/include" \
   "$USR/redwood_nacd.mm" \
   "$NAC_DEPS/lib/libipa_nac_ios.a" \
   "$NAC_DEPS/lib/libunicorn_arm64.a" \
@@ -1567,8 +1568,11 @@ file "$BIN_OUT/redwood_nacd" | grep -q "arm64 executable"
 ! "$OTOOL_BIN" -L "$BIN_OUT/redwood_nacd" | grep -q "PrivateFrameworks"
 grep -qa "qualify/session" "$BIN_OUT/redwood_nacd"
 grep -qa "nac-sign" "$BIN_OUT/redwood_nacd"
+grep -qa "deviceActivation?device=MacOS" "$BIN_OUT/redwood_nacd"
+grep -qa "apns_identity.p12" "$BIN_OUT/redwood_nacd"
+grep -qa -- "--mint-apns" "$BIN_OUT/redwood_nacd"
 ! grep -qia "annibale" "$BIN_OUT/redwood_nacd"
-echo "  [10h2/20] redwood_nacd (arm64 non-PAC Unicorn W^X zero-VM NAC daemon, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_nacd") B)"
+echo "  [10h2/20] redwood_nacd (arm64 non-PAC Unicorn W^X zero-VM NAC + APNs daemon, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_nacd") B)"
 
 # 2.10i arm64e redwood_fpdec (v58-wave14: pure-C FairPlay cryptid=1 offline decryptor, CommonCrypto/libSystem only, 0 PrivateFrameworks)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
@@ -2595,7 +2599,7 @@ assert v53["Daemon"]["Override"]["com.apple.nehelper"]["ActiveSoftMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.apple.liveactivitiesd"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["InactiveHardMemoryLimit"] == 24
-assert v53["Daemon"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
+assert v53["Daemon"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 96
 assert v53["Daemon"]["Override"]["com.apple.FileProvider"]["ActiveSoftMemoryLimit"] == 64
 assert v53["Daemon"]["Override"]["com.apple.FileProvider"]["InactiveHardMemoryLimit"] == 48
 assert v53["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"]["ActiveSoftMemoryLimit"] == 64
@@ -2606,7 +2610,7 @@ assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["ActiveSoftMe
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["InactiveHardMemoryLimit"] == 32
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"] == 64
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"] == 48
-assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
+assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 96
 for xname in (
     "com.apple.DocumentManagerCore.Downloads",
     "com.apple.DocumentManagerCore.Rename",

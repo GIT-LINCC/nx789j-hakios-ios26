@@ -32,26 +32,21 @@
 3. **阶段 3（原生独立 APNs 推送卡点——彻底告别虚拟机转发）**：
    - 23G90 原生 `apsd` 启动后，默认优先走 `APSIdentityUtilities` → `APSBAAClientIdentityProvider` / `APSMultiClientIdentityProvider` 向 SEP 请求硬件 BAA 证书；无 SEP 时无法认证，导致无法连接 `courier.push.apple.com:5223`、全机 `publicToken` 为空；
    - **关键发现**：23G90 `apsd` 仍完整保留了 `APSKeychainClientIdentityProvider` 传统路径，只要通过 `APSIdentityUtilities` 关闭 BAA/MultiProvider 并从内存 `SecPKCS12Import` 返回一张合法的 `SecIdentityRef`（`APPLE IPHONE DEVICE CA` 签发证书 + 匹配 RSA-1024 私钥），`apsd` 会直接使用软件 `SecKeyCreateSignature(..., kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA1, ...)` 完成 Courier 握手，**独立长连 `courier.push.apple.com:5223` 并由苹果下发主 Token 与 Per-App Token**；
-   - **证书来源突破（一次性独立签发，零触碰宿主机钥匙串）**：自 2026 年 9 月起 `albert.apple.com` 已强制校验有效 `FairPlayCertChain` 与 `FairPlaySignature`；而在 SIP 已关闭的 macOS 15 虚拟机（或旧 Mac）中，原生 `apsd` 的 `APSCertificateProvisioner::generateClientIdentity` 完全在进程内自包含完成 `CC_SHA1` + 内置 FairPlay 签名 + `albert.apple.com` 请求，仅因 `SecKeyCreatePair` 传入属性 `0x20000009` 省略了 `CSSM_KEYATTR_EXTRACTABLE`（`0x20`）才导致无法导出。因此在 `/tmp` 隔离拷贝的独立进程与全新临时钥匙串中仅补上 `CSSM_KEYATTR_EXTRACTABLE`，即可**在不触碰虚拟机原 `/Library/Keychains/apsd.keychain` 的前提下**为目标设备新签一套 1 年期专属 `apns_identity.p12`——**签完即永久关闭虚拟机**。
-   - **路线图说明（独立零虚拟机 APNs 开发中）**：目前 Apple ID 登录/退登、iCloud 同步与 App Store FairPlay 凭证注册均已 100% 脱离虚拟机，仅阶段 3 的首次 `apns_identity.p12` 签发仍需一次性借助 macOS 环境；**完全脱离 macOS 虚拟机的纯机内独立零虚拟机 APNs 签发方案正在开发中**。
+   - **零虚拟机机内自动签发突破（Stage C，彻底消除最后一道 macOS 虚拟机依赖）**：自 2026 年 9 月起 `albert.apple.com` 已强制校验有效 `FairPlayCertChain` 与 `FairPlaySignature`。`redwood_nacd`（`v1.1.0`）+ 纯 C++20 模块 [`userland/rw_apns_crypto.h`](../userland/rw_apns_crypto.h) 直接复用苹果官方固定 CDN 恢复包（与 NAC 同源 `UniversalMac_27.0.1_26A434_Restore.ipsw`），通过认证 AEA/APFS HTTP Range 按需抽取并 SHA-256 校验 `macOS 27.0.1 apsd`（仅下载 `~17.6 MB` 一次，无需拆解 dyld shared cache，仓库与镜像零苹果二进制），在临时 Unicorn ARM64 W^X 实例中调用其静态内嵌的 FairPlay 激活签名函数（`0x1001287cc`，零 `CoreFP`/IOKit 外部依赖），配合本机 `SecKeyCreateRandomKey` 新生成的 RSA-1024 密钥与 PEM 格式 PKCS#10 CSR 向 `albert.apple.com/deviceservices/deviceActivation?device=MacOS` 实时签发真实 1 年期 **`Apple iPhone Device CA`** 推送证书，再用纯 C++20 打包为 RFC 7292 `PBE-SHA1-3DES + SHA-1 MAC` PKCS#12、经本机 `SecPKCS12Import` 自检后原子写入 `/private/var/hakios_sapd/apns_identity.p12` 与 `/private/var/mobile/Library/ApplePushService/apns_identity.p12`（`0600 mobile:mobile`），随即立刻销毁 Unicorn 内存并重启 `apsd`；
+   - **全生命周期自动维护**：`com.redwood.nacd` 每次开机自动检查证书有效性，缺失或距离到期不足 **30 天** 时自动退避重试补签/续签；同时开放 `GET /v1/apns/status`、`POST /v1/apns/mint`（加 `?force=1` 强制重签）及 CLI `--mint-apns` / `--apns-status` 供运维查询与手工触发。早期的 macOS 15 虚拟机脚本（`mint_macos_apns_identity.sh`）保留作手工离线回退方案。
 
 ```mermaid
 flowchart TD
-    subgraph DEV["目标非 SEP iOS 26 设备 (Apple ID / iCloud 登录退登同步 100% 零虚拟机闭环)"]
-        S1["Stage 1/1B/1C: redwood_anisetted (:6969, ~3.3 MB RSS)\n+ redwood_nacd (:19836, arm64 非 PAC Unicorn W^X, 180s 空闲释放 JIT)\n自动抽取校验 AppleAccount_26A434 + 托管 0644 nac_signer.conf"]
-        S1B["inject_store26: GSA 4-tuple + *.icloud.com/cloudd 全链路身份对齐\n+ 设置页干净退登 (AppleAccountUI/ACDAccountNotifier) + IDSSignInController 5s 防卡顿"]
+    subgraph DEV["目标非 SEP iOS 26 设备 (Apple ID / App Store / iCloud / 独立 APNs 100% 零虚拟机全链路闭环)"]
+        S1["Stage 1/1B/1C: redwood_anisetted (:6969, ~3.8 MB RSS)\n+ redwood_nacd v1.1.0 (:19836, arm64 非 PAC Unicorn W^X)\n按需从 Apple CDN HTTP Range 抽取校验 AppleAccount_26A434 + apsd_26A434"]
+        S1B["inject_store26: GSA 4-tuple + *.icloud.com/cloudd/sbd 全链路身份对齐\n+ 设置页干净退登 (AppleAccountUI/ACDAccountNotifier) + IDSSignInController 5s 防卡顿"]
         S2["Stage 2B/2C/2D: 按需恢复 cloudd / cloudphotod / sbd / ckdiscretionaryd\n+ akpu->cku Keychain 兼容 + cloudd Persona 归一化 + icloud-content.com 禁 H3"]
-        S3["Stage 3 (可选独立 APNs): 推送 /private/var/hakios_sapd/apns_identity.p12 (0600 mobile)\n+ inject_store26 (g_is_apsd): SecPKCS12Import 内存加载 + 跳过 BAA"]
-        S4["原生设置完整登录/退登 + iCloud 存储空间/备忘录/云盘 + apsd 直连 courier.push.apple.com:5223"]
+        S3["Stage 3 (100% 零虚拟机自动 APNs): redwood_nacd 开机自检/30天自动续签\n临时 Unicorn 调用 apsd_26A434 签名 -> albert.apple.com 签发 -> 纯 C++20 PKCS#12 落盘 0600\n+ inject_store26 (g_is_apsd): SecPKCS12Import 内存加载 + 跳过 BAA"]
+        S4["原生设置完整登录/退登 + iCloud 存储空间/备忘录/云盘 + apsd 独立直连生产 APNs"]
     end
 
-    subgraph VM["仅 Stage 3 独立 APNs 证书首次签发可选 (完成后永久关机；独立零虚拟机 APNs 开发中)"]
-        V2["mint_macos_apns_identity.sh + macos_apns_mint.m\n隔离拷贝 apsd + 临时钥匙串 + CSSM_KEYATTR_EXTRACTABLE\n-> albert.apple.com 新签专属 1 年期 apns_identity.p12"]
-    end
-
-    V2 -. "可选: 推送 0600 apns_identity.p12" .-> S3
     S1 --> S1B --> S2 --> S4
-    S3 --> S4
+    S1 --> S3 --> S4
 ```
 
 ---
@@ -64,7 +59,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | [userland/inject_store26.m](../userland/inject_store26.m) | Stage 1 / 1B / 1C / 2B / 2C / 2D / 3 | 统一用户态兼容 dylib（零 PrivateFrameworks 静态链接，按 `getprogname()` 严格隔离 early-return）：<br>• `g_is_akd`：BAA 豁免、`AIASSession` 与 AuthKit GSA 四元组对齐、23G90 缺失 Anisette 守护方法补齐（`sync` 严禁重注册）、精准抑制 `cmd=100` 2FA `-8004` 弹窗；<br>• `accountsd` / `appleaccountd` / `Preferences` / `ind` / `familycircled`：严格限定在 HTTPS `*.icloud.com` 内对齐 `AARequest`、`AALoginDelegatesRequest`、`AALoginAccountRequest`、`AAURLSessionContext`（含 `X-Apple-Device-Id`）、`aa_addDeviceIDHeader` 及 AuthKit 头，短接无桥接本地 Absinthe，并支持可选回环 `nac_signer.conf` 桥接与零隐私 FNV-24 诊断；<br>• `g_is_cdpd`：屏蔽交互式 CDP/Octagon 硬件修复弹窗（绝不拦截注销与 FollowUp 清理）；<br>• `g_is_icloud_kc_only`（`cloudd`/`bird`/`cloudphotod`/`photolibraryd`/`dataaccessd`/`calaccessd`/`com.apple.sbd`/`ProtectedCloudKeySyncing`）：仅启 `akpu->cku` Keychain 兼容；<br>• `g_is_cloudd`：双 Persona 归一化（`CKPersona` / `UMUserPersonaAttributes` / `CKDAccountStore`）、`C2RequestOptions` 对 `*.icloud.com` 对齐 `X-MMe-Client-Info` / `X-CloudKit-DeviceID` 与对 `icloud-content.com` 禁用 HTTP/3；<br>• **`g_is_apsd`（PART 4F）**：独立内存 `SecPKCS12Import` 加载 `apns_identity.p12` + `APSIdentityUtilities` 4 开关 + `APSKeychainClientIdentityProvider` 2 钩子 + `akpu->cku` Keychain 兼容。 |
 | [userland/redwood_anisetted.mm](../userland/redwood_anisetted.mm) + [userland/com.redwood.anisetted.plist](../userland/com.redwood.anisetted.plist) | Stage 1 / 1C | 设备端纯软件 Anisette 回环服务（严格绑定 `127.0.0.1:6969`），提供 `X-Apple-I-MD*` 并通过内部字段 `X-Redwood-GSA-Client-Info` / `X-Redwood-GSA-Device-Id` 仅向 GSA/iCloud 对齐层暴露机器身份（不污染 App Store）；plist 配置 `EnablePressuredExit=false`、`JetsamPriority=100`、`ThrottleInterval=1` 防止运行期被 Jetsam SIGKILL。 |
-| [userland/redwood_nacd.mm](../userland/redwood_nacd.mm) + [userland/com.redwood.nacd.plist](../userland/com.redwood.nacd.plist) | Stage 1 (v59 零 VM NAC) | 纯 `arm64` 非 PAC 机内 Absinthe/NAC 签名守护进程（`127.0.0.1:19836`，Jetsam `192/128 MiB`），按需从 Apple CDN 抽取校验 `AppleAccount_26A434`、Unicorn 严格 W^X 执行并自动管理 `nac_signer.conf`，180 秒空闲自动释放 JIT 内存。依赖可由 [scripts/userland/build_nacd_deps.sh](../scripts/userland/build_nacd_deps.sh) 复现编译。 |
+| [userland/redwood_nacd.mm](../userland/redwood_nacd.mm) + [userland/rw_apns_crypto.h](../userland/rw_apns_crypto.h) + [userland/com.redwood.nacd.plist](../userland/com.redwood.nacd.plist) | Stage 1 & Stage 3（100% 零 VM NAC + APNs） | 纯 `arm64` 非 PAC 机内 Absinthe/NAC 与零虚拟机 APNs 统一守护进程（`127.0.0.1:19836`，Jetsam `192/128 MiB`）：按需从 Apple CDN 抽取校验 `AppleAccount_26A434` 与 `apsd_26A434`，Unicorn 严格 W^X 执行并自动托管 `nac_signer.conf`，开机零干预自动签发/30 天续签 `apns_identity.p12`（纯 C++20 RFC 7292 `PBE-SHA1-3DES` 打包 + `SecPKCS12Import` 自检）并重启 `apsd`，空闲/签完自动释放 JIT 内存。依赖可由 [scripts/userland/build_nacd_deps.sh](../scripts/userland/build_nacd_deps.sh) 复现编译。 |
 | [userland/redwood_bio_ctl.c](../userland/redwood_bio_ctl.c) | Stage 1 / 3 | 机内控制 CLI：`/redwood/bin/redwood_bio_ctl anisette local|off`、`test-anisette`、`apns-token status|set|clear`。 |
 | [scripts/pack/sysopt_rootfs_patch.py](../scripts/pack/sysopt_rootfs_patch.py) | Stage 2B / 2C / 3 | LaunchDaemons 按需恢复与防风暴裁剪（`cloudd`、`bird`、`cloudphotod`、`SecureBackupDaemon`、`ckdiscretionaryd`、自动从 `xpc-sink` 放行活跃服务、以及 `apsd`/`sbd`/`cloudd` Jetsam 内存上限抬升）。 |
 | [scripts/pack/pack_t155_full_platform.py](../scripts/pack/pack_t155_full_platform.py) | 全阶段打包 | 编译签名 `libredwood26_store.dylib`（`arm64e PAC00`），写入 `/redwood/etc/inject.conf`（`store_entry_w35` 含 `apsd`/`ind`/`familycircled`/`cloudd`/`accountsd`/`Preferences` 等）。 |
@@ -104,51 +99,49 @@ flowchart TD
 
 ---
 
-### 阶段 2：在已关 SIP 的 macOS 15 虚拟机上一次性签发专属 `apns_identity.p12`（可选；独立零虚拟机 APNs 开发中）
+### 阶段 2：全自动零虚拟机 APNs 签发与验收（默认零手动操作，彻底无需 macOS 虚拟机）
 
-> **当前状态与路线图**：Apple ID 登录/退登、iCloud 同步与 App Store FairPlay 均已实现零虚拟机闭环；**彻底免除本阶段 macOS 环境的独立零虚拟机 APNs 签发方案正在开发中**。在此之前，若需立即启用原生独立 APNs 推送，可按本节一次性签发专属证书。
+> **Stage C 里程碑**：从 `t155-w70-zero-vm-apns-r1`（`redwood_nacd v1.1.0`）起，**Apple ID 登录/退登、App Store FairPlay、iCloud 同步与原生独立 APNs 推送均已 100% 脱离 macOS 虚拟机**。
 
-> **为什么可以彻底关掉虚拟机？**
-> 本步骤向 `albert.apple.com` 为目标设备**单独新签一张专属 1 年期推送证书与匹配私钥**，既不占用也不会干扰 macOS 虚拟机自身的 `/Library/Keychains/apsd.keychain`（避免双机抢线）。生成 `apns_identity.p12` 后，虚拟机即可**永久关机**。
+1. **零干预自动签发（默认生效）**：
+   - 只要已完成阶段 1（`redwood_bio_ctl anisette local` 激活 `com.redwood.nacd`）且手机连入互联网，`redwood_nacd` 开机约 8–15 秒后会自动检测 `/private/var/hakios_sapd/apns_identity.p12`：
+     - 首次运行自动从 Apple 官方 CDN HTTP Range 拉取并校验 `apsd_26A434`（约 `17.6 MB`，缓存于 `/private/var/hakios_sapd/nac/apsd_26A434`），随后约 `1.6 s` 内完成 RSA-1024 密钥生成 → Unicorn FairPlay 签名 → `albert.apple.com` 签发 → 纯 C++20 PKCS#12 打包与 `SecPKCS12Import` 自检 → 原子写入主/备路径（`0600 mobile:mobile`）→ 自动清理旧 `apns_token.txt` 并重启 `apsd`；
+     - 后续每次开机校验剩余有效期（默认距到期 `<= 30` 天自动无感续签，有效期内 9 ms 幂等跳过）。
+2. **手动查看状态或强制重签（可选运维命令）**：
+   ```bash
+   # 查看当前 APNs 证书状态（脱敏 JSON：issuer / days_remaining / apsd_cached）
+   python scripts/host/hot.py run /redwood/bin/redwood_nacd --apns-status
 
-1. **前提**：一台可联网的 Intel `x86_64` 或 Apple Silicon macOS 15（如 Sequoia `15.8.3`）虚拟机或旧 Mac，已安装 Xcode Command Line Tools（`clang`、`openssl`），并已临时关闭 SIP（`csrutil status` 为 `disabled`；操作完成后可重新开启）。
-2. 将仓库中的 `scripts/apns/macos_apns_mint.m` 与 `scripts/apns/mint_macos_apns_identity.sh` 拷贝到 macOS 仓库外目录，执行一键签发：
+   # 手动触发签发（已有效则幂等跳过；加 --force 可强制轮换新证书）
+   python scripts/host/hot.py run /redwood/bin/redwood_nacd --mint-apns
+   # 或通过本机回环 HTTP API：GET http://127.0.0.1:19836/v1/apns/status / POST http://127.0.0.1:19836/v1/apns/mint
+   ```
+3. **验证原生 `apsd` 已加载零虚拟机证书并建连**：
+   - 查看 `/tmp/redwood_nacd.log` 确认：
+     `APNS   zero-VM identity minted OK (p12=1804 B issuer='Apple iPhone Device CA' days=365 apsd_restarted=1)`
+   - 重启 `apsd` 后约 **5 秒内**自动完成生产环境 TLS + RSA-SHA1 全量握手（`APSLastFullHandshake` 更新，建立生产 APNs 长连接并下发 `SystemToken` 与 `PerAppToken`）。
+
+---
+
+### 阶段 3（历史回退方案）：在已关 SIP 的 macOS 15 虚拟机上离线手工签发 `apns_identity.p12`
+
+> **提示**：日常使用请直接采用阶段 2 的机内全自动零虚拟机方案，**无需执行本节**。仅在目标设备无法直连 Apple CDN 或需要跨机对照排查时，才可使用本节脚本手工签发并导入 `.p12`。
+
+1. **前提**：一台可联网的 Intel `x86_64` 或 Apple Silicon macOS 15 虚拟机或旧 Mac，已安装 Xcode Command Line Tools（`clang`、`openssl`）并临时关闭 SIP（`csrutil status` 为 `disabled`）。
+2. 将仓库中的 `scripts/apns/macos_apns_mint.m` 与 `scripts/apns/mint_macos_apns_identity.sh` 拷贝到 macOS 仓库外目录执行一键隔离签发（零触碰 `/Library/Keychains/apsd.keychain`）：
    ```bash
    chmod +x ./mint_macos_apns_identity.sh
    ./mint_macos_apns_identity.sh --out-dir "$HOME/.local/share/nx789j-apns"
    ```
-3. 预期输出（全程脱敏，不回显私钥与序列号）：
-   ```text
-   [apns-mint] SecKeyCreatePair(alg=42 size=1024 extractable=1) -> st=0 pub=1 priv=1
-   [apns-mint] Albert HTTP status=200
-   [apns-mint] importCertificateData: len=969
-   [apns-mint] SecItemExport(OpenSSL/PEM) -> st=0 len=887
-   [apns-mint] PASS: modulus_match=YES mod_sha12=...
-   [apns-mint] issuer= /C=US/O=Apple Inc./OU=Apple iPhone/CN=Apple iPhone Device CA
-   [apns-mint] Saved (0600): .../apns_identity.p12 (~1693 B)
-   ```
-   - 默认以空密码采用 Apple `Security.framework` 兼容的 `PBE-SHA1-3DES` + `SHA-1 MAC` 打包；若希望给 `.p12` 设置单行密码，可传 `--p12-pass-file /secure/pass.txt`，并在手机端同目录放置 `0600 mobile:mobile` 的 `apns_identity.pass`。
-
----
-
-### 阶段 3：导入 `apns_identity.p12` 并验收真机原生独立 APNs
-
-1. **推送到设备并设置严格 `0600 mobile:mobile` 权限**（主路径 `/private/var/hakios_sapd/apns_identity.p12`，同时放一份到 `apsd` 沙箱自有目录 `/private/var/mobile/Library/ApplePushService/apns_identity.p12` 作为回退；`inject_store26.m` 硬性拒绝 `0644` 或组/全局可写文件）：
+3. 将生成的 `apns_identity.p12` 推送到设备并设置严格 `0600 mobile:mobile` 权限（主路径 `/private/var/hakios_sapd/apns_identity.p12` + 沙箱回退路径 `/private/var/mobile/Library/ApplePushService/apns_identity.p12`），清理旧静态 `apns_token.txt` 后重启 `apsd`：
    ```bash
    python scripts/host/hot.py push "$APNS_DIR/apns_identity.p12" /private/var/hakios_sapd/apns_identity.p12
    python scripts/host/hot.py push "$APNS_DIR/apns_identity.p12" /private/var/mobile/Library/ApplePushService/apns_identity.p12
-   python scripts/host/hot.py run /var/jb/usr/bin/sh -c \
+   python scripts/host/hot.py run /jb/bin/sh -c \
      "chown 501:501 /private/var/hakios_sapd/apns_identity.p12 /private/var/mobile/Library/ApplePushService/apns_identity.p12 && \
       chmod 0600 /private/var/hakios_sapd/apns_identity.p12 /private/var/mobile/Library/ApplePushService/apns_identity.p12"
-   ```
-2. **清理旧的静态 Token 文件**（若 Stage 1 曾导入过虚拟机静态 `apns_token.txt`，务必清除，让 `akd` 也完全吃真机原生 `apsd` 实时签发的 Token）：
-   ```bash
    python scripts/host/hot.py run /redwood/bin/redwood_bio_ctl apns-token clear
    ```
-3. **重启 `apsd`（或重启设备）并关闭 macOS 虚拟机**：
-   - `apsd` 启动后 5 秒内会在串口日志输出：
-     `redwood_store[apsd]: loaded standalone P12 identity (path=/private/var/hakios_sapd/apns_identity.p12 p12_bytes=1693 cert_bytes=674)`
-   - 开机约 13 秒内原生 `apsd` 自动完成 TLS + RSA-SHA1 握手，建立到苹果生产 APNs Courier 的长连接（`:5223 ESTABLISHED`）。
 
 ---
 
@@ -184,7 +177,11 @@ flowchart TD
      - **`Preferences` 延迟加载 `dyld` 监听白名单必须包含 `AppleAccountUI` / `AppleAccountSettingsUI` / `AppleIDSSOAuthentication` / `CommunicationsSetupUI` / `IDS`**：`AppleAccountUI.framework` 在点击进入 Apple 账户页时才动态 `dlopen`，若白名单仅含 `AppleAccount`/`AuthKit` 或把退登钩子合用单个 `done` 标志位，所有 `AAUI*` 退登类都会被跳过。
      - **`accountsd` 窄作用域 `ACDAccountNotifier canRemoveAccount:inStore:error:`**：仅对 `com.apple.account.AppleAccount` 且错误为 `com.apple.accounts:17`（`ACErrorDeniedByPlugin`）覆写返回 `YES`（切勿禁用 `BRAccountNotificationPlugin`，保留 `bird` FPFS 云盘同步）。
      - **`Preferences` `IDSSignInController`**：将 `signInTimeout` 封顶为 `5.0 s` 并将 `waitUntilRegistered` 置为 `NO`，避免无 iMessage/FaceTime 注册时登录页卡死 180 秒。
-4. **一次性 macOS 签发工具（仅 Stage 3 独立 APNs 证书）**：[scripts/apns/mint_macos_apns_identity.sh](../scripts/apns/mint_macos_apns_identity.sh) + [scripts/apns/macos_apns_mint.m](../scripts/apns/macos_apns_mint.m) 无需修改任何硬件参数，换任意目标机型/苹果账号均可直接运行。
+4. **机内零虚拟机 APNs 签发实现（`redwood_nacd v1.1.0` + `rw_apns_crypto.h`）**：
+   - `macOS 27.0.1 (26A434)` 恢复包 APFS 根目录中的 `/System/Library/PrivateFrameworks/ApplePushService.framework/apsd`（`4,684,624 B`，`sha256=31f8c66c15605045...`）直接以常规文件存在，无需拆解 dyld shared cache，仅 `~17.6 MB` HTTP Range 即可完整提取；
+   - 其内部 `-[APSCertificateProvisioner generateClientIdentity]` 将 `ActivationInfoXML` 的 SHA-1 拼装为 35 字节 ASN.1 DigestInfo 传给静态混淆签名函数 `0x1001287cc`（零 `CoreFP`/IOKit/`MobileActivation` 外部依赖），直接返回 `128 B` `FairPlaySignature` 与 `2809 B` `FairPlayCertChain`；
+   - **关键踩坑点**：`DeviceCertRequest` 字段必须送 **PEM 格式**（`-----BEGIN CERTIFICATE REQUEST-----`）而非裸 DER（裸 DER 会导致 `albert.apple.com` 返回 `HTTP 200` 但 `<DeviceCertificate xsi:nil="true"/>`）；打包 PKCS#12 时须采用 RFC 7292 `PBE-SHA1-3DES` + `SHA-1 HMAC`（含 `localKeyID = SHA1(cert_der)`），避免 iOS `SecPKCS12Import` 拒绝 OpenSSL 3 默认 AES/PBES2。
+   - 如需手工离线签发对照，[scripts/apns/mint_macos_apns_identity.sh](../scripts/apns/mint_macos_apns_identity.sh) + [scripts/apns/macos_apns_mint.m](../scripts/apns/macos_apns_mint.m) 仍保留兼容。
 
 ### 4.2 跨机型 / 跨 iOS Build 必查适配项（5 分钟核对）
 
@@ -219,17 +216,16 @@ python scripts/host/hot.py run /var/jb/usr/bin/sh -c \
    ls -la /private/var/mobile/Library/Logs/CrashReporter/ | grep -i apsd || echo NO_APSD_CRASH"
 ```
 
-NX789J 实测参考基准（`t155-v59-zero-vm-ab-r3` 零虚拟机完整退登重登 + Stage 3 独立 APNs）：
+NX789J 实测参考基准（`t155-v59-zero-vm-ab-r3` + `t155-w70-zero-vm-apns-r1` 全栈 100% 零虚拟机闭环）：
 - **零虚拟机 `redwood_nacd` 与完整退登重登**：
   - `redwood_nacd` 冷启自动以 `0644` 托管 `nac_signer.conf`，180 秒空闲自动释放 Unicorn 引擎（`IDLE released Unicorn ARM64 engine after 180s idle (teardowns=1)`），点击登录后秒级唤醒重建会话（`1,383 ms`），连续为 `Preferences`/`accountsd`/`ind` 签出真实 NAC 签名（`1093 B`、`933 B`、`2645 B`、`933 B`）；
   - 设置页退登命中 `AAUIDeviceLocatorService` / `_completedRestoreFromiCloud` / `ACDAccountNotifier` → `SignOut signOutAppleAccount:done ok=1 err=none:0`；
   - 免虚拟机重登全线 `HTTP 200`：`loginDelegates`（`HTTP 200`）、`signin/v2/login`（`nas=1`、`HTTP 200`、`30,105 B`）、`family/checkEligibility`（`HTTP 200`）、`cloudd` 同步切换新 `cloudKitToken`；
-  - 资源占用：`redwood_anisetted` `3.2 MiB RSS`，`redwood_nacd` 活跃 `27.0 MiB RSS` / 空闲释放后回落至 `~10 MiB`。
-- **原生独立 APNs（Stage 3）**：
-  - `COM6`：`redwood_store[apsd]: loaded standalone P12 identity (path=/private/var/hakios_sapd/apns_identity.p12 p12_bytes=1693 ...)`；
-  - `netstat`：`tcp4/tcp6 ... -> *.5223 ESTABLISHED`（关闭 macOS 虚拟机后持续稳态保持）；
-  - `ps`：`apsd` 稳态 `0.0% CPU`、`26.6 MiB RSS`、`redwood_anisetted` 常驻不掉线、零崩溃；
-  - `com.apple.apsd.plist`（脱敏校验）：开机 13 秒完成 `APSLastFullHandshake`，`APSTokenValidation` 落盘生产主 Token（`push.apple.com`: 1）与 Per-App Token（`push.apple.com,PerAppToken.v0`: 3），41 个系统/iCloud Topic 注册成功，`aps.db` 落地 5 条 channel。
+  - 资源占用：`redwood_anisetted` `3.8 MiB RSS`，`redwood_nacd` 活跃 `22.3–27.0 MiB RSS` / 空闲释放后回落至 `~10 MiB`（`0.0% CPU`）。
+- **零虚拟机自动独立 APNs（Stage C，`t155-w70-zero-vm-apns-r1`）**：
+  - 首次冷拉 `apsd_26A434`：`17.63 MB / 115 HTTP Range`，耗时 `13.56 s`（SHA-256 校验通过后永久缓存）；随后密钥生成 + Unicorn 签名 + `albert.apple.com` 签发 + 纯 C++20 PKCS#12 打包自检 + 重启 `apsd` 仅耗时 **`1.63 s`**；
+  - 无 `.p12` 真机冷启零干预自动补签：开机 **15 秒**日志输出 `APNS zero-VM identity minted OK (p12=1804 B issuer='Apple iPhone Device CA' days=365 apsd_restarted=1)`，权限严格为 `0600 mobile:mobile`；
+  - `apsd` 重启后 **5.4 秒**完成 `APSLastFullHandshake`，建立苹果生产环境长连接（`ESTABLISHED`），`APSTokenValidation` 落盘生产主 Token（`SystemToken`）与 Per-App Token，43 个系统/iCloud/App Topic 全部注册，`apsd` 稳态 `0.0% CPU`、`27.9 MiB RSS`、零崩溃；重跑 `--mint-apns` 9 ms 幂等跳过。
 
 ### 5.2 端到端实时推送测试方法
 

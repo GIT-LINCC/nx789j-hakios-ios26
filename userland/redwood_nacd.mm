@@ -17,16 +17,27 @@
 // NX789J enhancements:
 //   - Dual-protocol loopback server on 127.0.0.1:19836:
 //       1) Native inject_store26.m framed-JSON ("op":"nac-sign") with shared nonce auth;
-//       2) HTTP GET /health, /absinthe-healthz and POST /absinthe-sign for diagnostics.
+//       2) HTTP GET /health, /absinthe-healthz, /v1/apns/status and
+//          POST /absinthe-sign, /v1/apns/mint for diagnostics and zero-VM APNs minting.
+//   - Zero-VM standalone APNs identity provisioning (Stage C):
+//       Extracts macOS 27.0.1 (26A434) apsd on demand from Apple's official pinned CDN
+//       restore archive (~17.6 MB once, SHA-256 verified), runs its statically linked
+//       FairPlay activation signer inside an ephemeral Unicorn ARM64 W^X instance,
+//       mints a genuine Apple iPhone Device CA Push certificate via albert.apple.com,
+//       packs a SecPKCS12Import-verified legacy PKCS#12 (PBE-SHA1-3DES + SHA-1 MAC),
+//       atomically installs it (0600 mobile:mobile), and restarts apsd cleanly.
 //   - Auto-manages /private/var/hakios_sapd/nac_signer.conf (0600 root) when no manual
 //     external relay config is present (respects user-edited manual configs).
 //   - Lazy idle teardown: releases Unicorn's 32 MiB JIT buffer after 180s idle while
-//     keeping AppleAccount_26A434 cached on disk (<5 MB idle RSS, 0% idle CPU).
+//     keeping cached binaries on disk (<10 MB idle RSS, 0% idle CPU).
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
 
+#include "assets/apfs.h"
 #include "assets/dyld_export.h"
+#include "assets/sap_aea.h"
 #include "assets/sap_archive.h"
 #include "assets/sap_remote.h"
 #include "assets/sap_system_os.h"
@@ -36,6 +47,7 @@
 #include "core/http.h"
 #include "core/operation.h"
 #include "emu/unicorn_engine.h"
+#include "rw_apns_crypto.h"
 #include "sap/machimage.h"
 #include "sap/sap_machine.h"
 #include "sap/sap_prelinked.h"
@@ -64,6 +76,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <utility>
@@ -74,7 +87,7 @@ namespace {
 using namespace ipa;
 
 #ifndef RW_NACD_VERSION
-#define RW_NACD_VERSION "1.0.0"
+#define RW_NACD_VERSION "1.1.0"
 #endif
 
 constexpr uint16_t kDefaultPort = 19836;
@@ -92,6 +105,23 @@ constexpr const char* kAppleAccountImagePath =
     "/System/Library/PrivateFrameworks/AppleAccount.framework/Versions/A/AppleAccount";
 constexpr const char* kAppleAccountSha256 =
     "3ce4f8abcfadbd1728983b7f55b23098ef2ac14a3ea6f821d43e47dd79bbd145";
+
+constexpr const char* kApsdImagePath =
+    "/System/Library/PrivateFrameworks/ApplePushService.framework/apsd";
+constexpr const char* kApsdSha256 =
+    "31f8c66c156050454a3545136098aa1eeddd864f19c59672618198cdef98834f";
+constexpr uint64_t kApsdSignFnOffset = 0x1287ccULL;
+constexpr uint64_t kApsdLoadBase = 0x0000'0004'0000'0000ULL;
+
+constexpr const char* kAlbertMacActivationUrl =
+    "https://albert.apple.com/deviceservices/deviceActivation?device=MacOS";
+constexpr const char* kApnsP12Primary = "/private/var/hakios_sapd/apns_identity.p12";
+constexpr const char* kApnsP12FallbackDir = "/private/var/mobile/Library/ApplePushService";
+constexpr const char* kApnsP12Fallback = "/private/var/mobile/Library/ApplePushService/apns_identity.p12";
+constexpr const char* kApnsTokenPath = "/private/var/hakios_sapd/apns_token.txt";
+constexpr int64_t kApnsRenewMarginDays = 30;
+constexpr uid_t kMobileUid = 501;
+constexpr gid_t kMobileGid = 501;
 
 constexpr const char* kNacCertUrl = "https://setup.icloud.com/setup/qualify/cert?ver=P3.13.0";
 constexpr const char* kNacSessionUrl = "https://setup.icloud.com/setup/qualify/session";
@@ -188,7 +218,8 @@ bool read_file_bytes(const std::string& path, size_t max_bytes, Bytes& out) {
   return true;
 }
 
-bool write_file_atomic(const std::string& path, const void* data, size_t len, mode_t mode = 0600) {
+bool write_file_atomic_owned(const std::string& path, const void* data, size_t len,
+                             mode_t mode, uid_t uid, gid_t gid) {
   std::string tmp = path + ".tmp";
   int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
   if (fd < 0) return false;
@@ -204,6 +235,9 @@ bool write_file_atomic(const std::string& path, const void* data, size_t len, mo
     }
     off += static_cast<size_t>(w);
   }
+  if (uid != static_cast<uid_t>(-1) || gid != static_cast<gid_t>(-1)) {
+    (void)fchown(fd, uid, gid);
+  }
   fchmod(fd, mode);
   fsync(fd);
   close(fd);
@@ -212,6 +246,168 @@ bool write_file_atomic(const std::string& path, const void* data, size_t len, mo
     return false;
   }
   return true;
+}
+
+bool write_file_atomic(const std::string& path, const void* data, size_t len, mode_t mode = 0600) {
+  return write_file_atomic_owned(path, data, len, mode,
+                                 static_cast<uid_t>(-1), static_cast<gid_t>(-1));
+}
+
+int restart_apsd_process() {
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+  size_t sz = 0;
+  if (sysctl(mib, 3, nullptr, &sz, nullptr, 0) != 0 || sz == 0) return 0;
+  sz += sz / 8 + sizeof(struct kinfo_proc) * 16;
+  std::vector<uint8_t> buf(sz);
+  if (sysctl(mib, 3, buf.data(), &sz, nullptr, 0) != 0) return 0;
+  size_t count = sz / sizeof(struct kinfo_proc);
+  const auto* kp = reinterpret_cast<const struct kinfo_proc*>(buf.data());
+  int killed = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (strcmp(kp[i].kp_proc.p_comm, "apsd") == 0 && kp[i].kp_proc.p_pid > 1) {
+      if (kill(kp[i].kp_proc.p_pid, SIGTERM) == 0) {
+        ++killed;
+      }
+    }
+  }
+  return killed;
+}
+
+bool validate_p12_with_security(const Bytes& p12_bytes, std::string_view passphrase,
+                                rw_apns::X509BasicInfo& info_out, std::string* err_out = nullptr) {
+  info_out = {};
+  if (p12_bytes.size() < 128 || p12_bytes.size() > 65536) {
+    if (err_out) *err_out = "invalid p12 size";
+    return false;
+  }
+  @autoreleasepool {
+    NSData* p12Data = [NSData dataWithBytes:p12_bytes.data() length:p12_bytes.size()];
+    NSString* passStr =
+        [[NSString alloc] initWithBytes:passphrase.data()
+                                 length:passphrase.size()
+                               encoding:NSUTF8StringEncoding];
+    NSDictionary* opts = @{
+      (__bridge id)kSecImportExportPassphrase : (passStr ?: @""),
+    };
+    CFArrayRef items = nullptr;
+    OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12Data,
+                                  (__bridge CFDictionaryRef)opts, &items);
+    if (st != errSecSuccess || !items) {
+      if (err_out) *err_out = "SecPKCS12Import failed status=" + std::to_string(static_cast<int>(st));
+      return false;
+    }
+    bool ok = false;
+    CFIndex cnt = CFArrayGetCount(items);
+    for (CFIndex i = 0; i < cnt; ++i) {
+      CFTypeRef elem = CFArrayGetValueAtIndex(items, i);
+      if (!elem || CFGetTypeID(elem) != CFDictionaryGetTypeID()) continue;
+      CFTypeRef val = CFDictionaryGetValue(static_cast<CFDictionaryRef>(elem), kSecImportItemIdentity);
+      if (!val || CFGetTypeID(val) != SecIdentityGetTypeID()) continue;
+      SecIdentityRef ident = const_cast<SecIdentityRef>(static_cast<const __SecIdentity*>(val));
+      SecCertificateRef cert = nullptr;
+      SecKeyRef pkey = nullptr;
+      OSStatus c_st = SecIdentityCopyCertificate(ident, &cert);
+      OSStatus k_st = SecIdentityCopyPrivateKey(ident, &pkey);
+      if (c_st == errSecSuccess && cert && k_st == errSecSuccess && pkey) {
+        CFDataRef cdata = SecCertificateCopyData(cert);
+        if (cdata) {
+          const uint8_t* ptr = CFDataGetBytePtr(cdata);
+          size_t clen = static_cast<size_t>(CFDataGetLength(cdata));
+          ok = rw_apns::parse_x509_basic_info(ptr, clen, info_out);
+          CFRelease(cdata);
+        }
+      }
+      if (cert) CFRelease(cert);
+      if (pkey) CFRelease(pkey);
+      if (ok) break;
+    }
+    CFRelease(items);
+    if (!ok && err_out && err_out->empty()) *err_out = "p12 missing valid identity or X.509 validity";
+    return ok;
+  }
+}
+
+// Ephemeral Unicorn ARM64 signer executing macOS 27.0.1 apsd's statically-linked
+// FairPlay activation signer (0x1001287cc). Frees its Unicorn engine immediately on return.
+bool sign_albert_digest_with_apsd(const Bytes& apsd_bytes,
+                                  const std::array<uint8_t, 35>& digest_info,
+                                  Bytes& sig_out, Bytes& chain_out, std::string* err_out) {
+  sig_out.clear();
+  chain_out.clear();
+  try {
+    sap::Image image = sap::Image::open("apsd", apsd_bytes);
+    sap::GuestMachine machine;
+    sap::SapShims shims;
+    shims.install(machine.engine());
+
+    constexpr uint64_t kDataBase = 0x0000'2101'0000'0000ULL;
+    machine.engine().mem_map(kDataBase, 4096);
+    {
+      Bytes z(4096, 0);
+      store_le64(z.data(), 0x1122334455667788ULL);
+      machine.engine().mem_write(kDataBase, z);
+    }
+
+    constexpr uint64_t kTrapBase = 0x0000'2100'0000'0000ULL;
+    machine.engine().mem_map(kTrapBase, 4096);
+    {
+      Bytes z(4096, 0);
+      store_le32(z.data(), 0xd65f'03c0u);  // RET
+      machine.engine().mem_write(kTrapBase, z);
+    }
+
+    uint64_t malloc_addr = shims.resolve("_malloc");
+    uint64_t calloc_addr = shims.resolve("_calloc");
+    sap::SymbolResolver resolve = [&](const std::string& name) -> uint64_t {
+      if (name == "___stack_chk_guard") return kDataBase;
+      if (name == "_malloc_type_malloc") return malloc_addr;
+      if (name == "_malloc_type_calloc") return calloc_addr;
+      try {
+        uint64_t a = shims.resolve(name);
+        if (a != 0) return a;
+      } catch (...) {
+      }
+      return kTrapBase;
+    };
+
+    image.relocate(kApsdLoadBase, resolve);
+    sap::EngineMemory memory(machine.engine());
+    image.load(memory);
+
+    machine.begin_call();
+    uint64_t in_addr = machine.scratch(BytesView(digest_info.data(), digest_info.size()), 64);
+    uint64_t sig_addr = machine.scratch({}, 0x100);
+    uint8_t sl_init[4];
+    store_le32(sl_init, 0x100);
+    uint64_t sig_len_addr = machine.scratch(BytesView(sl_init, 4), 16);
+    uint64_t chain_addr = machine.scratch({}, 0xfa0);
+    uint8_t cl_init[4];
+    store_le32(cl_init, 0xfa0);
+    uint64_t chain_len_addr = machine.scratch(BytesView(cl_init, 4), 16);
+
+    uint64_t fn_addr = kApsdLoadBase + kApsdSignFnOffset;
+    uint64_t rc = machine.invoke(fn_addr,
+                                 {in_addr, 0x23, sig_addr, sig_len_addr, chain_addr, chain_len_addr});
+    if (auto fault = shims.take_fault()) {
+      if (err_out) *err_out = "apsd shim fault: " + *fault;
+      return false;
+    }
+    uint32_t sl = sap::read_u32(machine, sig_len_addr);
+    uint32_t cl = sap::read_u32(machine, chain_len_addr);
+    if (rc != 0 || sl == 0 || sl > 0x100 || cl == 0 || cl > 0xfa0) {
+      if (err_out) {
+        *err_out = "apsd FairPlay sign failed rc=" + std::to_string(static_cast<int32_t>(rc)) +
+                   " sl=" + std::to_string(sl) + " cl=" + std::to_string(cl);
+      }
+      return false;
+    }
+    sig_out = machine.engine().mem_read(sig_addr, sl);
+    chain_out = machine.engine().mem_read(chain_addr, cl);
+    return true;
+  } catch (const std::exception& e) {
+    if (err_out) *err_out = std::string("apsd Unicorn exception: ") + e.what();
+    return false;
+  }
 }
 
 bool verify_sha256(const uint8_t* data, size_t len, const char* expected_hex, char out_hex[65]) {
@@ -1195,7 +1391,110 @@ class NacDaemon {
     return ok;
   }
 
+  struct ApnsStatus {
+    bool present = false;
+    bool valid = false;
+    bool needs_renewal = true;
+    bool apsd_cached = false;
+    time_t not_before = 0;
+    time_t not_after = 0;
+    int64_t days_remaining = 0;
+    std::string issuer;
+    uint64_t minted_count = 0;
+    std::string last_error;
+  };
+
+  struct ApnsMintResult {
+    bool ok = false;
+    bool minted = false;
+    bool skipped = false;
+    size_t p12_bytes = 0;
+    time_t not_after = 0;
+    int64_t days_remaining = 0;
+    int64_t duration_ms = 0;
+    int apsd_restarted = 0;
+    std::string issuer;
+    std::string error;
+  };
+
+  ApnsStatus inspect_apns_status() {
+    ApnsStatus st;
+    st.apsd_cached = (access(apsd_cache_path().c_str(), R_OK) == 0);
+    pthread_mutex_lock(&mu_);
+    st.minted_count = apns_minted_count_;
+    st.last_error = apns_last_error_;
+    pthread_mutex_unlock(&mu_);
+
+    Bytes raw;
+    bool found = read_file_bytes(kApnsP12Primary, 65536, raw) ||
+                 read_file_bytes(kApnsP12Fallback, 65536, raw);
+    st.present = found;
+    if (!found) return st;
+
+    rw_apns::X509BasicInfo info{};
+    std::string verr;
+    if (validate_p12_with_security(raw, "", info, &verr)) {
+      time_t now = std::time(nullptr);
+      st.valid = (info.not_after > now);
+      st.not_before = info.not_before;
+      st.not_after = info.not_after;
+      st.days_remaining = (info.not_after > now) ? ((info.not_after - now) / 86400LL) : 0;
+      st.needs_renewal = rw_apns::cert_needs_renewal(info.not_after, now, kApnsRenewMarginDays);
+      st.issuer = info.issuer_cn;
+    } else if (st.last_error.empty()) {
+      st.last_error = verr;
+    }
+    return st;
+  }
+
+  NSDictionary* apns_status_dict() {
+    ApnsStatus st = inspect_apns_status();
+    return @{
+      @"ok": @YES,
+      @"version": @RW_NACD_VERSION,
+      @"present": @(st.present),
+      @"valid": @(st.valid),
+      @"needs_renewal": @(st.needs_renewal),
+      @"apsd_cached": @(st.apsd_cached),
+      @"issuer": [NSString stringWithUTF8String:st.issuer.c_str()] ?: @"",
+      @"not_after": @(static_cast<long long>(st.not_after)),
+      @"days_remaining": @(static_cast<long long>(st.days_remaining)),
+      @"minted_count": @(st.minted_count),
+      @"last_error": [NSString stringWithUTF8String:st.last_error.c_str()] ?: @"",
+    };
+  }
+
+  bool ensure_apns_identity(bool force, ApnsMintResult& res) {
+    res = {};
+    int64_t t0 = monotonic_ms();
+    if (!force) {
+      ApnsStatus cur = inspect_apns_status();
+      if (cur.valid && !cur.needs_renewal) {
+        res.ok = true;
+        res.skipped = true;
+        res.issuer = cur.issuer;
+        res.not_after = cur.not_after;
+        res.days_remaining = cur.days_remaining;
+        res.duration_ms = monotonic_ms() - t0;
+        return true;
+      }
+    }
+
+    pthread_mutex_lock(&mu_);
+    bool ok = mint_apns_locked(res);
+    if (ok) {
+      ++apns_minted_count_;
+      apns_last_error_.clear();
+    } else {
+      apns_last_error_ = res.error;
+    }
+    pthread_mutex_unlock(&mu_);
+    res.duration_ms = monotonic_ms() - t0;
+    return ok;
+  }
+
   NSDictionary* health() {
+    ApnsStatus apns = inspect_apns_status();
     pthread_mutex_lock(&mu_);
     bool cached = (access(image_cache_path().c_str(), R_OK) == 0);
     bool eng = (engine_ != nullptr);
@@ -1207,8 +1506,11 @@ class NacDaemon {
     return @{
       @"ok": @YES,
       @"version": @RW_NACD_VERSION,
-      @"signer": @"redwood_nacd (Unicorn ARM64 W^X + AppleAccount 26A434)",
+      @"signer": @"redwood_nacd (Unicorn ARM64 W^X + macOS 26A434 NAC & Zero-VM APNs)",
       @"appleaccount_cached": @(cached),
+      @"apsd_cached": @(apns.apsd_cached),
+      @"apns_ready": @(apns.valid),
+      @"apns_days_remaining": @(static_cast<long long>(apns.days_remaining)),
       @"engine_ready": @(eng),
       @"session_ready": @(sess),
       @"handshakes": @(hs),
@@ -1219,6 +1521,296 @@ class NacDaemon {
 
  private:
   std::string image_cache_path() const { return state_dir_ + "/AppleAccount_26A434"; }
+  std::string apsd_cache_path() const { return state_dir_ + "/apsd_26A434"; }
+
+  bool load_or_fetch_apsd_locked(Bytes& buf, std::string& err_out) {
+    char sha_hex[65] = {0};
+    if (read_file_bytes(apsd_cache_path(), 16 * 1024 * 1024, buf) &&
+        verify_sha256(buf.data(), buf.size(), kApsdSha256, sha_hex)) {
+      return true;
+    }
+
+    int64_t t0 = monotonic_ms();
+    uint64_t b0 = assets::detail::fetched_bytes();
+    uint64_t r0 = assets::detail::range_requests();
+    logf("APNS   extracting macOS 27.0.1 (26A434) apsd via HTTP Range...");
+    try {
+      auto restore = assets::detail::PinnedRestore::open();
+      auto aea = assets::detail::AeaReader::open(restore.remote, restore.file_system);
+      auto vol = assets::detail::ApfsVolume::open(aea);
+      Bytes exported = vol.read_file(kApsdImagePath);
+      if (!verify_sha256(exported.data(), exported.size(), kApsdSha256, sha_hex)) {
+        err_out = std::string("apsd SHA-256 mismatch: ") + sha_hex;
+        logf("ERROR  %s", err_out.c_str());
+        return false;
+      }
+      int64_t elapsed = monotonic_ms() - t0;
+      double dl_mb = static_cast<double>(assets::detail::fetched_bytes() - b0) / 1e6;
+      uint64_t reqs = assets::detail::range_requests() - r0;
+      if (write_file_atomic(apsd_cache_path(), exported.data(), exported.size(), 0600)) {
+        logf("APNS   cached verified apsd_26A434 (%zu B sha256=%.16s dl=%.2fMB reqs=%llu in %lldms)",
+             exported.size(), sha_hex, dl_mb, static_cast<unsigned long long>(reqs),
+             static_cast<long long>(elapsed));
+      } else {
+        logf("WARN   verified apsd_26A434 (%zu B) but cache write failed (errno=%d)",
+             exported.size(), errno);
+      }
+      buf = std::move(exported);
+      return true;
+    } catch (const std::exception& e) {
+      err_out = std::string("apsd extraction failed: ") + e.what();
+      logf("ERROR  %s", err_out.c_str());
+      return false;
+    }
+  }
+
+  bool mint_apns_locked(ApnsMintResult& res) {
+    // Release any active NAC Unicorn engine first so two 32 MiB JIT arenas never overlap.
+    if (engine_) {
+      teardown_session_locked();
+      engine_.reset();
+    }
+
+    Bytes apsd_buf;
+    if (!load_or_fetch_apsd_locked(apsd_buf, res.error)) return false;
+
+    @autoreleasepool {
+      // 1. Generate ephemeral RSA-1024 keypair in memory via Security.framework
+      NSDictionary* keyAttrs = @{
+        (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeRSA,
+        (__bridge id)kSecAttrKeySizeInBits : @1024,
+        (__bridge id)kSecAttrIsPermanent : @NO,
+      };
+      CFErrorRef cfErr = nullptr;
+      SecKeyRef privKey = SecKeyCreateRandomKey((__bridge CFDictionaryRef)keyAttrs, &cfErr);
+      if (!privKey) {
+        res.error = "SecKeyCreateRandomKey(RSA-1024) failed";
+        if (cfErr) CFRelease(cfErr);
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+      SecKeyRef pubKey = SecKeyCopyPublicKey(privKey);
+      CFDataRef privData = pubKey ? SecKeyCopyExternalRepresentation(privKey, &cfErr) : nullptr;
+      if (cfErr) { CFRelease(cfErr); cfErr = nullptr; }
+      CFDataRef pubData = (pubKey && privData) ? SecKeyCopyExternalRepresentation(pubKey, &cfErr) : nullptr;
+      if (cfErr) { CFRelease(cfErr); cfErr = nullptr; }
+
+      if (!pubKey || !privData || !pubData) {
+        if (privData) CFRelease(privData);
+        if (pubData) CFRelease(pubData);
+        if (pubKey) CFRelease(pubKey);
+        CFRelease(privKey);
+        res.error = "RSA-1024 key export failed";
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+
+      rw_apns::Bytes priv_pkcs1(CFDataGetBytePtr(privData),
+                                CFDataGetBytePtr(privData) + CFDataGetLength(privData));
+      rw_apns::Bytes pub_pkcs1(CFDataGetBytePtr(pubData),
+                               CFDataGetBytePtr(pubData) + CFDataGetLength(pubData));
+      CFRelease(privData);
+      CFRelease(pubData);
+      CFRelease(pubKey);
+
+      auto zero_priv = [&]() { rw_apns::secure_zero(priv_pkcs1.data(), priv_pkcs1.size()); };
+
+      // 2. Build PKCS#10 DER CSR info & sign with RSA-PKCS1v15-SHA1
+      rw_apns::Bytes csr_info = rw_apns::build_pkcs10_csr_info_der(pub_pkcs1, "Client Push Certificate");
+      NSData* csrInfoData = [NSData dataWithBytes:csr_info.data() length:csr_info.size()];
+      CFDataRef csrSigData = SecKeyCreateSignature(
+          privKey, kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA1,
+          (__bridge CFDataRef)csrInfoData, &cfErr);
+      CFRelease(privKey);
+      if (!csrSigData) {
+        if (cfErr) CFRelease(cfErr);
+        zero_priv();
+        res.error = "SecKeyCreateSignature(CSR SHA-1) failed";
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+      rw_apns::Bytes csr_sig(CFDataGetBytePtr(csrSigData),
+                             CFDataGetBytePtr(csrSigData) + CFDataGetLength(csrSigData));
+      CFRelease(csrSigData);
+      std::string csr_pem = rw_apns::build_pkcs10_csr_pem(csr_info, csr_sig);
+
+      // 3. Build ActivationInfoXML plist
+      SyntheticIdentity ident = SyntheticIdentity::load_or_create(state_dir_);
+      NSString* actRand = [[NSUUID UUID] UUIDString];
+      NSString* udidStr = [NSString stringWithUTF8String:ident.platform_uuid.c_str()] ?: [[NSUUID UUID] UUIDString];
+      NSString* serialStr = [NSString stringWithUTF8String:ident.serial_number.c_str()] ?: @"C02ZJ123MD";
+      NSString* prodType = [NSString stringWithUTF8String:ident.hw_model.c_str()] ?: @"Mac14,2";
+      NSData* csrPemData = [NSData dataWithBytes:csr_pem.data() length:csr_pem.size()];
+
+      NSDictionary* actDict = @{
+        @"ActivationRandomness" : actRand,
+        @"ActivationState" : @"Unactivated",
+        @"BuildVersion" : @"26A434",
+        @"DeviceCertRequest" : csrPemData,
+        @"DeviceClass" : @"MacOS",
+        @"ProductType" : prodType,
+        @"ProductVersion" : @"27.0.1",
+        @"SerialNumber" : serialStr,
+        @"UniqueDeviceID" : udidStr,
+      };
+      NSData* actXmlData = [NSPropertyListSerialization
+          dataWithPropertyList:actDict
+                        format:NSPropertyListXMLFormat_v1_0
+                       options:0
+                         error:nil];
+      if (!actXmlData || actXmlData.length == 0) {
+        zero_priv();
+        res.error = "ActivationInfoXML serialization failed";
+        return false;
+      }
+
+      // 4. Sign SHA-1 DigestInfo of ActivationInfoXML via ephemeral Unicorn apsd 0x1001287cc
+      auto digest_info = rw_apns::build_sha1_digest_info(
+          static_cast<const uint8_t*>(actXmlData.bytes), actXmlData.length);
+      Bytes fp_sig, fp_chain;
+      if (!sign_albert_digest_with_apsd(apsd_buf, digest_info, fp_sig, fp_chain, &res.error)) {
+        zero_priv();
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+
+      // 5. Build outer plist and POST to albert.apple.com
+      NSDictionary* outerDict = @{
+        @"ActivationInfoComplete" : @YES,
+        @"ActivationInfoXML" : actXmlData,
+        @"FairPlayCertChain" : [NSData dataWithBytes:fp_chain.data() length:fp_chain.size()],
+        @"FairPlaySignature" : [NSData dataWithBytes:fp_sig.data() length:fp_sig.size()],
+      };
+      NSData* outerXmlData = [NSPropertyListSerialization
+          dataWithPropertyList:outerDict
+                        format:NSPropertyListXMLFormat_v1_0
+                       options:0
+                         error:nil];
+      if (!outerXmlData || outerXmlData.length == 0) {
+        zero_priv();
+        res.error = "outer plist serialization failed";
+        return false;
+      }
+
+      std::string_view outer_sv(static_cast<const char*>(outerXmlData.bytes), outerXmlData.length);
+      std::string form_body = "activation-info=" + rw_apns::url_encode_form_value(outer_sv);
+
+      http::Response resp;
+      try {
+        http::Request req;
+        req.method = "POST";
+        req.url = kAlbertMacActivationUrl;
+        req.headers.set("Content-Type", "application/x-www-form-urlencoded");
+        req.body = Bytes(form_body.begin(), form_body.end());
+        resp = http::send(req, 2 * 1024 * 1024);
+      } catch (const std::exception& e) {
+        zero_priv();
+        res.error = std::string("albert POST exception: ") + e.what();
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+
+      if (resp.status != 200 || resp.body.empty()) {
+        zero_priv();
+        res.error = "albert HTTP " + std::to_string(resp.status);
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+
+      // 6. Parse <plist> inside Albert <Protocol> response -> DeviceCertificate PEM -> DER
+      std::string plist_xml;
+      std::string_view resp_sv(reinterpret_cast<const char*>(resp.body.data()), resp.body.size());
+      if (!rw_apns::extract_plist_from_albert_xml(resp_sv, plist_xml)) {
+        zero_priv();
+        res.error = "albert response missing <plist>";
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+      NSData* plData = [NSData dataWithBytes:plist_xml.data() length:plist_xml.size()];
+      id plObj = [NSPropertyListSerialization propertyListWithData:plData
+                                                           options:NSPropertyListImmutable
+                                                            format:nullptr
+                                                             error:nil];
+      NSDictionary* root = [plObj isKindOfClass:[NSDictionary class]] ? (NSDictionary*)plObj : nil;
+      NSDictionary* da = [root[@"device-activation"] isKindOfClass:[NSDictionary class]]
+                             ? root[@"device-activation"]
+                             : root;
+      NSDictionary* ar = [da[@"activation-record"] isKindOfClass:[NSDictionary class]]
+                             ? da[@"activation-record"]
+                             : da;
+      NSData* devCertData = [ar[@"DeviceCertificate"] isKindOfClass:[NSData class]]
+                                ? ar[@"DeviceCertificate"]
+                                : nil;
+      if (!devCertData || devCertData.length < 200) {
+        zero_priv();
+        res.error = "albert returned empty DeviceCertificate";
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+
+      rw_apns::Bytes cert_der;
+      std::string_view cert_sv(static_cast<const char*>(devCertData.bytes), devCertData.length);
+      if (cert_sv.find("-----BEGIN CERTIFICATE-----") != std::string_view::npos) {
+        if (!rw_apns::pem_decode(cert_sv, "CERTIFICATE", cert_der)) {
+          zero_priv();
+          res.error = "DeviceCertificate PEM decode failed";
+          return false;
+        }
+      } else {
+        const uint8_t* p = static_cast<const uint8_t*>(devCertData.bytes);
+        cert_der.assign(p, p + devCertData.length);
+      }
+
+      // 7. Pack legacy PKCS#12 (PBE-SHA1-3DES + SHA-1 MAC, empty passphrase) & self-verify
+      rw_apns::Bytes p12;
+      bool packed = rw_apns::build_pkcs12_legacy_3des_sha1(
+          cert_der, priv_pkcs1, "", "Apple Push Services", p12);
+      zero_priv();
+      if (!packed || p12.empty()) {
+        res.error = "PKCS#12 encoding failed";
+        return false;
+      }
+
+      rw_apns::X509BasicInfo info{};
+      if (!validate_p12_with_security(p12, "", info, &res.error)) {
+        logf("ERROR  APNS self-verify failed: %s", res.error.c_str());
+        return false;
+      }
+
+      // 8. Atomically install to primary + fallback paths (0600 mobile:mobile)
+      mkdir("/private/var/hakios_sapd", 0755);
+      if (mkdir(kApnsP12FallbackDir, 0755) == 0) {
+        (void)chown(kApnsP12FallbackDir, kMobileUid, kMobileGid);
+      }
+      bool ok1 = write_file_atomic_owned(kApnsP12Primary, p12.data(), p12.size(),
+                                         0600, kMobileUid, kMobileGid);
+      bool ok2 = write_file_atomic_owned(kApnsP12Fallback, p12.data(), p12.size(),
+                                         0600, kMobileUid, kMobileGid);
+      rw_apns::secure_zero(p12.data(), p12.size());
+      if (!ok1 && !ok2) {
+        res.error = "failed to write apns_identity.p12 (errno=" + std::to_string(errno) + ")";
+        logf("ERROR  APNS %s", res.error.c_str());
+        return false;
+      }
+      (void)unlink("/private/var/hakios_sapd/apns_identity.pass");
+      (void)unlink("/private/var/mobile/Library/ApplePushService/apns_identity.pass");
+      (void)unlink(kApnsTokenPath);
+
+      int restarted = restart_apsd_process();
+      time_t now = std::time(nullptr);
+      res.ok = true;
+      res.minted = true;
+      res.p12_bytes = p12.size();
+      res.issuer = info.issuer_cn;
+      res.not_after = info.not_after;
+      res.days_remaining = (info.not_after > now) ? ((info.not_after - now) / 86400LL) : 0;
+      res.apsd_restarted = restarted;
+
+      logf("APNS   zero-VM identity minted OK (p12=%zu B issuer='%s' days=%lld apsd_restarted=%d)",
+           res.p12_bytes, res.issuer.c_str(), static_cast<long long>(res.days_remaining), restarted);
+      return true;
+    }
+  }
 
   static void* reaper_entry(void* arg) {
     static_cast<NacDaemon*>(arg)->reaper_loop();
@@ -1456,6 +2048,8 @@ class NacDaemon {
   uint64_t handshakes_ = 0;
   uint64_t signed_count_ = 0;
   uint64_t idle_teardowns_ = 0;
+  uint64_t apns_minted_count_ = 0;
+  std::string apns_last_error_;
 };
 
 NacDaemon* g_daemon = nullptr;
@@ -1607,6 +2201,33 @@ void handle_http(int fd, const uint8_t prefix[4]) {
 
   if (method == "GET" && (path == "/health" || path == "/absinthe-healthz")) {
     write_json_http(fd, 200, "OK", g_daemon->health());
+  } else if (method == "GET" && path == "/v1/apns/status") {
+    write_json_http(fd, 200, "OK", g_daemon->apns_status_dict());
+  } else if (method == "POST" && path == "/v1/apns/mint") {
+    struct timeval tv{120, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    bool force = (target.find("force=1") != std::string::npos ||
+                  target.find("force=true") != std::string::npos);
+    NacDaemon::ApnsMintResult res;
+    if (g_daemon->ensure_apns_identity(force, res)) {
+      write_json_http(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"minted": @(res.minted),
+        @"skipped": @(res.skipped),
+        @"p12_bytes": @(res.p12_bytes),
+        @"issuer": [NSString stringWithUTF8String:res.issuer.c_str()] ?: @"",
+        @"not_after": @(static_cast<long long>(res.not_after)),
+        @"days_remaining": @(static_cast<long long>(res.days_remaining)),
+        @"duration_ms": @(static_cast<long long>(res.duration_ms)),
+        @"apsd_restarted": @(res.apsd_restarted),
+      });
+    } else {
+      write_json_http(fd, 503, "Service Unavailable", @{
+        @"ok": @NO,
+        @"duration_ms": @(static_cast<long long>(res.duration_ms)),
+        @"error": [NSString stringWithUTF8String:res.error.c_str()] ?: @"mint_failed",
+      });
+    }
   } else if (method == "POST" && (path == "/absinthe-sign" || path == "/absinthe")) {
     const uint8_t* bptr =
         (buf.size() > hdr_end) ? (buf.data() + hdr_end) : reinterpret_cast<const uint8_t*>("");
@@ -1661,6 +2282,9 @@ int main(int argc, char** argv) {
     std::string state_dir = kDefaultStateDir;
     bool test_once = false;
     bool fetch_only = false;
+    bool mint_apns = false;
+    bool force_apns = false;
+    bool apns_status = false;
     bool auto_conf = true;
 
     for (int i = 1; i < argc; ++i) {
@@ -1672,26 +2296,59 @@ int main(int argc, char** argv) {
         test_once = true;
       } else if (strcmp(argv[i], "--fetch-only") == 0) {
         fetch_only = true;
+      } else if (strcmp(argv[i], "--mint-apns") == 0) {
+        mint_apns = true;
+      } else if (strcmp(argv[i], "--force") == 0) {
+        force_apns = true;
+      } else if (strcmp(argv[i], "--apns-status") == 0) {
+        apns_status = true;
       } else if (strcmp(argv[i], "--no-auto-conf") == 0) {
         auto_conf = false;
       } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-        printf("redwood_nacd v%s - NX789J on-device Absinthe/NAC daemon (Unicorn ARM64 W^X)\n"
-               "Usage: redwood_nacd [--port PORT] [--state-dir DIR] [--test-once] [--fetch-only] [--no-auto-conf]\n",
+        printf("redwood_nacd v%s - NX789J on-device Absinthe/NAC & Zero-VM APNs daemon (Unicorn ARM64 W^X)\n"
+               "Usage: redwood_nacd [--port PORT] [--state-dir DIR] [--test-once] [--fetch-only]\n"
+               "                    [--mint-apns [--force]] [--apns-status] [--no-auto-conf]\n",
                RW_NACD_VERSION);
         return 0;
       }
     }
 
-    g_log_stderr = (test_once || fetch_only);
+    g_log_stderr = (test_once || fetch_only || mint_apns);
     log_open();
-    logf("START  redwood_nacd v%s pid=%d state=%s port=%u (Unicorn ARM64 W^X)",
-         RW_NACD_VERSION, getpid(), state_dir.c_str(), static_cast<unsigned>(port));
+    if (!apns_status) {
+      logf("START  redwood_nacd v%s pid=%d state=%s port=%u (Unicorn ARM64 W^X)",
+           RW_NACD_VERSION, getpid(), state_dir.c_str(), static_cast<unsigned>(port));
+    }
 
     http::set_client(std::make_shared<IosUrlSessionHttpClient>());
 
     NacDaemon daemon(state_dir);
     daemon.init_dirs();
     g_daemon = &daemon;
+
+    if (apns_status) {
+      NSData* j = [NSJSONSerialization dataWithJSONObject:daemon.apns_status_dict()
+                                                  options:NSJSONWritingPrettyPrinted
+                                                    error:nil];
+      if (j && j.length > 0) {
+        fwrite(j.bytes, 1, j.length, stdout);
+        fputc('\n', stdout);
+      }
+      return 0;
+    }
+
+    if (mint_apns) {
+      NacDaemon::ApnsMintResult res;
+      if (!daemon.ensure_apns_identity(force_apns, res)) {
+        logf("APNS   CLI mint FAILED: %s", res.error.c_str());
+        return 1;
+      }
+      logf("APNS   CLI mint OK: minted=%d skipped=%d p12=%zu B issuer='%s' days=%lld in %lldms",
+           res.minted ? 1 : 0, res.skipped ? 1 : 0, res.p12_bytes,
+           res.issuer.c_str(), static_cast<long long>(res.days_remaining),
+           static_cast<long long>(res.duration_ms));
+      return 0;
+    }
 
     if (fetch_only) {
       return daemon.ensure_image_cached() ? 0 : 1;
@@ -1738,13 +2395,30 @@ int main(int argc, char** argv) {
     logf("READY  listening on http://127.0.0.1:%u (HTTP + framed nac-sign)", static_cast<unsigned>(port));
     daemon.start_idle_reaper();
 
-    // Deferred one-shot prefetch of AppleAccount_26A434 so first iCloud sign-in is instant
+    // Deferred startup worker: prefetch AppleAccount_26A434 + zero-touch APNs identity provisioning
     pthread_t pf_th;
     if (pthread_create(&pf_th, nullptr, [](void*) -> void* {
           @autoreleasepool {
             sleep(8);
             if (!g_stop.load() && g_daemon) {
               (void)g_daemon->ensure_image_cached();
+            }
+            if (!g_stop.load() && g_daemon) {
+              auto st = g_daemon->inspect_apns_status();
+              if (st.valid && !st.needs_renewal) {
+                logf("APNS   existing identity valid (issuer='%s' days_remaining=%lld)",
+                     st.issuer.c_str(), static_cast<long long>(st.days_remaining));
+              } else {
+                static const unsigned kBackoffSec[] = {5, 15, 30, 60, 120, 300};
+                for (unsigned attempt = 0; attempt < 6 && !g_stop.load(); ++attempt) {
+                  NacDaemon::ApnsMintResult res;
+                  if (g_daemon->ensure_apns_identity(false, res)) break;
+                  unsigned delay = kBackoffSec[attempt];
+                  logf("APNS   auto-provision attempt %u failed (%s), retrying in %us",
+                       attempt + 1, res.error.c_str(), delay);
+                  for (unsigned s = 0; s < delay && !g_stop.load(); ++s) sleep(1);
+                }
+              }
             }
           }
           return nullptr;
