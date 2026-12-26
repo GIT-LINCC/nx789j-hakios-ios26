@@ -49,6 +49,7 @@ extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 extern int redwood_battery_temperature(void) __attribute__((weak));
 extern bool redwood_battery_is_high_power_charging(void) __attribute__((weak));
 extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
+extern bool hakios_dada_cpu_gaming_active(void) __attribute__((weak));
 extern struct sysctl_oid sysctl__kern_redwood_battery_soc __attribute__((weak));
 extern struct sysctl_oid sysctl__kern_redwood_battery_charger_present __attribute__((weak));
 extern struct sysctl_oid sysctl__kern_redwood_battery_charging __attribute__((weak));
@@ -1193,6 +1194,26 @@ fan_loop_wait_ms_w58(bool panel_off, bool running, bool ramping,
 }
 /* ---- End pure Wave-58 boot-grace & dark-screen policy ---- */
 
+/* ---- Pure Wave-66 sustained-gaming fan anti-thrash floor (FP_ARITH=0) ---- */
+/*
+ * Prevents Smart Auto (auto_mode==2) from cold-stopping between warm 3D game loading screens /
+ * cutscenes (batt >= 34.0 C while gaming_active==true & !panel_off), eliminating spin-down/spin-up
+ * thrash and ensuring the fan is already pre-spooled ahead of Wave-66 thermal Tier 1 (41.8 C).
+ * Strictly inactive when screen is off, idle, Quiet mode (auto_mode!=2), or cool (<34.0 C).
+ */
+static inline int __attribute__((unused))
+fan_game_hold_duty_w66(int auto_mode, bool panel_off, bool gaming_active, int batt_dc, int base_duty)
+{
+	if (auto_mode != 2 || panel_off || !gaming_active) {
+		return base_duty;
+	}
+	if (batt_dc < 340 || batt_dc > 1200) {
+		return base_duty;
+	}
+	return (base_duty < 40) ? 40 : base_duty;
+}
+/* ---- End pure Wave-66 sustained-gaming fan anti-thrash floor ---- */
+
 /* ---- Driver state & SPMI safety helpers ---------------------------------------------------------- */
 
 struct fan_periph {
@@ -1955,6 +1976,12 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 
 			auto_duty = fan_adaptive_thermal_duty_w58(auto_mode, batt_ema, soc_ema,
 			    panel_off, fast_chg, telem.batt_health, &ba, &sa);
+			{
+				bool game_act = (hakios_dada_cpu_gaming_active != NULL) &&
+				    hakios_dada_cpu_gaming_active();
+				auto_duty = fan_game_hold_duty_w66(auto_mode, panel_off, game_act,
+				    batt_ema, auto_duty);
+			}
 			g_auto_batt_active = ba;
 			g_auto_soc_active = sa;
 			emergency_heat = (temp_dc >= 440) || (raw_soc_dc >= 860) ||

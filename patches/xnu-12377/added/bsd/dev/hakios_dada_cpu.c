@@ -580,6 +580,13 @@ static volatile int      g_dark_cap_en = 1;        /* v58-w49: 0=off, 1=dark-sta
 static volatile uint64_t g_stat_dark_caps;         /* v58-w49: dark-standby CPU clock cap clamp hits */
 static volatile int      g_gpu_therm_v78 = 1;      /* v78: 0=v68/v70 legacy, 1=SM8750-aligned GPU therm/bridge/DDR/tpress */
 static volatile int      g_gpu_feed_floor = 1;     /* v78: 0=w23e legacy, 1=GPU-sustained CPU submission-feed floor */
+static volatile int      g_therm_smooth_w66 = 1;   /* w66: 0=w30 3-tier legacy, 1=stock 6-tier smooth + 500ms slew */
+static volatile uint32_t g_stat_therm_tier_w66;    /* w66: active smooth chassis thermal tier (0..6) */
+static volatile uint32_t g_stat_slew_p0_khz_w66;   /* w66: active slewed Perf battery thermal cap kHz (0=unthrottled) */
+static volatile uint32_t g_stat_slew_p1_khz_w66;   /* w66: active slewed Prime battery thermal cap kHz (0=unthrottled) */
+static volatile uint32_t g_stat_slew_gpu_mhz_w66;  /* w66: active slewed GPU battery thermal cap MHz (0=unthrottled) */
+static volatile uint64_t g_stat_slew_steps_w66;    /* w66: total smooth +/-1 OPP thermal cap glide steps */
+static volatile uint64_t g_stat_dark_p2_caps_w66;  /* w66: dark-standby profile=2 efficiency cap hits */
 
 static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
 static inline bool dada_gpu_burst_sched_lease_allowed_w32(bool gov_running, bool panel_dark,
@@ -692,6 +699,22 @@ bool
 hakios_dada_cpu_gpu_therm_v78_enabled(void)
 {
 	return __atomic_load_n(&g_gpu_therm_v78, __ATOMIC_ACQUIRE) != 0;
+}
+
+bool hakios_dada_cpu_gaming_active(void);
+
+bool
+hakios_dada_cpu_gaming_active(void)
+{
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	if (!__atomic_load_n(&g_gov_running, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	if (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off()) {
+		return false;
+	}
+	return (__atomic_load_n(&g_cpu_profile, __ATOMIC_RELAXED) == 2) ||
+	    (__atomic_load_n(&g_stat_gpu_bridge, __ATOMIC_RELAXED) != 0u);
 }
 
 /* ---- Pure CPU profile & ceiling calculation (host-testable, FP_ARITH=0) ------------------------- */
@@ -5012,6 +5035,263 @@ dada_cpu_feed_eff_busy_w58(uint32_t domain, uint32_t eff_busy, uint32_t cur_khz,
 }
 /* ---- End pure v78 SM8750 GPU thermal envelope, sustained bridge, DDR & CPU feed floor ---- */
 
+/* ---- Pure Wave-66 stock-aligned 6-tier smooth thermal envelope, slew glider & dark profile-2 cap (host-testable, FP_ARITH=0) ---- */
+/*
+ * Root-cause evidence from Stock RedMagic 10 Pro thermal-engine.conf (SKIN_CPU_MONITOR 6 tiers +
+ * SKIN_GPU_MONITOR 4 tiers) vs legacy w30 3-tier battery guard:
+ *   1. Legacy w30 jumped abruptly L0->L1 (-24% GPU 1100->832 MHz in 1 tick), L1->L2 (-27% 832->607),
+ *      L2->L3 (-27% 607->443), causing visible FPS cliff drops & power-wall sawtooth in long games.
+ *   2. Wave-66 replaces those 3 cliffs with 6 stock-aligned smooth tiers (T1..T6, 1.5 C hysteresis,
+ *      fan/profile headroom, CPU-first pre-trim at T1 before trimming GPU) plus a 500 ms +/-1 OPP
+ *      thermal ceiling slew-rate glider (T6 emergency safety bypasses slew and cuts immediately).
+ *   3. Also applies Wave-49 dark-standby CPU efficiency cap to profile==2 after 500 ms screen-off
+ *      so forgetting Gaming mode overnight never burns 3.53/4.32 GHz on background wakeups.
+ */
+#define DADA_THERM_W66_MAX_TIER         6u
+#define DADA_THERM_W66_CONFIRM          2u      /* 2 consecutive 500 ms samples (1.0 s) for T1..T5 step-up */
+#define DADA_DARK_P2_SETTLE_TICKS_W66   25u     /* 500 ms dark-screen settle before capping profile==2 */
+
+struct dada_therm_smooth_state_w66 {
+	uint8_t  up_streak;
+	uint8_t  pending_tier;
+	uint32_t slew_p0_lvl;    /* 0 = unthrottled/inactive; else active slewed level + 1 */
+	uint32_t slew_p1_lvl;    /* 0 = unthrottled/inactive; else active slewed level + 1 */
+	uint32_t slew_gpu_idx;   /* 0 = unthrottled/inactive; else active slewed GPU idx */
+};
+
+static inline uint32_t
+dada_batt_therm_tier_w66(struct dada_therm_smooth_state_w66 *st, bool enabled, int profile,
+    int fan_duty, int32_t batt_dc, uint32_t uptime_s, uint32_t prev_tier)
+{
+	if (!enabled || batt_dc <= -2000 || batt_dc > 1000) {
+		if (st != NULL) {
+			st->up_streak = 0u;
+			st->pending_tier = 0u;
+		}
+		return 0u;
+	}
+	if (prev_tier > DADA_THERM_W66_MAX_TIER) {
+		prev_tier = DADA_THERM_W66_MAX_TIER;
+	}
+	int32_t up[6];
+	if (profile == 2 || fan_duty >= 80) {
+		up[0] = 418; up[1] = 430; up[2] = 440; up[3] = 448; up[4] = 454; up[5] = 460;
+	} else if (fan_duty >= 40) {
+		up[0] = 412; up[1] = 424; up[2] = 435; up[3] = 444; up[4] = 451; up[5] = 457;
+	} else {
+		up[0] = 405; up[1] = 418; up[2] = 430; up[3] = 440; up[4] = 448; up[5] = 455;
+	}
+
+	uint32_t target = prev_tier;
+	for (uint32_t t = DADA_THERM_W66_MAX_TIER; t >= 1u; t--) {
+		if (batt_dc >= up[t - 1u]) {
+			if (t > target) {
+				target = t;
+			}
+			break;
+		}
+	}
+	while (target > 0u) {
+		int32_t hyst = (target == DADA_THERM_W66_MAX_TIER) ? 20 : 15;
+		if (batt_dc <= up[target - 1u] - hyst) {
+			target--;
+		} else {
+			break;
+		}
+	}
+	/* During 45 s cold-boot window, do not trip mild T1/T2 pre-trim so warm USB boots stay snappy. */
+	if (uptime_s < DADA_BOOT_THERM_WINDOW_S_W25 && prev_tier == 0u && target <= 2u) {
+		target = 0u;
+	}
+	/* Emergency T6 commits immediately; T1..T5 step-up requires 2 consecutive 500 ms samples. */
+	if (target > prev_tier && target < DADA_THERM_W66_MAX_TIER && st != NULL) {
+		if (st->pending_tier == (uint8_t)target) {
+			if (st->up_streak < 255u) {
+				st->up_streak++;
+			}
+		} else {
+			st->pending_tier = (uint8_t)target;
+			st->up_streak = 1u;
+		}
+		if (st->up_streak < DADA_THERM_W66_CONFIRM) {
+			return prev_tier;
+		}
+		st->up_streak = 0u;
+		st->pending_tier = 0u;
+		return target;
+	}
+	if (st != NULL) {
+		st->up_streak = 0u;
+		st->pending_tier = 0u;
+	}
+	return target;
+}
+
+/* Map 7-level smooth tier (0..6) to iOS/legacy batt_lvl (0..3) for thermal_pressure & telemetry. */
+static inline uint32_t
+dada_batt_therm_ios_lvl_w66(uint32_t tier)
+{
+	if (tier >= 6u) {
+		return 3u;
+	}
+	if (tier >= 4u) {
+		return 2u;
+	}
+	if (tier >= 2u) {
+		return 1u;
+	}
+	return 0u;
+}
+
+/*
+ * Stock-aligned 6-tier CPU-first power-budget caps (thermal-engine.conf SKIN_CPU + SKIN_GPU):
+ *   - T1 trims excess high-V^2*f Prime/Perf turbo first while holding GPU >=960/1050 MHz (0 FPS cliff).
+ *   - T2..T5 glide smoothly across single-OPP GPU increments (900 -> 832 -> 734 -> 660/607 MHz)
+ *     and matched Oryon Perf/Prime OPPs so 3D game frame pacing stays flat.
+ *   - T6 preserves the exact hard safety redline (Perf 1.36G, Prime 1.48G, GPU 443 MHz).
+ */
+static inline void
+dada_batt_therm_caps_w66(uint32_t tier, int profile, int fan_duty, bool gpu_sustained,
+    struct dada_batt_therm_caps *out)
+{
+	bool high_headroom = (profile == 2 || fan_duty >= 80);
+	bool game_bias = high_headroom || (gpu_sustained && fan_duty >= 40);
+
+	out->perf_max_khz = 0u;
+	out->prime_max_khz = 0u;
+	out->gpu_max_idx = 0u;
+	out->touch_cap = 0u;
+	if (tier == 0u) {
+		return;
+	}
+	if (tier == 1u) {
+		out->perf_max_khz = high_headroom ? 2880000u : 2745600u;
+		out->prime_max_khz = high_headroom ? 3283200u : 3072000u;
+		out->gpu_max_idx = game_bias ? 13u : 12u; /* ~1050 / ~960 MHz: CPU-first trim preserves GPU */
+		out->touch_cap = 0u;
+	} else if (tier == 2u) {
+		out->perf_max_khz = high_headroom ? 2745600u : 2572800u;
+		out->prime_max_khz = high_headroom ? 3072000u : 2880000u;
+		out->gpu_max_idx = game_bias ? 11u : 10u; /* 900 MHz gaming/fan / 832 MHz passive */
+		out->touch_cap = 1u;
+	} else if (tier == 3u) {
+		out->perf_max_khz = high_headroom ? 2572800u : 2400000u;
+		out->prime_max_khz = high_headroom ? 2880000u : 2668800u;
+		out->gpu_max_idx = 10u; /* 832 MHz stock SKIN_GPU_MONITOR #1 sweet spot */
+		out->touch_cap = 1u;
+	} else if (tier == 4u) {
+		out->perf_max_khz = high_headroom ? 2400000u : 2227200u;
+		out->prime_max_khz = high_headroom ? 2668800u : 2476800u;
+		out->gpu_max_idx = 9u;  /* 734 MHz SVS_L1 sustained */
+		out->touch_cap = 2u;
+	} else if (tier == 5u) {
+		out->perf_max_khz = high_headroom ? 2227200u : 1996800u;
+		out->prime_max_khz = high_headroom ? 2476800u : 2246400u;
+		out->gpu_max_idx = high_headroom ? 8u : 7u; /* 660 / 607 MHz stock SKIN_GPU_MONITOR #2 */
+		out->touch_cap = 2u;
+	} else {
+		out->perf_max_khz = 1363200u;
+		out->prime_max_khz = 1478400u;
+		out->gpu_max_idx = 5u;  /* 443 MHz emergency cool-down */
+		out->touch_cap = 3u;
+	}
+}
+
+/*
+ * 500 ms +/-1 OPP thermal ceiling slew-rate glider (host-testable, FP_ARITH=0):
+ *   - State is encoded as 0 = inactive/unthrottled, or (level + 1) when active.
+ *   - Target == 0 or target >= unthrottled_max means "release to unthrottled".
+ *   - Emergency (T6): commits immediately without slew delay.
+ *   - Non-emergency: steps at most -1 OPP down or +1 OPP up per 500 ms call, eliminating
+ *     single-tick -25..-30% FPS drops and thermal sawtooth re-heating spikes.
+ *   - Returns effective slewed level (bounded by [min_lvl, unthrottled_max]), or unthrottled_max
+ *     when unthrottled. Sets *stepped = true whenever slew actively damped a multi-OPP jump.
+ */
+static inline uint32_t
+dada_therm_cap_slew_w66(uint32_t *state_p1, bool target_active, uint32_t target_lvl,
+    bool emergency, uint32_t min_lvl, uint32_t unthrottled_max, bool *stepped)
+{
+	if (stepped != NULL) {
+		*stepped = false;
+	}
+	if (unthrottled_max < min_lvl) {
+		unthrottled_max = min_lvl;
+	}
+	uint32_t goal = target_active ? target_lvl : unthrottled_max;
+	if (goal < min_lvl) {
+		goal = min_lvl;
+	}
+	if (goal > unthrottled_max) {
+		goal = unthrottled_max;
+	}
+	if (state_p1 == NULL) {
+		return goal;
+	}
+	uint32_t cur_enc = *state_p1;
+	if (cur_enc == 0u && goal >= unthrottled_max) {
+		return unthrottled_max;
+	}
+	uint32_t cur = (cur_enc == 0u) ? unthrottled_max : (cur_enc - 1u);
+	if (cur > unthrottled_max) {
+		cur = unthrottled_max;
+	}
+	if (cur < min_lvl) {
+		cur = min_lvl;
+	}
+	uint32_t next;
+	if (emergency) {
+		next = goal;
+	} else if (goal < cur) {
+		next = (cur > goal + 1u) ? (cur - 1u) : goal;
+		if (next != goal && stepped != NULL) {
+			*stepped = true;
+		}
+	} else if (goal > cur) {
+		next = (cur + 1u < goal) ? (cur + 1u) : goal;
+		if (next != goal && stepped != NULL) {
+			*stepped = true;
+		}
+	} else {
+		next = cur;
+	}
+	if (next >= unthrottled_max && goal >= unthrottled_max) {
+		*state_p1 = 0u;
+		return unthrottled_max;
+	}
+	*state_p1 = next + 1u;
+	return next;
+}
+
+/*
+ * Wave-66 dark-standby efficiency cap extension for profile==2 (wraps dada_cpu_dark_cap_lvl_w49):
+ *   - For profile != 2: 100% identical to Wave-49.
+ *   - For profile == 2 (Gaming): once panel_dark persists >=500 ms (25 ticks), enforces the same
+ *     1.79 / 1.96 GHz dark efficiency cap so leaving Gaming mode on overnight never wastes power.
+ */
+static inline uint32_t
+dada_cpu_dark_cap_lvl_w66(bool enabled, int eff_mode, int profile, uint32_t domain, bool panel_dark,
+    uint32_t dark_ticks, uint32_t cur_cap, uint32_t levels, const uint32_t *khz, bool *p2_clamped)
+{
+	if (p2_clamped != NULL) {
+		*p2_clamped = false;
+	}
+	if (profile != 2) {
+		return dada_cpu_dark_cap_lvl_w49(enabled, eff_mode, profile, domain, panel_dark,
+		    cur_cap, levels, khz);
+	}
+	if (!enabled || !panel_dark || eff_mode <= 0 || dark_ticks < DADA_DARK_P2_SETTLE_TICKS_W66 ||
+	    domain > 1u || khz == NULL || levels == 0u) {
+		return cur_cap;
+	}
+	uint32_t capped = dada_cpu_dark_cap_lvl_w49(enabled, eff_mode, 1, domain, panel_dark,
+	    cur_cap, levels, khz);
+	if (capped < cur_cap && p2_clamped != NULL) {
+		*p2_clamped = true;
+	}
+	return capped;
+}
+/* ---- End pure Wave-66 stock-aligned 6-tier smooth thermal envelope, slew glider & dark profile-2 cap ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -5068,6 +5348,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t ddr_acv_dark = 1, ddr_quiet = 0, gov_log = 0;
 	uint32_t dark_ticks = 0, dark_gpu_idle_ticks = 0, bright_gpu_idle_ticks = 0, cur_ddr_ib = 0, batt_therm_lvl = 0;
 	struct dada_batt_therm_state_w30 batt_therm_st = { 0, 0 };
+	struct dada_therm_smooth_state_w66 therm_w66_st = { 0, 0, 0u, 0u, 0u };
+	uint32_t therm_tier_w66 = 0u;
+	bool therm_slew_tick_w66 = false;
 	uint32_t wake_grace_ticks = 0u, gov_log_emits = 0u;
 	int32_t last_log_temp = INT32_MIN, last_log_gpu_temp = INT32_MIN;
 	bool last_log_dark = false, last_log_acv = false;
@@ -5417,7 +5700,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				    g_cpu_profile, fan_duty_now, gpu_temp, temp,
 				    hot, cool, too_hot, any_too_hot_eff, gpu_cap, GPU_LOW, gpu_high);
 				/* Battery / chassis closed-loop thermal state (sampled every 500 ms bright / every deep tick) */
+				therm_slew_tick_w66 = false;
 				if (ticks % 25 == 0 || sleep_ms >= 1000u) {
+					therm_slew_tick_w66 = true;
 					int32_t cap_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -273;
 					struct hakios_battmgr_telem btelem;
 					bzero(&btelem, sizeof(btelem));
@@ -5433,11 +5718,38 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 						absolutetime_to_nanoseconds(now - gov_t0, &up_ns);
 						therm_uptime_s = (uint32_t)MIN(up_ns / NSEC_PER_SEC, 0xffffffffull);
 					}
-					uint32_t next_blvl = nx789j
-					    ? dada_batt_therm_next_level_w30(&batt_therm_st, g_batt_therm_en != 0,
-					          g_cpu_profile, fan_duty_now, batt_dc, therm_uptime_s, batt_therm_lvl)
-					    : dada_batt_therm_next_level_v56(g_batt_therm_en != 0,
-					          g_cpu_profile, fan_duty_now, batt_dc, batt_therm_lvl);
+					bool use_w66 = nx789j && (__atomic_load_n(&g_therm_smooth_w66, __ATOMIC_ACQUIRE) != 0);
+					uint32_t next_blvl;
+					if (use_w66) {
+						uint32_t next_tier = dada_batt_therm_tier_w66(&therm_w66_st,
+						    g_batt_therm_en != 0, g_cpu_profile, fan_duty_now,
+						    batt_dc, therm_uptime_s, therm_tier_w66);
+						if (next_tier != therm_tier_w66) {
+							say("the governor: w66 smooth_therm T%u -> T%u (batt=%d.%d C iOS_cap=%d C profile=%d fan=%d%% gbr=%u)\n",
+							    therm_tier_w66, next_tier, batt_dc / 10,
+							    (batt_dc < 0 ? -batt_dc : batt_dc) % 10, cap_c,
+							    g_cpu_profile, fan_duty_now, gpu_sustained ? 1u : 0u);
+							therm_tier_w66 = next_tier;
+						}
+						__atomic_store_n(&g_stat_therm_tier_w66, therm_tier_w66, __ATOMIC_RELEASE);
+						next_blvl = dada_batt_therm_ios_lvl_w66(therm_tier_w66);
+					} else {
+						therm_tier_w66 = 0u;
+						therm_w66_st.up_streak = 0u;
+						therm_w66_st.pending_tier = 0u;
+						therm_w66_st.slew_p0_lvl = 0u;
+						therm_w66_st.slew_p1_lvl = 0u;
+						therm_w66_st.slew_gpu_idx = 0u;
+						__atomic_store_n(&g_stat_therm_tier_w66, 0u, __ATOMIC_RELEASE);
+						__atomic_store_n(&g_stat_slew_p0_khz_w66, 0u, __ATOMIC_RELEASE);
+						__atomic_store_n(&g_stat_slew_p1_khz_w66, 0u, __ATOMIC_RELEASE);
+						__atomic_store_n(&g_stat_slew_gpu_mhz_w66, 0u, __ATOMIC_RELEASE);
+						next_blvl = nx789j
+						    ? dada_batt_therm_next_level_w30(&batt_therm_st, g_batt_therm_en != 0,
+						          g_cpu_profile, fan_duty_now, batt_dc, therm_uptime_s, batt_therm_lvl)
+						    : dada_batt_therm_next_level_v56(g_batt_therm_en != 0,
+						          g_cpu_profile, fan_duty_now, batt_dc, batt_therm_lvl);
+					}
 					if (next_blvl != batt_therm_lvl) {
 						say("the governor: batt_therm L%u -> L%u (batt=%d.%d C iOS_cap=%d C profile=%d fan=%d%%)\n",
 						    batt_therm_lvl, next_blvl, batt_dc / 10,
@@ -5491,7 +5803,64 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			gpu_busy_sum += gpu_busy;
 		}
 		struct dada_batt_therm_caps bcaps;
-		if (nx789j) {
+		bool use_w66_caps = nx789j && (__atomic_load_n(&g_therm_smooth_w66, __ATOMIC_ACQUIRE) != 0);
+		if (use_w66_caps) {
+			dada_batt_therm_caps_w66(g_batt_therm_en != 0 ? therm_tier_w66 : 0u,
+			    g_cpu_profile, fan_duty_now, gpu_sustained, &bcaps);
+			if (therm_slew_tick_w66) {
+				bool emerg_w66 = (g_batt_therm_en != 0 && therm_tier_w66 >= DADA_THERM_W66_MAX_TIER);
+				if (domains > 0u) {
+					bool stp = false;
+					bool act = (bcaps.perf_max_khz != 0u);
+					uint32_t t_lvl = act ? dada_cpu_level_for_max_khz(dom[0].khz, dom[0].levels,
+					    dom[0].top_sustained, bcaps.perf_max_khz) : dom[0].top_sustained;
+					uint32_t sl = dada_therm_cap_slew_w66(&therm_w66_st.slew_p0_lvl, act, t_lvl,
+					    emerg_w66, 0u, dom[0].top_sustained, &stp);
+					if (stp) {
+						__atomic_add_fetch(&g_stat_slew_steps_w66, 1ull, __ATOMIC_RELAXED);
+					}
+					__atomic_store_n(&g_stat_slew_p0_khz_w66,
+					    therm_w66_st.slew_p0_lvl != 0u ? dom[0].khz[sl] : 0u, __ATOMIC_RELEASE);
+				}
+				if (domains > 1u) {
+					bool stp = false;
+					bool act = (bcaps.prime_max_khz != 0u);
+					uint32_t t_lvl = act ? dada_cpu_level_for_max_khz(dom[1].khz, dom[1].levels,
+					    dom[1].top_sustained, bcaps.prime_max_khz) : dom[1].top_sustained;
+					uint32_t sl = dada_therm_cap_slew_w66(&therm_w66_st.slew_p1_lvl, act, t_lvl,
+					    emerg_w66, 0u, dom[1].top_sustained, &stp);
+					if (stp) {
+						__atomic_add_fetch(&g_stat_slew_steps_w66, 1ull, __ATOMIC_RELAXED);
+					}
+					__atomic_store_n(&g_stat_slew_p1_khz_w66,
+					    therm_w66_st.slew_p1_lvl != 0u ? dom[1].khz[sl] : 0u, __ATOMIC_RELEASE);
+				}
+				{
+					bool stp = false;
+					bool act = (bcaps.gpu_max_idx != 0u);
+					uint32_t sl = dada_therm_cap_slew_w66(&therm_w66_st.slew_gpu_idx, act,
+					    bcaps.gpu_max_idx, emerg_w66, gpu_low, gpu_high, &stp);
+					if (stp) {
+						__atomic_add_fetch(&g_stat_slew_steps_w66, 1ull, __ATOMIC_RELAXED);
+					}
+					__atomic_store_n(&g_stat_slew_gpu_mhz_w66,
+					    (therm_w66_st.slew_gpu_idx != 0u && sl < gpu_speeds) ? gpu_mhz[sl] : 0u,
+					    __ATOMIC_RELEASE);
+				}
+			}
+			if (domains > 0u && therm_w66_st.slew_p0_lvl != 0u) {
+				uint32_t sl0 = MIN(therm_w66_st.slew_p0_lvl - 1u, dom[0].top_sustained);
+				bcaps.perf_max_khz = dom[0].khz[sl0];
+			}
+			if (domains > 1u && therm_w66_st.slew_p1_lvl != 0u) {
+				uint32_t sl1 = MIN(therm_w66_st.slew_p1_lvl - 1u, dom[1].top_sustained);
+				bcaps.prime_max_khz = dom[1].khz[sl1];
+			}
+			if (therm_w66_st.slew_gpu_idx != 0u) {
+				uint32_t slg = MIN(therm_w66_st.slew_gpu_idx - 1u, gpu_high);
+				bcaps.gpu_max_idx = MAX(slg, gpu_low);
+			}
+		} else if (nx789j) {
 			dada_batt_therm_caps_w30(g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
 			    g_cpu_profile, fan_duty_now, &bcaps);
 		} else {
@@ -5609,8 +5978,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				}
 			}
 			uint32_t pre_dark_cap = eff_cap[d];
-			eff_cap[d] = dada_cpu_dark_cap_lvl_w49(g_dark_cap_en != 0, eff_mode, g_cpu_profile, d,
-			    panel_dark, eff_cap[d], dom[d].levels, dom[d].khz);
+			bool p2_dark_clamped = false;
+			eff_cap[d] = dada_cpu_dark_cap_lvl_w66(g_dark_cap_en != 0, eff_mode, g_cpu_profile, d,
+			    panel_dark, dark_ticks, eff_cap[d], dom[d].levels, dom[d].khz, &p2_dark_clamped);
+			if (p2_dark_clamped) {
+				__atomic_add_fetch(&g_stat_dark_p2_caps_w66, 1ull, __ATOMIC_RELAXED);
+			}
 			uint32_t eff_busy = dada_cpu_eff_busy_v56(eff_mode, g_cpu_profile, d,
 			    busy[d], busy_sum[d], panel_dark, touch_stage);
 			if (!short_sample) {
@@ -6542,6 +6915,93 @@ sysctl_nx789j_gpu_feed_floor(__unused struct sysctl_oid *oidp, __unused void *ar
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_feed_floor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_gpu_feed_floor, "I",
     "NX789J v78 GPU-sustained CPU submission-feed floor (0=w23e legacy, 1=on)");
+
+static int
+sysctl_nx789j_therm_smooth(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = __atomic_load_n(&g_therm_smooth_w66, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&g_therm_smooth_w66, val, __ATOMIC_RELEASE);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_therm_smooth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_therm_smooth, "I",
+    "NX789J Wave-66 stock-aligned 6-tier smooth thermal envelope & 500ms cap slew glider (0=w30 legacy, 1=on)");
+
+static int
+sysctl_nx789j_bg_prime_iso(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	extern int hakios_bg_prime_iso_get(void) __attribute__((weak));
+	extern void hakios_bg_prime_iso_set(int mode) __attribute__((weak));
+	int val = (hakios_bg_prime_iso_get != NULL) ? hakios_bg_prime_iso_get() : 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	if (hakios_bg_prime_iso_set == NULL) {
+		return ENXIO;
+	}
+	hakios_bg_prime_iso_set(val);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_bg_prime_iso, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_bg_prime_iso, "I",
+    "NX789J Wave-66 strict background-thread (pri<=20) Prime core isolation (0=off, 1=on)");
+
+static int
+sysctl_nx789j_therm_w66_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	extern int hakios_bg_prime_iso_get(void) __attribute__((weak));
+	extern void hakios_bg_sched_stats_w66(uint64_t *bg_prime_blk) __attribute__((weak));
+	char buf[384];
+	int fan_now = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
+	int bg_iso = (hakios_bg_prime_iso_get != NULL) ? hakios_bg_prime_iso_get() : 0;
+	uint64_t bg_pblk = 0ull;
+	if (hakios_bg_sched_stats_w66 != NULL) {
+		hakios_bg_sched_stats_w66(&bg_pblk);
+	}
+	int len = snprintf(buf, sizeof(buf),
+	    "smooth=%d tier=%u/6 blvl=%u batt_dc=%d soc_dc=%d gpu_dc=%d fan=%d prof=%d gbr=%u "
+	    "slew_p0=%u slew_p1=%u slew_g=%u slew_steps=%llu dark_p2=%llu bg_iso=%d bg_pblk=%llu",
+	    __atomic_load_n(&g_therm_smooth_w66, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_stat_therm_tier_w66, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_batt_therm_lvl, __ATOMIC_RELAXED),
+	    (int)g_batt_temp_dc, (int)g_soc_temp_dc, (int)g_gpu_temp_dc, fan_now,
+	    g_cpu_profile, g_stat_gpu_bridge,
+	    __atomic_load_n(&g_stat_slew_p0_khz_w66, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_stat_slew_p1_khz_w66, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_stat_slew_gpu_mhz_w66, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_stat_slew_steps_w66, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_stat_dark_p2_caps_w66, __ATOMIC_RELAXED),
+	    bg_iso, (unsigned long long)bg_pblk);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_therm_w66_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_therm_w66_stats, "A",
+    "NX789J Wave-66 smooth 6-tier gaming thermal & background Prime isolation telemetry");
 
 /*
  * Wave-25 kern.redwood.thermal* compatibility sysctls for SM8750 (replaces SM7325 redwood_thermal.c):
