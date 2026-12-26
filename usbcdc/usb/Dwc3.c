@@ -50,6 +50,7 @@
  * keeping full 32 KiB Bulk-OUT RX and full 32 KiB SuperSpeed Bulk-IN throughput. */
 #define DATA_IN_HS_BYTES 4096u
 #define DWC3_DATA_ERR_STREAK_MAX 4u
+#define DWC3_COM6_ERR_STREAK_MAX 8u
 #define NCM_NOTIFY_OFFSET 0x20000u
 #define NCM_OUT_OFFSET    0x24000u
 #define NCM_IN_OFFSET     0x28000u
@@ -124,6 +125,8 @@ struct dwc3 {
     uint8_t mtp_if_string[16], mtp_ms_os_string[USB_MTP_MS_OS_STR_BYTES];
     /* Keep Port 1 telemetry & fault-backoff counters at tail so COM6/EP0/NCM/MTP offsets stay invariant. */
     uint8_t data_rx_err_streak, data_tx_err_streak;
+    uint8_t com6_rx_err_streak, com6_tx_err_streak;
+    uint32_t bus_resets, ep0_activity, com6_errors;
     uint64_t data_rx_bytes, data_tx_bytes, data_tx_chunks, data_tx_zlp;
     uint64_t data_tx_errors, data_rx_errors, data_rx_overflow;
 };
@@ -875,6 +878,7 @@ static int setup_request(struct dwc3 *d)
     }
     trace(d, DWC3_TRACE_SETUP, ((uint32_t)s[0] << 24) | ((uint32_t)s[1] << 16) | value,
           ((uint32_t)index << 16) | length);
+    d->ep0_activity++;
     d->control_three_stage = length != 0;
     d->control_length = 0;
     d->control_out_op = CTRL_OUT_LINE_CODING;
@@ -1134,13 +1138,25 @@ static int control_not_ready(struct dwc3 *d, unsigned ep, unsigned status)
             return stall(d);
         return 0;
     case CTRL_STATUS_IN_WAIT:
-        if (ep != 1 || status != DEPEVT_STATUS_CONTROL_STATUS) return 0;
-        d->control_state = CTRL_STATUS_IN_ACTIVE;
-        return transfer(d, 1, status_type, 0);
+        if (ep == 1 && status == DEPEVT_STATUS_CONTROL_STATUS) {
+            d->control_state = CTRL_STATUS_IN_ACTIVE;
+            return transfer(d, 1, status_type, 0);
+        }
+        if (status == DEPEVT_STATUS_CONTROL_DATA) {
+            d->com6_errors++;
+            return stall(d);
+        }
+        return 0;
     case CTRL_STATUS_OUT_WAIT:
-        if (ep != 0 || status != DEPEVT_STATUS_CONTROL_STATUS) return 0;
-        d->control_state = CTRL_STATUS_OUT_ACTIVE;
-        return transfer(d, 0, status_type, 0);
+        if (ep == 0 && status == DEPEVT_STATUS_CONTROL_STATUS) {
+            d->control_state = CTRL_STATUS_OUT_ACTIVE;
+            return transfer(d, 0, status_type, 0);
+        }
+        if (status == DEPEVT_STATUS_CONTROL_DATA) {
+            d->com6_errors++;
+            return stall(d);
+        }
+        return 0;
     default: return 0;
     }
 }
@@ -1207,8 +1223,16 @@ static int pump(struct dwc3 *d)
 {
     uint32_t n;
     if (!d->configured) return 0;
-    /* Port 0 (Console + SXNU1): unchanged behavior, 8B linear ring copy */
-    if (!d->active[EP_OUT] && transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
+    /* Port 0 (Console + SXNU1): unchanged behavior, 8B linear ring copy; bound transient STARTTRANSFER
+     * failures so a cable-bounce or bus-reset race never immediately poisons d->failed. */
+    if (!d->active[EP_OUT]) {
+        if (transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) {
+            d->com6_errors++;
+            if (++d->com6_rx_err_streak >= DWC3_COM6_ERR_STREAK_MAX) return -4;
+        } else {
+            d->com6_rx_err_streak = 0u;
+        }
+    }
     if (d->dtr && !d->active[EP_IN]) {
         n = d->tx_used < EP_BUFFER_BYTES ? d->tx_used : EP_BUFFER_BYTES;
         if (n || d->zlp_pending) {
@@ -1219,8 +1243,13 @@ static int pump(struct dwc3 *d)
                 copy(dst, d->tx + d->tx_tail, first);
                 if (n > first) copy(dst + first, d->tx, n - first);
             }
-            if (transfer(d, EP_IN, DWC3_TRBCTL_NORMAL, n)) return -4;
-            d->in_length = n;
+            if (transfer(d, EP_IN, DWC3_TRBCTL_NORMAL, n)) {
+                d->com6_errors++;
+                if (++d->com6_tx_err_streak >= DWC3_COM6_ERR_STREAK_MAX) return -4;
+            } else {
+                d->com6_tx_err_streak = 0u;
+                d->in_length = n;
+            }
         }
     }
     /* Port 1 (High-Speed Data): arm 32 KiB bulk-OUT only when >= 32 KiB ring space free (HW NAK flow control!).
@@ -1331,10 +1360,16 @@ static int device_event(struct dwc3 *d, unsigned event)
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN ||
         event == DWC3_DEVT_ERRTICERR || event == DWC3_DEVT_EVNTOVERFLOW) {
         uint8_t was_configured = d->configured;
+        if (event == DWC3_DEVT_USBRST) {
+            d->bus_resets++;
+            d->ep0_activity++;
+        }
         d->configured = d->dtr = d->data_dtr = d->zlp_pending = d->data_zlp_pending = 0;
         d->super_speed = 0u;
         d->in_length = 0;
         d->data_in_length = 0;
+        d->com6_rx_err_streak = 0u;
+        d->com6_tx_err_streak = 0u;
         rx_reset(d);
         data_rings_reset(d);
         ncm_state_reset(d);
@@ -1375,6 +1410,7 @@ static int device_event(struct dwc3 *d, unsigned event)
     }
     if (event == DWC3_DEVT_CONNECTDONE) {
         unsigned ep0_mps;
+        d->ep0_activity++;
         speed = rd(d, DWC3_DSTS) & DWC3_DSTS_CONNECTSPD;
         if ((speed == DWC3_DSTS_SUPERSPEED || speed == DWC3_DSTS_SUPERSPEED_PLUS) &&
             d->ss_capable) {
@@ -1397,7 +1433,10 @@ static int device_event(struct dwc3 *d, unsigned event)
             d->device_descriptor[3] = 0x02u;
             d->device_descriptor[7] = 64u;
         } else {
-            return -6;
+            /* Transient cable-bounce DSTS speed: never poison d->failed; wait for next bus reset. */
+            d->com6_errors++;
+            d->control_state = CTRL_SETUP;
+            return 0;
         }
         if (configure_ep(d, 0, DWC3_DEPCMD_TYPE_CONTROL, ep0_mps, 1) ||
             configure_ep(d, 1, DWC3_DEPCMD_TYPE_CONTROL, ep0_mps, 1) ||
@@ -1486,11 +1525,23 @@ static int handle_event(struct dwc3 *d, uint32_t event)
                 if (d->data_rx_err_streak < DWC3_DATA_ERR_STREAK_MAX) d->data_rx_err_streak++;
                 return 0;
             }
-            return -8;
+            if (ep < 2u) {
+                d->com6_errors++;
+                return stall(d);
+            }
+            if (ep == EP_IN) {
+                d->in_length = 0u;
+                d->zlp_pending = 0u;
+            }
+            d->com6_errors++;
+            return 0;
         }
         if (ep < 2 && DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) == DWC3_TRBSTS_SETUP_PENDING)
             return stall(d);
-        if (ep < 2) return control_complete(d, ep, residual);
+        if (ep < 2) {
+            d->ep0_activity++;
+            return control_complete(d, ep, residual);
+        }
         if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) {
             if (ep == EP_MTP_IN) { d->mtp_in_length = 0u; d->mtp_drops++; return 0; }
             if (ep == EP_MTP_INTR) { d->mtp_intr_len = 0u; d->mtp_drops++; return 0; }
@@ -1510,17 +1561,29 @@ static int handle_event(struct dwc3 *d, uint32_t event)
                 if (d->data_rx_err_streak < DWC3_DATA_ERR_STREAK_MAX) d->data_rx_err_streak++;
                 return 0;
             }
-            return -8;
+            if (ep == EP_IN) {
+                d->in_length = 0u;
+                d->zlp_pending = 0u;
+            }
+            d->com6_errors++;
+            return 0;
         }
         if (ep == EP_OUT) {
-            if (residual > EP_BUFFER_BYTES) return -8;
+            if (residual > EP_BUFFER_BYTES) { d->com6_errors++; return 0; }
+            d->com6_rx_err_streak = 0u;
             uint32_t got = EP_BUFFER_BYTES - residual;
             if (got) {
                 sync(d, buffer(d, EP_OUT), (got + 63u) & ~63u, DWC3_FROM_DEVICE);
                 rx_push(d, buffer(d, EP_OUT), got);
             }
         } else if (ep == EP_IN) {
-            if (residual > d->in_length) return -8;
+            if (residual > d->in_length) {
+                d->in_length = 0u;
+                d->zlp_pending = 0u;
+                d->com6_errors++;
+                return 0;
+            }
+            d->com6_tx_err_streak = 0u;
             uint32_t sent = d->in_length - residual;
             if (sent > d->tx_used) sent = d->tx_used;
             d->tx_tail = (d->tx_tail + sent) % TX_BYTES;
@@ -2530,4 +2593,24 @@ int dwc3_set_superspeed_mode(struct dwc3 *d, int enable)
         return dwc3_start(d);
     }
     return 0;
+}
+
+int dwc3_configured(const struct dwc3 *d)
+{
+    return d && d->initialized && d->running && !d->failed && d->configured;
+}
+
+uint32_t dwc3_bus_resets(const struct dwc3 *d)
+{
+    return (d && d->initialized) ? d->bus_resets : 0u;
+}
+
+uint32_t dwc3_ep0_activity(const struct dwc3 *d)
+{
+    return (d && d->initialized) ? d->ep0_activity : 0u;
+}
+
+uint32_t dwc3_com6_errors(const struct dwc3 *d)
+{
+    return (d && d->initialized) ? d->com6_errors : 0u;
 }

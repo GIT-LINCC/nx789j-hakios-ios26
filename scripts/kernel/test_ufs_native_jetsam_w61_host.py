@@ -421,8 +421,8 @@ def gate4_jetsam_v53_anti_respring() -> None:
     v4 = plistlib.loads(out)["Version4"]
 
     app_g = v4["App"]["Override"]["Global"]
-    assert app_g["ActiveSoftMemoryLimit"] == 3840
-    assert app_g["ActiveHardMemoryLimit"] == 4608  # never unlimited -1 on 7.75 GiB RAM
+    assert app_g["ActiveSoftMemoryLimit"] == 5120
+    assert app_g["ActiveHardMemoryLimit"] == 5632  # never unlimited -1 on 7.75 GiB RAM (Wave-68 GPU-ledger budget)
     assert app_g["InactiveSoftMemoryLimit"] == 256  # stops background hogs (Alipay 905 MiB)
 
     dm = v4["Daemon"]["Override"]

@@ -2614,7 +2614,8 @@ for xname in (
 ):
     assert v53["XPCService"]["Override"][xname]["ActiveSoftMemoryLimit"] == 32
     assert v53["XPCService"]["Override"][xname]["InactiveHardMemoryLimit"] == 24
-assert v53["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
+assert v53["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 5120
+assert v53["App"]["Override"]["Global"]["ActiveHardMemoryLimit"] == 5632
 btd = plistlib.loads(Path(sys.argv[2]).read_bytes())
 assert btd["RunAtLoad"] is False and btd["ThrottleInterval"] == 60
 cam_pl = plistlib.loads(Path(sys.argv[3]).read_bytes())

@@ -284,16 +284,32 @@ static TUNABLE_WRITEABLE(uint32_t, gGPUMemGuard, "gpu_mem_guard", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
 
 /* ---- Pure Wave-67 GPU memory ledger & anti-respring OOM guard helpers (host-testable, FP_ARITH=0) ---- */
-#define REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67     1024ull
+#define REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67     1536ull
 #define REDWOOD_GPU_MEM_FLOOR_MB_W67            448ull
 #define REDWOOD_GPU_MEM_POST_FLOOR_MB_W67       384ull
 #define REDWOOD_GPU_MEM_MAX_WIRED_PCT_W67       68u
 #define REDWOOD_GPU_MEM_RECLAIM_COOLDOWN_MS_W67 250u
+#define REDWOOD_GPU_KEPT_COMP_BYTES_W68         (64ull << 20)
+#define REDWOOD_GPU_KEPT_CLIENT_BYTES_W68       (32ull << 20)
 
 static inline uint64_t
 redwood_gpu_pages_to_mb_w67(uint64_t pages, uint64_t page_size_bytes)
 {
 	return (pages * page_size_bytes) >> 20;
+}
+
+static inline uint64_t
+redwood_gpu_kept_cap_bytes_w68(uint32_t guard_en, bool is_compositor, uint64_t avail_mb,
+    uint64_t soft_reclaim_mb, uint64_t legacy_cap_bytes)
+{
+	if (guard_en == 0u) {
+		return legacy_cap_bytes;
+	}
+	if (avail_mb < soft_reclaim_mb) {
+		return 0ull;
+	}
+	uint64_t cap = is_compositor ? REDWOOD_GPU_KEPT_COMP_BYTES_W68 : REDWOOD_GPU_KEPT_CLIENT_BYTES_W68;
+	return cap < legacy_cap_bytes ? cap : legacy_cap_bytes;
 }
 
 static inline bool
@@ -2785,13 +2801,11 @@ RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64
 	}
 	struct gpu_kept * place = NULL;
 
-	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
+	uint64_t availMb = redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE);
+	uint64_t keptCap = redwood_gpu_kept_cap_bytes_w68(__atomic_load_n(&gGPUMemGuard, __ATOMIC_RELAXED),
+	    !fYields, availMb, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67, GPU_KEPT_BYTES);
+	if (gGPUKeep == 0 || keptCap == 0ull || size < GPU_KEEP_FROM || size > keptCap / 2 || memory == NULL ||
 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
-		return false;
-	}
-	if (redwood_gpu_mem_should_reclaim_w67(__atomic_load_n(&gGPUMemGuard, __ATOMIC_RELAXED),
-	    redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE),
-	    REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67)) {
 		return false;
 	}
 	for (;;) {
@@ -2805,8 +2819,11 @@ RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64
 				oldest = &fKept[i];
 			}
 		}
-		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
+		if (place != NULL && fKeptBytes + size <= keptCap) {
 			break;
+		}
+		if (oldest == NULL) {
+			return false;
 		}
 		dropKept(oldest, batch);
 	}
@@ -2931,7 +2948,7 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 		if (lastNs == 0 || nowNs - lastNs >= (uint64_t) REDWOOD_GPU_MEM_RECLAIM_COOLDOWN_MS_W67 * NSEC_PER_MSEC) {
 			if (__atomic_compare_exchange_n(&gGPUPressureReclaimNs, &lastNs, nowNs, false,
 			    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-				uint64_t goal = size < (64ull << 20) ? (64ull << 20) : size;
+				uint64_t goal = size < (256ull << 20) ? (256ull << 20) : size;
 				uint64_t freed = reclaimMemory(goal);
 				if (freed != 0) {
 					__atomic_fetch_add(&gGPUMemStatW67.reclaim_cnt, 1ull, __ATOMIC_RELAXED);

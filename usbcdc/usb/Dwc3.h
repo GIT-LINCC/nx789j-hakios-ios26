@@ -218,4 +218,10 @@ int dwc3_superspeed_capable(const struct dwc3 *dev);
 int dwc3_superspeed_active(const struct dwc3 *dev);
 uint32_t dwc3_link_speed_mbps(const struct dwc3 *dev);
 int dwc3_set_superspeed_mode(struct dwc3 *dev, int enable);
+
+/* Wave-68 self-healing link health & enumeration progress telemetry (read-only). */
+int dwc3_configured(const struct dwc3 *dev);
+uint32_t dwc3_bus_resets(const struct dwc3 *dev);
+uint32_t dwc3_ep0_activity(const struct dwc3 *dev);
+uint32_t dwc3_com6_errors(const struct dwc3 *dev);
 #endif

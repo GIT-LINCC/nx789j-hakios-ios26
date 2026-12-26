@@ -462,7 +462,7 @@ index ffe7ce0..69dad69 100644
  	}
  #endif /* DEVFS */
  
-@@ -1109,11 +1131,519 @@ bsdinit_task(void)
+@@ -1109,11 +1131,720 @@ bsdinit_task(void)
  	lock_trace = 1;
  }
  
@@ -483,6 +483,9 @@ index ffe7ce0..69dad69 100644
 +static unsigned int qcom_usb_reboot_state;
 +static volatile uint32_t qcom_usb_irq_spurious_streak;
 +static volatile uint32_t qcom_usb_irq_storm_disabled;
++static volatile uint32_t qcom_usb_cable_online;
++static volatile uint32_t qcom_usb_cable_epoch;
++static volatile uint32_t qcom_usb_manual_recover_req;
 +
 +#define QCOM_USB_SM8750_DWC3_INTID      165u
 +#define QCOM_USB_IRQ_IDLE_POLL_US       500000u
@@ -619,11 +622,146 @@ index ffe7ce0..69dad69 100644
 +}
 +/* ---- End pure v26 USB worker dark IRQ fallback & coalescing leeway ---- */
 +
++/* ---- Pure Wave-68 USB self-healing & enumeration stall watchdog (host-testable, FP_ARITH=0) ---- */
++#define QCOM_USB_W68_STALL_TIMEOUT_MS       4000u
++#define QCOM_USB_W68_RECOVER_COOLDOWN_MS    4000u
++#define QCOM_USB_W68_MAX_RECOVER_PER_PLUG   2u
++#define QCOM_USB_W68_MAX_IOFAIL_STREAK      8u
++#define QCOM_USB_W68_DISCONNECT_HOLD_MS     120u
++#define QCOM_USB_W68_ENUM_BOOST_MS          500u
++
++struct qcom_usb_stall_wd_w68 {
++	uint32_t last_cable_epoch;
++	uint32_t last_bus_resets;
++	uint32_t last_ep0_activity;
++	uint32_t stall_ms;
++	uint32_t cooldown_ms;
++	uint32_t recover_this_plug;
++	uint32_t iofail_streak;
++	bool     saw_bus_activity;
++	bool     initialized;
++};
++
++static inline uint32_t
++qcom_usb_stall_wd_step_w68(struct qcom_usb_stall_wd_w68 *wd,
++    uint32_t phase, bool suspended, bool configured, bool cable_online,
++    uint32_t cable_epoch, uint32_t bus_resets, uint32_t ep0_activity,
++    bool manual_req, uint32_t elapsed_ms)
++{
++	if (wd == NULL) {
++		return QCOM_USB_RECOVER_REASON_NONE;
++	}
++	if (!wd->initialized) {
++		wd->last_cable_epoch = cable_epoch;
++		wd->last_bus_resets = bus_resets;
++		wd->last_ep0_activity = ep0_activity;
++		wd->initialized = true;
++	}
++	if (wd->cooldown_ms > 0u) {
++		wd->cooldown_ms = (elapsed_ms >= wd->cooldown_ms) ? 0u : (wd->cooldown_ms - elapsed_ms);
++	}
++	if (suspended) {
++		wd->stall_ms = 0u;
++		wd->saw_bus_activity = false;
++		wd->last_bus_resets = bus_resets;
++		wd->last_ep0_activity = ep0_activity;
++		return QCOM_USB_RECOVER_REASON_NONE;
++	}
++	if (cable_epoch != wd->last_cable_epoch) {
++		wd->last_cable_epoch = cable_epoch;
++		wd->stall_ms = 0u;
++		wd->recover_this_plug = 0u;
++		wd->iofail_streak = 0u;
++		wd->saw_bus_activity = false;
++	}
++	if (manual_req) {
++		wd->stall_ms = 0u;
++		wd->cooldown_ms = QCOM_USB_W68_RECOVER_COOLDOWN_MS;
++		wd->saw_bus_activity = false;
++		wd->last_bus_resets = bus_resets;
++		wd->last_ep0_activity = ep0_activity;
++		return QCOM_USB_RECOVER_REASON_MANUAL;
++	}
++	if (phase == QCOM_USB_DEBUG_IO_FAILED) {
++		if (wd->cooldown_ms == 0u && wd->iofail_streak < QCOM_USB_W68_MAX_IOFAIL_STREAK) {
++			wd->iofail_streak++;
++			wd->stall_ms = 0u;
++			wd->cooldown_ms = QCOM_USB_W68_RECOVER_COOLDOWN_MS;
++			wd->saw_bus_activity = false;
++			return QCOM_USB_RECOVER_REASON_IOFAIL;
++		}
++		return QCOM_USB_RECOVER_REASON_NONE;
++	}
++	if (phase != QCOM_USB_DEBUG_ACTIVE) {
++		return QCOM_USB_RECOVER_REASON_NONE;
++	}
++	if (configured) {
++		wd->stall_ms = 0u;
++		wd->recover_this_plug = 0u;
++		wd->iofail_streak = 0u;
++		wd->saw_bus_activity = false;
++		wd->last_bus_resets = bus_resets;
++		wd->last_ep0_activity = ep0_activity;
++		return QCOM_USB_RECOVER_REASON_NONE;
++	}
++	if (bus_resets != wd->last_bus_resets || ep0_activity != wd->last_ep0_activity) {
++		wd->last_bus_resets = bus_resets;
++		wd->last_ep0_activity = ep0_activity;
++		wd->saw_bus_activity = true;
++		wd->stall_ms = 0u;
++		return QCOM_USB_RECOVER_REASON_NONE;
++	}
++	if (!cable_online) {
++		wd->stall_ms = 0u;
++		wd->recover_this_plug = 0u;
++		wd->saw_bus_activity = false;
++		return QCOM_USB_RECOVER_REASON_NONE;
++	}
++	if (wd->saw_bus_activity && wd->recover_this_plug < QCOM_USB_W68_MAX_RECOVER_PER_PLUG) {
++		uint32_t next_ms = wd->stall_ms + elapsed_ms;
++		if (next_ms < wd->stall_ms) {
++			next_ms = QCOM_USB_W68_STALL_TIMEOUT_MS;
++		}
++		wd->stall_ms = next_ms;
++		if (wd->stall_ms >= QCOM_USB_W68_STALL_TIMEOUT_MS && wd->cooldown_ms == 0u) {
++			wd->recover_this_plug++;
++			wd->stall_ms = 0u;
++			wd->cooldown_ms = QCOM_USB_W68_RECOVER_COOLDOWN_MS;
++			wd->saw_bus_activity = false;
++			return QCOM_USB_RECOVER_REASON_STALL;
++		}
++	}
++	return QCOM_USB_RECOVER_REASON_NONE;
++}
++/* ---- End pure Wave-68 USB self-healing & enumeration stall watchdog ---- */
++
 +void
 +qcom_usb_wake_worker(void)
 +{
 +	__atomic_add_fetch(&qcom_usb_wake_seq, 1u, __ATOMIC_RELEASE);
 +	thread_wakeup((event_t)&qcom_usb_worker_state);
++}
++
++void
++qcom_usb_notify_cable_state(int online)
++{
++	uint32_t next = online ? 1u : 0u;
++	uint32_t prev = __atomic_exchange_n(&qcom_usb_cable_online, next, __ATOMIC_ACQ_REL);
++	qcom_usb_debug_note_cable_state(online);
++	if (prev != next) {
++		__atomic_add_fetch(&qcom_usb_cable_epoch, 1u, __ATOMIC_RELEASE);
++		if (next != 0u) {
++			qcom_usb_debug_boost_enum_window(QCOM_USB_W68_ENUM_BOOST_MS);
++		}
++		qcom_usb_wake_worker();
++	}
++}
++
++void
++qcom_usb_request_recover(void)
++{
++	__atomic_store_n(&qcom_usb_manual_recover_req, 1u, __ATOMIC_RELEASE);
++	qcom_usb_wake_worker();
 +}
 +
 +static void
@@ -862,10 +1000,19 @@ index ffe7ce0..69dad69 100644
 +		    QCOM_USB_SM8750_DWC3_INTID, usb_irq_en, irq_attached ? 1 : 0,
 +		    irq_attached ? QCOM_USB_IRQ_IDLE_POLL_US : QCOM_USB_DARK_IDLE_POLL_US);
 +
++		struct qcom_usb_stall_wd_w68 stall_wd = {0};
++		uint64_t wd_last_ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &wd_last_ns);
++
 +		for (;;) {
 +			uint32_t wake_seq, sleep_us;
 +			unsigned int active_burst;
 +			bool panel_dark, had_activity, woken_early, suspended, irq_armed;
++			struct qcom_usb_recover_stats rstat;
++			uint64_t wd_now_ns = 0;
++			uint32_t wd_elapsed_ms = 0u;
++			uint32_t rec_reason;
++			uint32_t manual_req;
 +
 +			if (panic_active()) {
 +				break;
@@ -884,15 +1031,62 @@ index ffe7ce0..69dad69 100644
 +			wake_seq = __atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE);
 +			qcom_usb_debug_poll();
 +			qcom_usb_debug_get_status(&status);
-+			if (status.phase != QCOM_USB_DEBUG_ACTIVE) {
++			if (status.phase != QCOM_USB_DEBUG_ACTIVE &&
++			    status.phase != QCOM_USB_DEBUG_IO_FAILED) {
 +				break;
++			}
++			suspended = (qcom_usb_debug_is_suspended() != 0);
++			qcom_usb_debug_get_recover_stats(&rstat);
++			absolutetime_to_nanoseconds(mach_absolute_time(), &wd_now_ns);
++			if (wd_now_ns > wd_last_ns) {
++				uint64_t dms = (wd_now_ns - wd_last_ns) / NSEC_PER_MSEC;
++				wd_elapsed_ms = dms > 10000u ? 10000u : (uint32_t)dms;
++			}
++			wd_last_ns = wd_now_ns;
++			manual_req = __atomic_exchange_n(&qcom_usb_manual_recover_req, 0u, __ATOMIC_ACQ_REL);
++			rec_reason = qcom_usb_stall_wd_step_w68(&stall_wd, status.phase, suspended,
++			    rstat.configured != 0u,
++			    __atomic_load_n(&qcom_usb_cable_online, __ATOMIC_ACQUIRE) != 0u,
++			    __atomic_load_n(&qcom_usb_cable_epoch, __ATOMIC_ACQUIRE),
++			    rstat.bus_resets, rstat.ep0_activity, manual_req != 0u, wd_elapsed_ms);
++			if (rec_reason != QCOM_USB_RECOVER_REASON_NONE) {
++				printf("[NX789J-USB] self-heal recover reason=%u phase=%u err=%u cr=%d rst=%u ep0=%u c6err=%u\n",
++				    rec_reason, status.phase, status.error, status.core_result,
++				    rstat.bus_resets, rstat.ep0_activity, rstat.com6_errors);
++				qcom_usb_debug_note_recover_reason(rec_reason);
++				qcom_usb_debug_irq_disarm();
++				if (qcom_usb_debug_recover_begin()) {
++					delay_for_interval(QCOM_USB_W68_DISCONNECT_HOLD_MS, NSEC_PER_MSEC);
++					int ok = qcom_usb_debug_recover_finish();
++					if (ok && !irq_attached && usb_irq_en != 0 &&
++					    hakios_soc_is_sm8750 != NULL && hakios_soc_is_sm8750() &&
++					    gic_v3_spi_attach != NULL && gic_v3_spi_detach != NULL &&
++					    gic_v3_spi_mask != NULL && gic_v3_spi_unmask != NULL) {
++						__atomic_store_n(&qcom_usb_irq_spurious_streak, 0u, __ATOMIC_RELEASE);
++						__atomic_store_n(&qcom_usb_irq_storm_disabled, 0u, __ATOMIC_RELEASE);
++						if (gic_v3_spi_attach(QCOM_USB_SM8750_DWC3_INTID, false,
++						    qcom_usb_dwc3_irq, NULL) == KERN_SUCCESS) {
++							qcom_usb_debug_set_irq_quiesce_cb(qcom_usb_irq_quiesce);
++							irq_attached = true;
++							irq_storm_logged = false;
++							qcom_usb_debug_note_irq_storm_reset();
++						}
++					}
++				}
++				stall_wd.last_bus_resets = 0u;
++				stall_wd.last_ep0_activity = 0u;
++				absolutetime_to_nanoseconds(mach_absolute_time(), &wd_last_ns);
++				continue;
++			}
++			if (status.phase == QCOM_USB_DEBUG_IO_FAILED) {
++				(void)qcom_usb_worker_wait_us(250000u, wake_seq, 0u);
++				continue;
 +			}
 +			if (control_active) {
 +				qcom_usb_start_reboot_once();
 +			}
 +			active_burst = (unsigned int)qcom_usb_debug_poll_active();
 +			panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
-+			suspended = (qcom_usb_debug_is_suspended() != 0);
 +			had_activity = qcom_usb_worker_v23_had_activity(active_burst,
 +			    status.last_poll_events, status.rx_pending,
 +			    status.buffer_replayed, prev_replayed,
@@ -919,6 +1113,13 @@ index ffe7ce0..69dad69 100644
 +			    had_activity, irq_armed, suspended, usb_dark_irq_ms);
 +			{
 +				bool coalesce = (v26_coal != 0u);
++				bool enum_wd_active = !suspended && rstat.configured == 0u &&
++				    stall_wd.saw_bus_activity &&
++				    stall_wd.recover_this_plug < QCOM_USB_W68_MAX_RECOVER_PER_PLUG;
++				if (enum_wd_active && sleep_us > QCOM_USB_IRQ_IDLE_POLL_US) {
++					sleep_us = QCOM_USB_IRQ_IDLE_POLL_US;
++					coalesce = false;
++				}
 +				uint32_t lw_us = qcom_usb_worker_v26_leeway_us(sleep_us, panel_dark,
 +				    irq_armed, coalesce);
 +				woken_early = qcom_usb_worker_wait_us(sleep_us, wake_seq, lw_us);

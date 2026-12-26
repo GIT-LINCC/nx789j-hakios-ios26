@@ -30,6 +30,7 @@ struct rwusb_status {
 };
 
 extern void qcom_usb_wake_worker(void);
+extern void qcom_usb_request_recover(void) __attribute__((weak));
 extern void redwood_usb_drd_init(void) __attribute__((weak));
 extern void redwood_nfc_init(void) __attribute__((weak));
 
@@ -311,11 +312,13 @@ sysctl_nx789j_usb_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 {
 	struct qcom_usb_debug_status dbg;
 	struct qcom_usb_data_stats dst;
-	char buf[384];
+	struct qcom_usb_recover_stats rst;
+	char buf[512];
 
 	bzero(&dbg, sizeof(dbg));
 	qcom_usb_debug_get_status(&dbg);
 	qcom_usb_data_get_stats(&dst);
+	qcom_usb_debug_get_recover_stats(&rst);
 
 	int open_cnt = __atomic_load_n(&rwusb_open_count, __ATOMIC_ACQUIRE);
 	int ncm_up = qcom_usb_ncm_link_up();
@@ -326,7 +329,8 @@ sysctl_nx789j_usb_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    "phase=%u speed_mbps=%u mps=%u trb_max=%u com6_tx=%llu com6_drop=%llu com6_rx=%u "
 	    "com7_rdy=%u open=%d gen=%u rx_bytes=%llu tx_bytes=%llu tx_chunks=%llu tx_zlp=%llu "
 	    "rx_pend=%u tx_pend=%u tx_spsc=%u tx_free=%u ep9_act=%u zlp_pend=%u "
-	    "tx_err=%llu rx_err=%llu rx_ovf=%llu irq_armed=%u susp=%u ncm_up=%d mtp_act=%d",
+	    "tx_err=%llu rx_err=%llu rx_ovf=%llu irq_armed=%u susp=%u ncm_up=%d mtp_act=%d "
+	    "cfg=%u bus_rst=%u ep0=%u c6err=%u rec=%u/%u/%u iof=%u stall=%u man=%u cab=%u/%u storm_rst=%u",
 	    dbg.phase, dst.speed_mbps, dst.max_packet, dst.tx_trb_max,
 	    (unsigned long long)dbg.buffer_replayed, (unsigned long long)dbg.dropped, dbg.rx_pending,
 	    dst.ready, open_cnt, dst.generation,
@@ -336,7 +340,11 @@ sysctl_nx789j_usb_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    dst.ep_in_active, dst.zlp_pending,
 	    (unsigned long long)dst.tx_errors, (unsigned long long)dst.rx_errors,
 	    (unsigned long long)dst.rx_overflow, dst.irq_armed, dst.suspended,
-	    ncm_up, mtp_act);
+	    ncm_up, mtp_act,
+	    rst.configured, rst.bus_resets, rst.ep0_activity, rst.com6_errors,
+	    rst.recoveries, rst.recover_ok, rst.recover_err,
+	    rst.iofail_recoveries, rst.stall_recoveries, rst.manual_recoveries,
+	    rst.cable_online, rst.cable_attach_edges, rst.irq_storm_resets);
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -349,6 +357,31 @@ sysctl_nx789j_usb_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_usb_stats, "A",
     "NX789J USB-C DWC3 COM6/COM7/NCM/MTP telemetry (read-only)");
+
+static int
+sysctl_nx789j_usb_recover(__unused struct sysctl_oid *oidp, __unused void *arg1,
+                          __unused int arg2, struct sysctl_req *req)
+{
+	struct qcom_usb_recover_stats rst;
+	qcom_usb_debug_get_recover_stats(&rst);
+	int val = (int)rst.recover_ok;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val != 1) {
+		return EINVAL;
+	}
+	if (qcom_usb_request_recover == NULL || qcom_usb_debug_is_suspended()) {
+		return EBUSY;
+	}
+	qcom_usb_request_recover();
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_recover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_usb_recover, "I",
+    "NX789J USB-C DWC3 soft-disconnect & CSFTRST re-enumeration trigger (write 1)");
 
 void
 redwood_usb_data_init(void)

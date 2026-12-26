@@ -37,6 +37,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern bool hakios_soc_is_sm8750(void);
 extern void loader_log_putc(char c);
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+extern void qcom_usb_notify_cable_state(int online) __attribute__((weak));
 
 typedef void (*redwood_adsp_pmic_rx_t)(const uint8_t *data, uint32_t length);
 extern bool redwood_adsp_pmic_glink_is_open(void);
@@ -1619,11 +1620,13 @@ drd_on_pmic_glink_rx(const uint8_t *data, uint32_t len)
 }
 
 static bool drd_ucsi_ro_synced;
+static bool drd_cable_state_synced;
 
 void
 redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online)
 {
 	bool do_ucsi_ro_sync = false;
+	bool notify_cable = false;
 	if (!rwdrd_ready) {
 		return;
 	}
@@ -1633,6 +1636,10 @@ redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online)
 	rwdrd_kern.battmgr_scope = usb_scope;
 	rwdrd_kern.battmgr_cc_orient = cc_orient;
 	rwdrd_kern.battmgr_online = usb_online;
+	if (!drd_cable_state_synced || (prev_online != 0) != (usb_online != 0)) {
+		drd_cable_state_synced = true;
+		notify_cable = true;
+	}
 	if (rwdrd_should_sync_ucsi_ro(drd_ucsi_ro_synced, prev_online, usb_online,
 	    prev_scope, usb_scope, rwdrd_kern.ucsi.read_count) &&
 	    redwood_adsp_pmic_glink_is_open()) {
@@ -1643,6 +1650,12 @@ redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online)
 		(void)rwdrd_eval_auto_role(&rwdrd_kern);
 	}
 	lck_mtx_unlock(&rwdrd_lock);
+
+	/* Wave-68: notify qcom_usb_worker immediately on cable attach/detach edges (outside rwdrd_lock)
+	 * so dark-idle DWC3 wakes in <1 ms for host GET_DEVICE_DESCRIPTOR & arms the stall watchdog. */
+	if (notify_cable && qcom_usb_notify_cable_state != NULL) {
+		qcom_usb_notify_cable_state(usb_online ? 1 : 0);
+	}
 
 	/* Strictly read-only one-shot UCSI buffer sync (0 PMIC writes, 0 UCSI command writes,
 	 * 0 periodic wakeups) so already-attached cables populate UCSI telemetry after boot. */

@@ -191,6 +191,7 @@ HOST_SUITES=(
   scripts/kernel/test_display_parity_w65_host.py
   scripts/kernel/test_therm_bg_parity_w66_host.py
   scripts/kernel/test_gpu_ledger_oom_w67_host.py
+  scripts/kernel/test_usb_recover_wuwa_w68_host.py
 )
 
 copy_missing_tree() {
@@ -951,6 +952,8 @@ for sym in (
     "_qcom_usb_debug_suspend_for_host", "_qcom_usb_debug_resume_device", "_qcom_usb_debug_is_suspended",
     "_qcom_usb_debug_set_irq_quiesce_cb", "_qcom_usb_debug_irq_top_half",
     "_qcom_usb_debug_irq_arm", "_qcom_usb_debug_irq_disarm",
+    "_qcom_usb_debug_recover_begin", "_qcom_usb_debug_recover_finish",
+    "_qcom_usb_debug_get_recover_stats", "_qcom_usb_debug_boost_enum_window",
     "_qusb_hc_init", "_qusb_hc_set_role", "_qusb_hc_bind_config",
     "_qusb_uac2_set_sample_rate", "_qusb_hid_decode_gamepad", "_qusb_msc_probe",
 ):
@@ -1271,6 +1274,7 @@ mandatory = [
     obj_root / "iokit/DEVELOPMENT/MiniAppleEffaceableStorage.cpo",
     obj_root / "bsd/DEVELOPMENT/vfs_syscalls.o",
     obj_root / "bsd/DEVELOPMENT/bsd_init.o",
+    obj_root / "bsd/DEVELOPMENT/kern_memorystatus.o",
 ]
 if (usbcdc_dir / "Dwc3.o").is_file():
     mandatory.append(usbcdc_dir / "Dwc3.o")
@@ -1573,6 +1577,15 @@ groups = {
         "_sysctl__hw_nx789j_tb_compat",
         "_sysctl__hw_nx789j_tb3_procs",
         "_sysctl__hw_nx789j_tb_compat_stats",
+    ],
+    "wave68_usb_recover_wuwa": [
+        "_qcom_usb_debug_recover_begin",
+        "_qcom_usb_debug_recover_finish",
+        "_qcom_usb_debug_get_recover_stats",
+        "_qcom_usb_debug_boost_enum_window",
+        "_qcom_usb_notify_cable_state",
+        "_qcom_usb_request_recover",
+        "_sysctl__hw_nx789j_usb_recover",
     ],
     "core_baseline": [
         "_redwood_ufs_init",

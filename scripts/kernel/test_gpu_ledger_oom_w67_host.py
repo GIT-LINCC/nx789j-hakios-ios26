@@ -71,6 +71,8 @@ def check_static_contracts() -> None:
     assert "uint64_t gpu_reclaimed = redwood_gpu_jetsam_reclaim();" in jetsam
     assert "if (priority >= JETSAM_PRIORITY_FOREGROUND && priority < 140)" in jetsam
     assert "delay_for_interval(25, NSEC_PER_MSEC);" in jetsam
+    assert "gpu_reclaimed_this_pass" in jetsam
+    assert "pre-kill recovered" in jetsam
 
     pack_src = (REPO / "scripts" / "pack" / "pack_t155_full_platform.py").read_text(encoding="utf-8")
     assert pack_src.count('"vm_compression_limit=262144"') >= 2, (
@@ -182,12 +184,17 @@ int main(void) {{
     assert(redwood_gpu_ledger_params_w67(1, false, NULL, NULL));
     assert(!redwood_gpu_ledger_params_w67(0, true, NULL, NULL));
 
-    /* 3. Proactive soft-pressure reclaim trigger */
+    /* 3. Proactive soft-pressure reclaim trigger & Wave-68 per-role fKept cap */
     assert(!redwood_gpu_mem_should_reclaim_w67(0, 0, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67));
-    assert(!redwood_gpu_mem_should_reclaim_w67(1, 1024, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67));
+    assert(!redwood_gpu_mem_should_reclaim_w67(1, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67));
     assert(!redwood_gpu_mem_should_reclaim_w67(1, 3416, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67));
-    assert(redwood_gpu_mem_should_reclaim_w67(1, 1023, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67));
+    assert(redwood_gpu_mem_should_reclaim_w67(1, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67 - 1ull, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67));
     assert(redwood_gpu_mem_should_reclaim_w67(1, 0, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67));
+    assert(redwood_gpu_kept_cap_bytes_w68(0, false, 100, 1536, 160ull << 20) == (160ull << 20));
+    assert(redwood_gpu_kept_cap_bytes_w68(1, true, 2000, 1536, 160ull << 20) == (64ull << 20));
+    assert(redwood_gpu_kept_cap_bytes_w68(1, false, 2000, 1536, 160ull << 20) == (32ull << 20));
+    assert(redwood_gpu_kept_cap_bytes_w68(1, true, 1535, 1536, 160ull << 20) == 0ull);
+    assert(redwood_gpu_kept_cap_bytes_w68(1, false, 1535, 1536, 160ull << 20) == 0ull);
 
     /* 4. Headroom floor & wired ceiling policy */
     /* Compositor (backboardd) is NEVER blocked regardless of memory pressure */
@@ -356,8 +363,10 @@ static void *alloc_worker(void *arg) {{
             __atomic_fetch_add(&gGPUMemStatW67.guard_deny, 1ull, __ATOMIC_RELAXED);
         }}
         if ((i & 31) == 0) {{
+            uint64_t cap = redwood_gpu_kept_cap_bytes_w68(guard, tid == 0, avail_mb,
+                REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67, 160ull << 20);
             pthread_mutex_lock(&gFakeGpuLock);
-            gFakeKeptBytes = (gFakeKeptBytes + (4ull << 20)) % (160ull << 20);
+            gFakeKeptBytes = cap ? ((gFakeKeptBytes + (4ull << 20)) % cap) : 0ull;
             pthread_mutex_unlock(&gFakeGpuLock);
         }}
     }}

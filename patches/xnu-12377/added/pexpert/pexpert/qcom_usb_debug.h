@@ -124,6 +124,37 @@ int qcom_usb_debug_irq_top_half(void);
 int qcom_usb_debug_irq_arm(void);
 void qcom_usb_debug_irq_disarm(void);
 
+/* Wave-68 self-healing DWC3 device recovery & enumeration stall watchdog coordination. */
+#define QCOM_USB_RECOVER_REASON_NONE    0u
+#define QCOM_USB_RECOVER_REASON_IOFAIL  1u
+#define QCOM_USB_RECOVER_REASON_STALL   2u
+#define QCOM_USB_RECOVER_REASON_MANUAL  3u
+
+struct qcom_usb_recover_stats {
+    uint32_t configured;
+    uint32_t bus_resets;
+    uint32_t ep0_activity;
+    uint32_t com6_errors;
+    uint32_t recovering;
+    uint32_t recoveries;
+    uint32_t recover_ok;
+    uint32_t recover_err;
+    uint32_t iofail_recoveries;
+    uint32_t stall_recoveries;
+    uint32_t manual_recoveries;
+    uint32_t cable_online;
+    uint32_t cable_attach_edges;
+    uint32_t irq_storm_resets;
+};
+int qcom_usb_debug_recover_begin(void);
+int qcom_usb_debug_recover_finish(void);
+int qcom_usb_debug_is_recovering(void);
+void qcom_usb_debug_note_recover_reason(uint32_t reason);
+void qcom_usb_debug_note_cable_state(int online);
+void qcom_usb_debug_note_irq_storm_reset(void);
+void qcom_usb_debug_boost_enum_window(uint32_t ms);
+void qcom_usb_debug_get_recover_stats(struct qcom_usb_recover_stats *out);
+
 /* Wave 17 3rd IAD: USB-IF CDC-NCM 1.0 high-speed Ethernet (lock-free cross-CPU rings for en1). */
 struct qcom_usb_ncm_stats {
     uint32_t enabled;

@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -1101,7 +1101,7 @@ TUNABLE_DT(uint32_t, memorystatus_idle_threshold_mb, "/defaults",
+@@ -1101,7 +1101,7 @@
  TUNABLE_DT(uint32_t, memorystatus_pressure_threshold_mb, "/defaults",
      "kern.memstat_pressure_mb", "memorystatus_pressure_threshold_mb", 0, TUNABLE_DT_NONE);
  TUNABLE_DT(uint32_t, memorystatus_reaper_threshold_mb, "/defaults",
@@ -10,7 +10,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  TUNABLE_DT(uint32_t, memstat_ballast_offset_mb, "/defaults",
      "kern.memstat_ballast_mb", "memstat_ballast_offset_mb", 0, TUNABLE_DT_NONE);
  TUNABLE(uint32_t, memstat_ctd_offset_mb, "memstat_ballast_offset_mb", 0);
-@@ -1116,7 +1116,7 @@ uint32_t _Atomic memorystatus_kill_counts[JETSAM_PRIORITY_MAX + 1][JETSAM_REASON
+@@ -1116,7 +1116,7 @@
  uint32_t _Atomic memorystatus_idle_exit_kill_count = 0;
  
  TUNABLE_DT(int32_t, memorystatus_reaper_minimum_age_seconds, "/defaults",
@@ -19,7 +19,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  TUNABLE_DT(int32_t, memorystatus_reaper_minimum_age_apps_seconds, "/defaults",
      "kern.memstat_reaper_minapp_secs", "memorystatus_reaper_minimum_age_apps_seconds", MEMORYSTATUS_REAPER_SENTINAL_VALUE_MEANING_USE_DEFAULT, TUNABLE_DT_NONE);
  TUNABLE_DT(uint32_t, memorystatus_reaper_rescan_delay_seconds, "/defaults",
-@@ -2105,7 +2105,9 @@ memorystatus_init_at_boot_snapshot(void)
+@@ -2105,7 +2105,9 @@
  	memstat_reaper_max_priority = MEMORYSTATUS_REAPER_MAX_PRIORITY_DEFAULT;
  
  	if (memorystatus_reaper_threshold_mb != 0) {
@@ -30,7 +30,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	} else {
  		if ((max_mem > MEMORYSTATUS_SMALL_MEMORY_THRESHOLD) &&
  		    (max_mem <= MEMORYSTATUS_MEDIUM_MEMORY_THRESHOLD)) {
-@@ -4504,6 +4506,8 @@ memstat_check_system_health_and_kill_hwm(jetsam_state_t state)
+@@ -4502,6 +4504,8 @@
  /*
   * Purge kernel memory caches
   */
@@ -39,7 +39,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  static void
  memstat_purge_caches(jetsam_state_t state)
  {
-@@ -4538,6 +4542,14 @@ memstat_purge_caches(jetsam_state_t state)
+@@ -4536,6 +4540,14 @@
  	    vmdr_bytes_reclaimed >> 10);
  #endif /* CONFIG_DEFERRED_RECLAIM */
  
@@ -54,32 +54,110 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	/* TODO: estimate wired memory recovered from zone_gc */
  	memorystatus_log("memorystatus: trimming kernel zone allocator\n");
  	zone_gc_trim();
-@@ -4815,6 +4827,21 @@ memstat_do_priority_kill(jetsam_state_t state,
- 		if (priority >= JETSAM_PRIORITY_BACKGROUND && !state->bg_approached) {
+@@ -4814,6 +4826,21 @@
  			state->bg_approached = true;
  			memorystatus_broadcast_jetsam_pressure(kVMPressureBackgroundJetsam);
-+		}
+ 		}
 +		/*
-+		 * Wave-67 anti-cascade guard: wait briefly (max 250 ms, early-exit as soon as
++		 * Wave-67/68 anti-cascade guard: wait briefly (max 750 ms, early-exit as soon as
 +		 * system health recovers) after killing a foreground app (Band 100..139) so async
 +		 * exit page/compressor/GPU-BO teardown finishes before Jetsam marches into core
 +		 * system daemons (hotd=140, redwood_thpd=150, SpringBoard=160, backboardd=170).
 +		 */
 +		if (priority >= JETSAM_PRIORITY_FOREGROUND && priority < 140) {
-+			for (int settle = 0; settle < 10; settle++) {
++			for (int settle = 0; settle < 30; settle++) {
 +				struct memorystatus_system_health_s settle_health;
 +				if (memstat_check_system_health(&settle_health)) {
 +					break;
 +				}
 +				delay_for_interval(25, NSEC_PER_MSEC);
 +			}
- 		}
++		}
  	}
  	os_reason_free(jetsam_reason);
+ 
+@@ -5018,6 +5045,7 @@
+ 	 * If we run out of HWM processes and our available pages drops below the critical threshold, then,
+ 	 * we target the least recently used process in order of increasing jetsam priority (exception: the FG band).
+ 	 */
++	bool gpu_reclaimed_this_pass = false;
+ 	while (true) {
+ 		bool killed;
+ 		state->memory_reclaimed = 0;
+@@ -5030,6 +5058,23 @@
+ 			break;
+ 		}
+ 
++		/*
++		 * Wave-68 pre-kill GPU cache reclaim: drain idle RedwoodGPU zpool / fKept /
++		 * MiniIOSurface wired caches (lock-safe try-lock only) once per scan BEFORE
++		 * killing highwater or priority victims, then re-evaluate system health.
++		 */
++		if (!gpu_reclaimed_this_pass && redwood_gpu_jetsam_reclaim != NULL &&
++		    (action == MEMORYSTATUS_KILL_HIWATER || action == MEMORYSTATUS_KILL_TOP_PROCESS ||
++		    action == MEMORYSTATUS_KILL_AGGRESSIVE)) {
++			gpu_reclaimed_this_pass = true;
++			uint64_t gpu_pre = redwood_gpu_jetsam_reclaim();
++			if (gpu_pre != 0) {
++				memorystatus_log("memorystatus: pre-kill recovered %llu MB from RedwoodGPU/MiniIOSurface caches\n",
++				    (unsigned long long)(gpu_pre >> 20));
++				continue;
++			}
++		}
++
+ 		if (cause == kMemorystatusKilledVMCompressorThrashing || cause == kMemorystatusKilledVMCompressorSpaceShortage) {
+ 			memorystatus_log("memorystatus: killing due to \"%s\" - compression_ratio=%u\n", memstat_kill_cause_name[cause], vm_compression_ratio());
+ 		}
+@@ -5448,22 +5493,14 @@
+ void
+ proc_memstat_skip(proc_t p, boolean_t set)
+ {
+-#if DEVELOPMENT || DEBUG
+-	if (p) {
+-		proc_list_lock();
+-		if (set == TRUE) {
+-			p->p_memstat_state |= P_MEMSTAT_SKIP;
+-		} else {
+-			p->p_memstat_state &= ~P_MEMSTAT_SKIP;
+-		}
+-		proc_list_unlock();
+-	}
+-#else
+-#pragma unused(p, set)
+ 	/*
+-	 * do nothing
++	 * Wave-68: match RELEASE iOS kernel (no-op). On a DEVELOPMENT kernel
++	 * with 8 GiB RAM and no swap, granting P_MEMSTAT_SKIP during EXC_RESOURCE
++	 * lets memorystatus skip a multi-GB runaway app and kill Band 140..210
++	 * core daemons (hotd/SpringBoard/backboardd) until victims-exhausted panic.
+ 	 */
+-#endif /* DEVELOPMENT || DEBUG */
++	(void)p;
++	(void)set;
+ 	return;
+ }
+ 
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7386,6 +7386,13 @@
+ 		if (disable_exc_resource_during_audio && audio_active && task->task_jetsam_realtime_audio) {
+ 			printf("process %s[%d] crossed memory high watermark (%d MB); EXC_RESOURCE "
+ 			    "suppressed due to audio playback.\n", procname, pid, max_footprint_mb);
++		} else if (max_footprint_mb >= 1024) {
++			/*
++			 * Wave-68: suppress multi-GB EXC_RESOURCE corpse fork on 8 GiB
++			 * no-swap iOS so crossing soft HWM never doubles compressor pressure.
++			 */
++			printf("process %s[%d] crossed memory high watermark (%d MB); EXC_RESOURCE "
++			    "corpse fork suppressed (>=1024 MB)\n", procname, pid, max_footprint_mb);
+ 		} else {
+ 			task_enqueue_exception_with_corpse(task, EXC_RESOURCE,
+ 			    code, EXCEPTION_CODE_MAX, NULL, FALSE);
 diff --git a/config/MASTER b/config/MASTER
 --- a/config/MASTER
 +++ b/config/MASTER
-@@ -658,12 +658,12 @@ pseudo-device  pty      16 init pty_init       # <xsmall>
+@@ -656,12 +656,12 @@
  #  sync with bsd/conf/MASTER until we fix the config system... todo XXX
  #
  options   CONFIG_THREAD_MAX=2560		# <medium,large,xlarge>
