@@ -112,12 +112,19 @@ extern bool hakios_soc_is_sm8750(void);
 #define UFSHC_UTMRLBAU      0x74
 #define UFSHC_UTMRLDBR      0x78
 #define UFSHC_UTMRLRSR      0x80
+#define UFSHC_UICCMD        0x90
+#define UFSHC_UICCMDARG1    0x94
+#define UFSHC_UICCMDARG2    0x98
+#define UFSHC_UICCMDARG3    0x9c
 
 #define CAP_NUTRS(c)        (((c) & 0x1f) + 1)
 #define CAP_64AS            (1u << 24)
 #define HCS_DP              (1u << 0)
 #define HCS_UTRLRDY         (1u << 1)
+#define HCS_UCRDY           (1u << 3)
+#define IS_UCCS             (1u << 10)
 #define IS_FATAL            ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))  /* UE, DFES, UTPES, HCFES, SBFES */
+#define UIC_CMD_DME_GET     0x01u
 
 /* the request descriptor's first word: command type, data direction */
 #define UTRD_CT_MASK        0xf0000000u
@@ -872,6 +879,8 @@ hc_format_io_what(char *buf, size_t cap, const char *what, bool is_write, uint8_
 	return buf;
 }
 
+static void ufshc_w71_note_read_us(uint64_t wait_us, uint32_t blocks);
+
 /* Until the controller is done with the slot's command; then whether it went well. */
 static int
 hc_complete_ex(struct hc_slot *s, const char *what, bool tur, bool is_write, uint8_t lun, uint32_t lba, uint32_t blocks)
@@ -919,7 +928,12 @@ hc_complete_ex(struct hc_slot *s, const char *what, bool tur, bool is_write, uin
 	__asm__ volatile ("dsb sy" ::: "memory");
 	os_atomic_add(&hc_polls, polls, relaxed);
 	if (!tur) {
-		os_atomic_add(&hc_wait_us, hc_us_since(started), relaxed);
+		uint64_t elapsed_us = hc_us_since(started);
+
+		os_atomic_add(&hc_wait_us, elapsed_us, relaxed);
+		if (!is_write) {
+			ufshc_w71_note_read_us(elapsed_us, blocks);
+		}
 	}
 	ocs = s->utrd[2] & 0xff;
 	if (ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number || r[6] != 0 ||
@@ -1738,6 +1752,137 @@ ufs_v31_should_poke_dark_downscale(bool power_enabled, bool dead, bool closed, b
 }
 /* ---- End pure v58-w31 UFS SM8750 AH8 audit & dark-transition downscale trigger helpers ---- */
 
+/* ---- Pure v58-w71 UFS active-link clock-scale guard & UniPro link telemetry helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * Root-cause fix (live NX789J UFS 4.0 throughput collapse to ~608 kB/s after 1,407 active-link scale cycles):
+ *   Upstream Linux drivers/ufs/host/ufs-qcom.c (ufs_qcom_clk_scale_notify) strictly requires entering
+ *   Hibern8 (ufshcd_uic_hibern8_enter) AND reprogramming REG_UFS_SYS1CLK_1US (0xC0),
+ *   DME_VS_CORE_CLK_CTRL (0xD002), and PA_VS_CORE_CLK_40NS_CYCLES (0x9007) before changing
+ *   gcc_ufs_phy_{axi,unipro_core,ice_core}_clk_src or CX/MX corner.
+ *   On SM8750 with ah8_en=0 (active HS-G5 link), toggling RCGs 403<->201.5 MHz and CX/MX NOM<->SVS
+ *   without Hibern8 or UniPro timer/gear sync silently degrades the M-PHY/UniPro link (e.g. PWM-G1
+ *   ~608 kB/s across both ufs_native=1 and UEFI ufs_native=0, LUN 0 and LUN 4) with scale_err=0 and
+ *   ufs_native_errors=0.
+ *   Wave-71 sets ufs_scale default to 0 (matching upstream iola1999: static boot CX/MX + dynamic RPMh
+ *   BCM bandwidth gating only), gates ufs_scale=1 behind verified Hibern8 readiness (ufs_scale=2 for
+ *   explicit lab-only override), reads live hardware RCG rates, flags slow reads, and exposes safe
+ *   read-only UIC DME_GET link-gear telemetry via hw.nx789j_ufs_link.
+ */
+#define UFS_W71_SCALE_DEFAULT           0u
+#define UFS_W71_SCALE_FORCE_ARG         2u
+#define UFS_W71_SCALE_BLK_DEFAULT_OFF   (1u << 0)
+#define UFS_W71_SCALE_BLK_NO_HIBERN8    (1u << 1)
+#define UFS_W71_SCALE_BLK_NO_RCG        (1u << 2)
+#define UFS_W71_SCALE_BLK_LOW_CORNER    (1u << 3)
+#define UFS_W71_SCALE_BLK_ERR_LATCH     (1u << 4)
+
+#define UFS_W71_PWR_FAST                1u
+#define UFS_W71_PWR_SLOW                2u
+#define UFS_W71_PWR_FASTAUTO            4u
+#define UFS_W71_PWR_SLOWAUTO            5u
+#define UFS_W71_HS_HEALTHY_MIN_GEAR     3u
+#define UFS_W71_HS_HEALTHY_MIN_LANES    2u
+#define UFS_W71_SLOW_READ_MIN_US        20000ULL        /* 20 ms floor before flagging a slow read */
+#define UFS_W71_SLOW_READ_US_PER_BLK    400ULL          /* >400 us / 4 KiB (~<10 MB/s) indicates link degradation */
+
+/* MIPI UniPro / Qualcomm vendor MIB attributes for read-only local DME_GET (0x01) */
+#define UFS_MIB_TX_FSM_STATE            0x0041u
+#define UFS_MIB_PA_ACTIVETXDATALANES    0x1560u
+#define UFS_MIB_PA_TXGEAR               0x1568u
+#define UFS_MIB_PA_HSSERIES             0x156au
+#define UFS_MIB_PA_PWRMODE              0x1571u
+#define UFS_MIB_PA_ACTIVERXDATALANES    0x1580u
+#define UFS_MIB_PA_RXGEAR               0x1583u
+#define UFS_MIB_PA_MAXRXHSGEAR          0x1587u
+#define UFS_MIB_PA_VS_CORE_CLK_40NS     0x9007u
+#define UFS_MIB_DME_VS_CORE_CLK_CTRL    0xd002u
+
+static inline uint32_t
+ufs_w71_scale_block_mask(uint32_t scale_arg, bool ah8_ready, uint32_t scalable_rcgs,
+    uint32_t boot_lvl, uint32_t scale_err, uint32_t io_err_latch)
+{
+	uint32_t mask = 0u;
+
+	if (scale_arg == 0u) {
+		mask |= UFS_W71_SCALE_BLK_DEFAULT_OFF;
+	}
+	if (scale_arg != UFS_W71_SCALE_FORCE_ARG && !ah8_ready) {
+		mask |= UFS_W71_SCALE_BLK_NO_HIBERN8;
+	}
+	if (scalable_rcgs == 0u) {
+		mask |= UFS_W71_SCALE_BLK_NO_RCG;
+	}
+	if (boot_lvl <= HAKIOS_RPMPD_LEVEL_SVS) {
+		mask |= UFS_W71_SCALE_BLK_LOW_CORNER;
+	}
+	if (scale_err != 0u || io_err_latch != 0u) {
+		mask |= UFS_W71_SCALE_BLK_ERR_LATCH;
+	}
+	return mask;
+}
+
+static inline bool
+ufs_w71_scale_ready(uint32_t scale_arg, bool ah8_ready, bool has_gcc_page, uint32_t scalable_rcgs,
+    uint32_t boot_lvl, uint32_t scale_err, uint32_t io_err_latch)
+{
+	if (!has_gcc_page) {
+		return false;
+	}
+	return ufs_w71_scale_block_mask(scale_arg, ah8_ready, scalable_rcgs, boot_lvl,
+	    scale_err, io_err_latch) == 0u;
+}
+
+static inline bool
+ufs_w71_pwr_mode_is_fast(uint32_t mode)
+{
+	return mode == UFS_W71_PWR_FAST || mode == UFS_W71_PWR_FASTAUTO;
+}
+
+static inline bool
+ufs_w71_pwr_mode_is_slow(uint32_t mode)
+{
+	return mode == UFS_W71_PWR_SLOW || mode == UFS_W71_PWR_SLOWAUTO;
+}
+
+static inline bool
+ufs_w71_link_is_hs_healthy(uint32_t tx_gear, uint32_t rx_gear, uint32_t tx_lanes,
+    uint32_t rx_lanes, uint32_t pwr_mode)
+{
+	uint32_t tx_mode = pwr_mode & 0xfu;
+	uint32_t rx_mode = (pwr_mode >> 4) & 0xfu;
+
+	return ufs_w71_pwr_mode_is_fast(tx_mode) && ufs_w71_pwr_mode_is_fast(rx_mode) &&
+	    tx_gear >= UFS_W71_HS_HEALTHY_MIN_GEAR && rx_gear >= UFS_W71_HS_HEALTHY_MIN_GEAR &&
+	    tx_lanes >= UFS_W71_HS_HEALTHY_MIN_LANES && rx_lanes >= UFS_W71_HS_HEALTHY_MIN_LANES;
+}
+
+static inline bool
+ufs_w71_link_is_pwm_fallback(uint32_t pwr_mode)
+{
+	uint32_t tx_mode = pwr_mode & 0xfu;
+	uint32_t rx_mode = (pwr_mode >> 4) & 0xfu;
+
+	return ufs_w71_pwr_mode_is_slow(tx_mode) || ufs_w71_pwr_mode_is_slow(rx_mode);
+}
+
+static inline bool
+ufs_w71_is_slow_read_us(uint64_t wait_us, uint32_t blocks)
+{
+	uint64_t blks = (blocks == 0u) ? 1ULL : (uint64_t)blocks;
+
+	return wait_us >= UFS_W71_SLOW_READ_MIN_US &&
+	    wait_us > blks * UFS_W71_SLOW_READ_US_PER_BLK;
+}
+
+static inline bool
+ufs_w71_dme_probe_allowed(bool usable, bool list_in, bool closed, bool dead, bool quiesced,
+    uint32_t take_back, uint32_t hc_inf, uint32_t utrldbr, uint32_t utmrldbr, uint32_t hcs)
+{
+	return usable && list_in && !closed && !dead && !quiesced && take_back == 0u &&
+	    hc_inf == 0u && utrldbr == 0u && utmrldbr == 0u && (hcs & HCS_UCRDY) != 0u;
+}
+/* ---- End pure v58-w71 UFS active-link clock-scale guard & UniPro link telemetry helpers ---- */
+
 extern int get_preemption_level(void);
 
 extern const char *hakios_soc_device(void) __attribute__((weak));
@@ -1785,6 +1930,44 @@ static volatile uint32_t ufs_v31_dark_poke;
 static volatile uint64_t ufs_v31_dark_pokes;
 static uint32_t ufs_v31_ver;
 static uint32_t ufs_v31_hce;
+static uint32_t ufs_w71_scale_arg = UFS_W71_SCALE_DEFAULT;
+static uint32_t ufs_w71_scalable_rcgs;
+static volatile uint64_t ufs_w71_slow_reads;
+
+struct ufs_w71_link_snap {
+	bool     valid;
+	uint32_t tx_gear;
+	uint32_t rx_gear;
+	uint32_t tx_lanes;
+	uint32_t rx_lanes;
+	uint32_t pwr_mode;
+	uint32_t hs_series;
+	uint32_t max_rx_gear;
+	uint32_t tx_fsm;
+	uint32_t core_clk_ctrl;
+	uint32_t clk_40ns;
+	uint64_t probes;
+	uint32_t errs;
+};
+static struct ufs_w71_link_snap ufs_w71_link;
+
+static void
+ufshc_w71_note_read_us(uint64_t wait_us, uint32_t blocks)
+{
+	if (ufs_w71_is_slow_read_us(wait_us, blocks)) {
+		os_atomic_inc(&ufs_w71_slow_reads, relaxed);
+	}
+}
+
+static int32_t
+ufs_w71_live_rcg_mhz(uint32_t rcg)
+{
+	if (ufs_v24_gcc_page == 0) {
+		return -1;
+	}
+	uint32_t hz = ufs_rcg_hz(ufs_v24_gcc_page, rcg);
+	return (hz == UINT32_MAX) ? -1 : (int32_t)(hz / UFS_MHZ);
+}
 
 static bool ufs_v24_ah8_en;
 static bool ufs_v24_cap_ah8;
@@ -1966,7 +2149,7 @@ ufshc_v24_restore_ah8_nolock(void)
 void
 ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 {
-	uint32_t scale_arg = 1u, ah8_arg = 0u, scalable = 0u;
+	uint32_t scale_arg = UFS_W71_SCALE_DEFAULT, ah8_arg = 0u, scalable = 0u;
 
 	PE_parse_boot_argn("ufs_scale", &scale_arg, sizeof(scale_arg));
 	PE_parse_boot_argn("ufs_ah8", &ah8_arg, sizeof(ah8_arg));
@@ -1980,6 +2163,7 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 		ufs_v24_thrash_ext = 0ull;
 	}
 	ufs_v24_init_time = mach_absolute_time();
+	ufs_w71_scale_arg = scale_arg;
 	ufs_v24_scale_en = (scale_arg != 0u);
 	ufs_v24_ah8_en = (ah8_arg != 0u);
 	ufs_v24_gcc_page = gcc_page;
@@ -2016,8 +2200,7 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 			ufs_v24_hwcg_mask = mask;
 		}
 	}
-	ufs_v24_scale_ready = ufs_v24_scale_en && gcc_page != 0 && scalable > 0u &&
-	    boot_lvl > HAKIOS_RPMPD_LEVEL_SVS;
+	ufs_w71_scalable_rcgs = scalable;
 
 	ufs_v24_hc = (hc != 0) ? hc : ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
 	if (ufs_v24_hc != 0) {
@@ -2034,10 +2217,18 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 		uint32_t ah8_blk = ufs_v31_ah8_block_mask(ufs_v24_ah8_en, ufs_v24_cap_ah8, ver, hce,
 		    ufs_v24_hwcg_mask, hc_in, ufs_v24_scale_err, ufs_v24_io_err_latch);
 		ufs_v24_ah8_ready = (ah8_blk == 0u);
-		hc_say("ufs: v24: scale=%u(rdy=%u,rcgs=%u) ah8=%u(cap=%u,ver=%#x,rdy=%u,blk=%#x) boot_ahit=%#x ah8_cfg=%#x hwcg=%#x dark_hold=%ums\n",
-		    ufs_v24_scale_en ? 1u : 0u, ufs_v24_scale_ready ? 1u : 0u, scalable,
+		uint32_t scale_blk = ufs_w71_scale_block_mask(scale_arg, ufs_v24_ah8_ready, scalable, boot_lvl,
+		    ufs_v24_scale_err, ufs_v24_io_err_latch);
+		ufs_v24_scale_ready = ufs_w71_scale_ready(scale_arg, ufs_v24_ah8_ready, gcc_page != 0, scalable,
+		    boot_lvl, ufs_v24_scale_err, ufs_v24_io_err_latch);
+		hc_say("ufs: v24: scale=%u(rdy=%u,rcgs=%u,blk=%#x) ah8=%u(cap=%u,ver=%#x,rdy=%u,blk=%#x) boot_ahit=%#x ah8_cfg=%#x hwcg=%#x dark_hold=%ums\n",
+		    scale_arg, ufs_v24_scale_ready ? 1u : 0u, scalable, scale_blk,
 		    ufs_v24_ah8_en ? 1u : 0u, ufs_v24_cap_ah8 ? 1u : 0u, ver, ufs_v24_ah8_ready ? 1u : 0u, ah8_blk,
 		    ufs_v24_boot_ahit, ufs_v24_boot_ah8_cfg, ufs_v24_hwcg_mask, ufs_v24_dark_hold_ms);
+	} else {
+		ufs_v24_ah8_ready = false;
+		ufs_v24_scale_ready = ufs_w71_scale_ready(scale_arg, false, gcc_page != 0, scalable,
+		    boot_lvl, ufs_v24_scale_err, ufs_v24_io_err_latch);
 	}
 }
 
@@ -2245,10 +2436,16 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 	uint32_t cur_cfg = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) : ufs_v24_boot_ah8_cfg;
 	uint32_t ah8_blk = ufs_v31_ah8_block_mask(ufs_v24_ah8_en, ufs_v24_cap_ah8, ufs_v31_ver, ufs_v31_hce,
 	    ufs_v24_hwcg_mask, hc_in, ufs_v24_scale_err, ufs_v24_io_err_latch);
+	uint32_t scale_blk = ufs_w71_scale_block_mask(ufs_w71_scale_arg, ufs_v24_ah8_ready,
+	    ufs_w71_scalable_rcgs, ufs_v24_boot_lvl, ufs_v24_scale_err, ufs_v24_io_err_latch);
+	int32_t hw_axi = ufs_w71_live_rcg_mhz(UFS_RCG_AXI);
+	int32_t hw_uni = ufs_w71_live_rcg_mhz(UFS_RCG_UNIPRO);
+	int32_t hw_ice = ufs_w71_live_rcg_mhz(UFS_RCG_ICE);
 
 	return snprintf(buf, cap,
 	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u io_err_latch=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x"
-	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu bw_ms=%u ah8_ref=%u arm_sk=%llu ah8_blk=0x%x dark_poke=%llu",
+	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu bw_ms=%u ah8_ref=%u arm_sk=%llu ah8_blk=0x%x dark_poke=%llu"
+	    " scale_blk=0x%x hw_mhz=%d/%d/%d slow_r=%llu",
 	    os_atomic_load(&ufs_v24_scaled_down, relaxed) ? 1u : 0u,
 	    (unsigned long long)ufs_v24_scale_dn, (unsigned long long)ufs_v24_scale_up,
 	    ufs_v24_scale_err, ufs_v24_io_err_latch, ufs_v24_cap_ah8 ? 1u : 0u,
@@ -2257,7 +2454,9 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 	    ufs_v24_eff_hold_ms, (unsigned long long)ufs_v24_thrash_ext,
 	    ufs_v26_last_gate_ms, ufs_v26_ah8_refused,
 	    (unsigned long long)__atomic_load_n(&ufs_v28_idle_arm_skips, __ATOMIC_RELAXED),
-	    ah8_blk, (unsigned long long)__atomic_load_n(&ufs_v31_dark_pokes, __ATOMIC_RELAXED));
+	    ah8_blk, (unsigned long long)__atomic_load_n(&ufs_v31_dark_pokes, __ATOMIC_RELAXED),
+	    scale_blk, hw_axi, hw_uni, hw_ice,
+	    (unsigned long long)os_atomic_load(&ufs_w71_slow_reads, relaxed));
 }
 
 bool
@@ -2388,6 +2587,180 @@ ufshc_v31_poke_dark_idle(void)
 		(void)thread_call_enter(ufs_idle_call);
 	}
 }
+
+/*
+ * Wave-71 safe local read-only UIC DME_GET (0x01) probe:
+ *   - Caller holds hc_lock, hc_in == true, UTRLDBR == 0, UTMRLDBR == 0, take_back == 0.
+ *   - NEVER reads 0x38..0x48 (clear-on-read UIC error registers) and NEVER sends wire frames.
+ *   - Clears ONLY IS.UCCS (bit 10) before & after our own DME_GET, preserving all other IS bits.
+ */
+static int
+ufshc_w71_dme_get_locked(uint16_t attr, uint16_t gen_sel, uint32_t *val_out)
+{
+	uint64_t t0;
+	uint32_t res;
+
+	if (hc == 0 || val_out == NULL) {
+		return ENXIO;
+	}
+	for (t0 = mach_absolute_time(); (hc_read(UFSHC_HCS) & HCS_UCRDY) == 0u;) {
+		if (hc_us_since(t0) >= 1000ULL) {
+			return EBUSY;
+		}
+		__builtin_arm_yield();
+	}
+	if ((hc_read(UFSHC_IS) & IS_UCCS) != 0u) {
+		hc_write(UFSHC_IS, IS_UCCS);
+	}
+	hc_write(UFSHC_UICCMDARG1, ((uint32_t)attr << 16) | (uint32_t)gen_sel);
+	hc_write(UFSHC_UICCMDARG2, 0u);
+	hc_write(UFSHC_UICCMDARG3, 0u);
+	hc_write(UFSHC_UICCMD, UIC_CMD_DME_GET);
+	for (t0 = mach_absolute_time(); (hc_read(UFSHC_IS) & IS_UCCS) == 0u;) {
+		if (hc_us_since(t0) >= 5000ULL) {
+			return ETIMEDOUT;
+		}
+		__builtin_arm_yield();
+	}
+	res = hc_read(UFSHC_UICCMDARG2) & 0xffu;
+	*val_out = hc_read(UFSHC_UICCMDARG3);
+	hc_write(UFSHC_IS, IS_UCCS);
+	return (res == 0u) ? 0 : EIO;
+}
+
+static bool
+ufshc_w71_probe_link(bool log_once)
+{
+	struct ufs_w71_link_snap snap;
+	bool live = false;
+
+	if (!hc_usable || !hc_in || hc_closed || hc_dead ||
+	    __atomic_load_n(&ufs_power_quiesced, __ATOMIC_ACQUIRE) || hc == 0) {
+		return false;
+	}
+	/* Strict lock order: ufshc_power_io_begin() (ufs_power_lock) BEFORE hc_lock! */
+	ufshc_power_io_begin();
+	for (unsigned attempt = 0; attempt < 15u; attempt++) {
+		lck_mtx_lock(&hc_lock);
+		if (ufs_w71_dme_probe_allowed(hc_usable, hc_in, hc_closed, hc_dead,
+		    __atomic_load_n(&ufs_power_quiesced, __ATOMIC_ACQUIRE),
+		    hc_loader.take_back != NULL ? *hc_loader.take_back : 1u,
+		    hc_in_flight, hc_read(UFSHC_UTRLDBR), hc_read(UFSHC_UTMRLDBR),
+		    hc_read(UFSHC_HCS))) {
+			struct ufs_w71_link_snap tmp;
+			uint32_t v = 0;
+			int e = 0;
+
+			bzero(&tmp, sizeof(tmp));
+			if (ufshc_w71_dme_get_locked(UFS_MIB_PA_TXGEAR, 0u, &v) == 0) {
+				tmp.tx_gear = v;
+			} else {
+				e++;
+			}
+			if (ufshc_w71_dme_get_locked(UFS_MIB_PA_RXGEAR, 0u, &v) == 0) {
+				tmp.rx_gear = v;
+			} else {
+				e++;
+			}
+			if (ufshc_w71_dme_get_locked(UFS_MIB_PA_ACTIVETXDATALANES, 0u, &v) == 0) {
+				tmp.tx_lanes = v;
+			} else {
+				e++;
+			}
+			if (ufshc_w71_dme_get_locked(UFS_MIB_PA_ACTIVERXDATALANES, 0u, &v) == 0) {
+				tmp.rx_lanes = v;
+			} else {
+				e++;
+			}
+			if (ufshc_w71_dme_get_locked(UFS_MIB_PA_PWRMODE, 0u, &v) == 0) {
+				tmp.pwr_mode = v;
+			} else {
+				e++;
+			}
+			if (ufshc_w71_dme_get_locked(UFS_MIB_PA_HSSERIES, 0u, &v) == 0) {
+				tmp.hs_series = v;
+			} else {
+				e++;
+			}
+			if (ufshc_w71_dme_get_locked(UFS_MIB_PA_MAXRXHSGEAR, 0u, &v) == 0) {
+				tmp.max_rx_gear = v;
+			}
+			if (ufshc_w71_dme_get_locked(UFS_MIB_TX_FSM_STATE, 0u, &v) == 0) {
+				tmp.tx_fsm = v;
+			}
+			/* Optional QCOM vendor attributes: never fail standard PA_* telemetry */
+			tmp.core_clk_ctrl = (ufshc_w71_dme_get_locked(UFS_MIB_DME_VS_CORE_CLK_CTRL, 0u, &v) == 0) ? v : 0xffffffffu;
+			tmp.clk_40ns = (ufshc_w71_dme_get_locked(UFS_MIB_PA_VS_CORE_CLK_40NS, 0u, &v) == 0) ? v : 0xffffffffu;
+
+			ufs_w71_link.probes++;
+			if (e == 0) {
+				tmp.valid = true;
+				tmp.probes = ufs_w71_link.probes;
+				tmp.errs = ufs_w71_link.errs;
+				ufs_w71_link = tmp;
+				snap = tmp;
+				live = true;
+			} else {
+				ufs_w71_link.errs += (uint32_t)e;
+				snap = ufs_w71_link;
+			}
+			lck_mtx_unlock(&hc_lock);
+			break;
+		}
+		lck_mtx_unlock(&hc_lock);
+		IOSleep(2);
+	}
+	ufshc_power_io_end();
+	if (live && log_once) {
+		bool healthy = ufs_w71_link_is_hs_healthy(snap.tx_gear, snap.rx_gear,
+		    snap.tx_lanes, snap.rx_lanes, snap.pwr_mode);
+		hc_say("ufs: w71: link tx_g=%u rx_g=%u tx_l=%u rx_l=%u pwr=%#x hs_ser=%u max_rx_g=%u tx_fsm=%u core_clk=%#x clk40ns=%#x healthy=%u\n",
+		    snap.tx_gear, snap.rx_gear, snap.tx_lanes, snap.rx_lanes, snap.pwr_mode,
+		    snap.hs_series, snap.max_rx_gear, snap.tx_fsm, snap.core_clk_ctrl, snap.clk_40ns,
+		    healthy ? 1u : 0u);
+	}
+	return live;
+}
+
+static int
+sysctl_nx789j_ufs_link(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	struct ufs_w71_link_snap snap;
+	bool live = ufshc_w71_probe_link(false);
+	char buf[384];
+	int32_t hw_axi = ufs_w71_live_rcg_mhz(UFS_RCG_AXI);
+	int32_t hw_uni = ufs_w71_live_rcg_mhz(UFS_RCG_UNIPRO);
+	int32_t hw_ice = ufs_w71_live_rcg_mhz(UFS_RCG_ICE);
+	int len;
+
+	lck_mtx_lock(&hc_lock);
+	snap = ufs_w71_link;
+	lck_mtx_unlock(&hc_lock);
+
+	bool healthy = snap.valid && ufs_w71_link_is_hs_healthy(snap.tx_gear, snap.rx_gear,
+	    snap.tx_lanes, snap.rx_lanes, snap.pwr_mode);
+	bool pwm = snap.valid && ufs_w71_link_is_pwm_fallback(snap.pwr_mode);
+	len = snprintf(buf, sizeof(buf),
+	    "valid=%u live=%u healthy=%u pwm=%u tx_g=%u rx_g=%u tx_l=%u rx_l=%u pwr=0x%x hs_ser=%u max_rx_g=%u"
+	    " tx_fsm=%u core_clk=0x%x clk40ns=0x%x hw_mhz=%d/%d/%d slow_r=%llu probes=%llu errs=%u",
+	    snap.valid ? 1u : 0u, live ? 1u : 0u, healthy ? 1u : 0u, pwm ? 1u : 0u,
+	    snap.tx_gear, snap.rx_gear, snap.tx_lanes, snap.rx_lanes, snap.pwr_mode,
+	    snap.hs_series, snap.max_rx_gear, snap.tx_fsm, snap.core_clk_ctrl, snap.clk_40ns,
+	    hw_axi, hw_uni, hw_ice,
+	    (unsigned long long)os_atomic_load(&ufs_w71_slow_reads, relaxed),
+	    (unsigned long long)snap.probes, snap.errs);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_ufs_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_ufs_link, "A", "NX789J UFS UniPro/M-PHY read-only DME_GET link gear & live RCG telemetry");
 
 static struct hc_slot *
 hc_take(bool wait)
@@ -2899,6 +3272,7 @@ ufshc_switch_in(bool prove)
 			hc_off();
 			return e;
 		}
+		(void)ufshc_w71_probe_link(true);
 	}
 	return 0;
 }
