@@ -205,7 +205,7 @@ def classify_subsystem(rel_path: str) -> str:
         return "cam"
     if any(k in name for k in ("_bb_", "mpss", "ipa_v55", "ipsec_", "commcenter", "voice_audio")):
         return "bb"
-    if any(k in name for k in ("keystore", "acm_", "bio_", "fingerprint", "fp_f2", "gps_", "location_", "sensors_", "effaceable", "sep_")):
+    if any(k in name for k in ("keystore", "acm_", "bio_", "fingerprint", "fp_f2", "fp_enroll", "gps_", "location_", "sensors_", "effaceable", "sep_")):
         return "bio"
     if any(k in name for k in ("_bt_", "btaudio", "audio_", "audiomxd", "hearing_mode")):
         return "bt"

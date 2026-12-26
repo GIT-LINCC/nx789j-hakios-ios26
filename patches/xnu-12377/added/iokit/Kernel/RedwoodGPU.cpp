@@ -42,12 +42,13 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+#include <mach/vm_statistics.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "MiniIOSurface.h"
 #include <vm/vm_kern_xnu.h>             /* dada: kmem_alloc for the allocation diagnostic (gemNew) */
-extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
+extern "C" unsigned int vm_page_free_count, vm_page_wire_count, memorystatus_available_pages;
 
 extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
 extern "C" kern_return_t kernel_thread_start_priority(
@@ -278,7 +279,96 @@ static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static TUNABLE(uint32_t, gGPUWaitSpinUs, "gpu_wait_spin_us", 40);
 static TUNABLE(uint32_t, gGPUWaitSpinBrightUs, "gpu_wait_spin_bright_us", 45);
 static TUNABLE_WRITEABLE(uint32_t, gGPUHostIocoher, "gpu_host_iocoher", 1);
+static TUNABLE_WRITEABLE(uint32_t, gGPULedgerAcct, "gpu_ledger_acct", 1);
+static TUNABLE_WRITEABLE(uint32_t, gGPUMemGuard, "gpu_mem_guard", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
+
+/* ---- Pure Wave-67 GPU memory ledger & anti-respring OOM guard helpers (host-testable, FP_ARITH=0) ---- */
+#define REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67     1024ull
+#define REDWOOD_GPU_MEM_FLOOR_MB_W67            448ull
+#define REDWOOD_GPU_MEM_POST_FLOOR_MB_W67       384ull
+#define REDWOOD_GPU_MEM_MAX_WIRED_PCT_W67       68u
+#define REDWOOD_GPU_MEM_RECLAIM_COOLDOWN_MS_W67 250u
+
+static inline uint64_t
+redwood_gpu_pages_to_mb_w67(uint64_t pages, uint64_t page_size_bytes)
+{
+	return (pages * page_size_bytes) >> 20;
+}
+
+static inline bool
+redwood_gpu_ledger_params_w67(uint32_t acct_en, bool to_pool, int * out_tag, uint32_t * out_flags)
+{
+	if (acct_en == 0u) {
+		if (out_tag != NULL) {
+			*out_tag = 0;
+		}
+		if (out_flags != NULL) {
+			*out_flags = 0u;
+		}
+		return false;
+	}
+	if (out_tag != NULL) {
+		*out_tag = kIOMemoryLedgerTagGraphics;
+	}
+	if (out_flags != NULL) {
+		*out_flags = VM_LEDGER_FLAG_FROM_KERNEL | (to_pool ? kIOMemoryLedgerFlagNoFootprint : 0u);
+	}
+	return true;
+}
+
+static inline bool
+redwood_gpu_mem_should_reclaim_w67(uint32_t guard_en, uint64_t avail_mb, uint64_t soft_reclaim_mb)
+{
+	if (guard_en == 0u) {
+		return false;
+	}
+	return avail_mb < soft_reclaim_mb;
+}
+
+static inline bool
+redwood_gpu_mem_allow_alloc_w67(uint32_t guard_en, bool is_compositor, uint64_t avail_mb,
+    uint64_t wired_mb, uint64_t total_mb, uint64_t req_bytes,
+    uint64_t floor_mb, uint64_t post_floor_mb, uint32_t max_wired_pct)
+{
+	if (guard_en == 0u || is_compositor) {
+		return true;
+	}
+	uint64_t req_mb = (req_bytes >> 20) + (((req_bytes & ((1ull << 20) - 1ull)) != 0ull) ? 1ull : 0ull);
+	if (avail_mb < floor_mb) {
+		return false;
+	}
+	if (avail_mb < post_floor_mb || (avail_mb - post_floor_mb) < req_mb) {
+		return false;
+	}
+	if (total_mb != 0ull && max_wired_pct > 0u && max_wired_pct < 100u) {
+		uint64_t post_wired_mb = wired_mb + req_mb;
+		if (post_wired_mb < wired_mb || post_wired_mb > (UINT64_MAX / 100ull) ||
+		    post_wired_mb * 100ull > total_mb * (uint64_t) max_wired_pct) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static struct {
+	uint64_t credit_ok;
+	uint64_t credit_err;
+	uint64_t take_ok;
+	uint64_t take_err;
+	uint64_t disown_ok;
+	uint64_t disown_err;
+	uint64_t prewarm_ok;
+	uint64_t prewarm_err;
+	uint64_t reclaim_cnt;
+	uint64_t reclaim_bytes;
+	uint64_t jetsam_cnt;
+	uint64_t jetsam_bytes;
+	uint64_t guard_deny;
+	uint32_t last_err;
+} gGPUMemStatW67;
+static uint64_t gGPUPressureReclaimNs;
+/* ---- End pure Wave-67 GPU memory ledger & anti-respring OOM guard helpers --------------------------- */
 
 /*
  * Pure-integer adaptive Ring-0 compositor hazard wait budget (host-testable, FP_ARITH=0):
@@ -1488,13 +1578,43 @@ gpuZeroPoolSubmitBatch(struct gpu_zpool_batch * batch)
 		(void)hakios_dada_gpu_dark_reclaim_level(&targetCapMb);
 	}
 	bool allowEnqueue = (targetCapMb != 0ull);
+	uint64_t availMb = redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE);
+	if (redwood_gpu_mem_should_reclaim_w67(__atomic_load_n(&gGPUMemGuard, __ATOMIC_RELAXED),
+	    availMb, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67)) {
+		allowEnqueue = false;
+	}
 	struct redwood_zpool_item evicted[2 * GPU_ZPOOL_MID_SLOTS];
 	uint32_t evCount = 0;
 	bool wake = false;
-	if (gZeroPoolLock != NULL && allowEnqueue) {
+	bool eligible[GPU_ZPOOL_BATCH_MAX];
+	bool canPool = (gZeroPoolLock != NULL && allowEnqueue && gGPUZeroPool != 0 && !gGPUCached && gZeroPoolWorkerRunning);
+	int ltag = 0;
+	uint32_t lflags = 0;
+	bool doLedger = canPool &&
+	    redwood_gpu_ledger_params_w67(__atomic_load_n(&gGPULedgerAcct, __ATOMIC_RELAXED), true, &ltag, &lflags);
+	for (uint32_t i = 0; i < batch->count && i < GPU_ZPOOL_BATCH_MAX; i++) {
+		eligible[i] = false;
+		if (!canPool || batch->items[i].memory == NULL) {
+			continue;
+		}
+		if (doLedger) {
+			/* Disown from client task to kernel_task (no_footprint) strictly outside all GPU locks. */
+			IOReturn lkr = batch->items[i].memory->setOwnership(kernel_task, ltag, lflags);
+			if (lkr == kIOReturnSuccess) {
+				__atomic_fetch_add(&gGPUMemStatW67.disown_ok, 1ull, __ATOMIC_RELAXED);
+				eligible[i] = true;
+			} else {
+				__atomic_store_n(&gGPUMemStatW67.last_err, (uint32_t) lkr, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&gGPUMemStatW67.disown_err, 1ull, __ATOMIC_RELAXED);
+			}
+		} else {
+			eligible[i] = true;
+		}
+	}
+	if (canPool) {
 		IOLockLock(gZeroPoolLock);
-		for (uint32_t i = 0; i < batch->count; i++) {
-			if (batch->items[i].memory != NULL &&
+		for (uint32_t i = 0; i < batch->count && i < GPU_ZPOOL_BATCH_MAX; i++) {
+			if (eligible[i] && batch->items[i].memory != NULL &&
 			    redwood_zpool_enqueue_pending(&gZeroPoolCore, batch->items[i].memory,
 			        batch->items[i].size, gGPUZeroPool != 0 && !gGPUCached && gZeroPoolWorkerRunning,
 			        evicted, 2 * GPU_ZPOOL_MID_SLOTS, &evCount)) {
@@ -1540,7 +1660,7 @@ gpuZeroPoolTake(uint64_t size)
 
 /* Drain ready_clean + pending_zero OUTSIDE gGPULock; release descriptors outside all locks. */
 static uint64_t
-gpuZeroPoolDrain(bool markShutdown)
+gpuZeroPoolDrainEx(bool markShutdown, bool tryLock)
 {
 	struct redwood_zpool_item drained[2 * GPU_ZPOOL_SLOTS];
 	uint32_t count = 0;
@@ -1549,7 +1669,13 @@ gpuZeroPoolDrain(bool markShutdown)
 	if (gZeroPoolLock == NULL) {
 		return 0;
 	}
-	IOLockLock(gZeroPoolLock);
+	if (tryLock) {
+		if (!IOLockTryLock(gZeroPoolLock)) {
+			return 0;
+		}
+	} else {
+		IOLockLock(gZeroPoolLock);
+	}
 	count = redwood_zpool_drain(&gZeroPoolCore, drained, 2 * GPU_ZPOOL_SLOTS, markShutdown, &freed);
 	if (markShutdown) {
 		IOLockWakeup(gZeroPoolLock, &gZeroPoolCore, false);
@@ -1563,12 +1689,29 @@ gpuZeroPoolDrain(bool markShutdown)
 	return freed;
 }
 
+static uint64_t
+gpuZeroPoolDrain(bool markShutdown)
+{
+	return gpuZeroPoolDrainEx(markShutdown, false);
+}
+
+static uint64_t
+gpuZeroPoolDrainTry(void)
+{
+	return gpuZeroPoolDrainEx(false, true);
+}
+
 static void
 redwood_gpu_zpool_worker(void * arg __unused, wait_result_t wr __unused)
 {
 	/* Optional low-priority boot pre-warm of 32 MiB blocks (aborts on reclaim or shutdown). */
 	uint32_t prewarmTarget = gGPUZeroPrewarm > GPU_ZPOOL_BIG_SLOTS ? GPU_ZPOOL_BIG_SLOTS : gGPUZeroPrewarm;
 	for (uint32_t pw = 0; pw < prewarmTarget; pw++) {
+		uint64_t availMb = redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE);
+		if (redwood_gpu_mem_should_reclaim_w67(__atomic_load_n(&gGPUMemGuard, __ATOMIC_RELAXED),
+		    availMb, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67)) {
+			break;
+		}
 		uint64_t popGen = 0;
 		IOLockLock(gZeroPoolLock);
 		bool canPrewarm = redwood_zpool_begin_prewarm(&gZeroPoolCore, GPU_ZPOOL_BIG_BYTES,
@@ -1577,18 +1720,36 @@ redwood_gpu_zpool_worker(void * arg __unused, wait_result_t wr __unused)
 		if (!canPrewarm) {
 			break;
 		}
+		uint32_t acctEn = __atomic_load_n(&gGPULedgerAcct, __ATOMIC_RELAXED);
+		IOOptionBits prewarmOpts = kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache |
+		    (acctEn != 0u ? kIOMemoryPurgeable : 0u);
 		IOBufferMemoryDescriptor * mem = IOBufferMemoryDescriptor::inTaskWithOptions(NULL,
-		    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache,
-		    (vm_size_t) GPU_ZPOOL_BIG_BYTES, PAGE_SIZE);
+		    prewarmOpts, (vm_size_t) GPU_ZPOOL_BIG_BYTES, PAGE_SIZE);
 		bool zeroedOk = false;
-		if (mem != NULL && mem->prepare() == kIOReturnSuccess) {
-			IOMemoryMap * passing = mem->map(kIOMapAnywhere | kIOMapDefaultCache);
-			if (passing != NULL) {
-				bzero((void *) passing->getVirtualAddress(), (size_t) GPU_ZPOOL_BIG_BYTES);
-				redwood_gpu_to_memory((void *) passing->getVirtualAddress(), GPU_ZPOOL_BIG_BYTES);
-				redwood_gpu_to_memory(NULL, 0);
-				passing->release();
-				zeroedOk = true;
+		if (mem != NULL) {
+			int ltag = 0;
+			uint32_t lflags = 0;
+			bool tagOk = true;
+			if (redwood_gpu_ledger_params_w67(acctEn, true, &ltag, &lflags)) {
+				/* Tag as GRAPHICS + NO_FOOTPRINT strictly BEFORE prepare() while resident_page_count == 0. */
+				IOReturn lkr = mem->setOwnership(kernel_task, ltag, lflags);
+				if (lkr == kIOReturnSuccess) {
+					__atomic_fetch_add(&gGPUMemStatW67.prewarm_ok, 1ull, __ATOMIC_RELAXED);
+				} else {
+					__atomic_store_n(&gGPUMemStatW67.last_err, (uint32_t) lkr, __ATOMIC_RELAXED);
+					__atomic_fetch_add(&gGPUMemStatW67.prewarm_err, 1ull, __ATOMIC_RELAXED);
+					tagOk = false;
+				}
+			}
+			if (tagOk && mem->prepare() == kIOReturnSuccess) {
+				IOMemoryMap * passing = mem->map(kIOMapAnywhere | kIOMapDefaultCache);
+				if (passing != NULL) {
+					bzero((void *) passing->getVirtualAddress(), (size_t) GPU_ZPOOL_BIG_BYTES);
+					redwood_gpu_to_memory((void *) passing->getVirtualAddress(), GPU_ZPOOL_BIG_BYTES);
+					redwood_gpu_to_memory(NULL, 0);
+					passing->release();
+					zeroedOk = true;
+				}
 			}
 		}
 		struct redwood_zpool_item evicted[GPU_ZPOOL_MAX_BUCKET_SLOTS];
@@ -1984,6 +2145,8 @@ class RedwoodGPUUserClient : public IOUserClient
 	IOReturn show(const struct redwood_show * request);
 
 public:
+	static void snapshotMemTotals(uint32_t * clients_out, uint64_t * bo_bytes_out, uint64_t * kept_bytes_out);
+	static uint64_t jetsamReclaimAll(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -2400,11 +2563,12 @@ RedwoodGPUUserClient::reclaimMemory(uint64_t needed)
 	uint32_t given = 0, clients = 0;
 	bool sawSelf = false, needTlbFlush = false;
 
-	/* First drain idle global async zero-pool outside gGPULock and start 30 s VM-reclaim refill cooldown. */
+	/* First drain idle global async zero-pool & MiniIOSurface kept pool outside gGPULock, and start 30 s refill cooldown. */
 	if (hakios_dada_gpu_ready()) {
 		hakios_dada_gpu_note_vm_reclaim();
 	}
 	kept += gpuZeroPoolDrain(false);
+	kept += MiniIOSurfaceDrainKept(false);
 
 	IOLockLock(gGPULock);
 	for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
@@ -2625,6 +2789,11 @@ RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64
 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
 		return false;
 	}
+	if (redwood_gpu_mem_should_reclaim_w67(__atomic_load_n(&gGPUMemGuard, __ATOMIC_RELAXED),
+	    redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE),
+	    REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67)) {
+		return false;
+	}
 	for (;;) {
 		struct gpu_kept * oldest = NULL;
 
@@ -2750,25 +2919,114 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 	gpuZeroPoolSubmitBatch(&zbatch);
 
 	/*
+	 * Wave-67 proactive pressure reclaim (strictly outside gGPULock): drain idle zpool, fKept[],
+	 * and MiniIOSurface kept buffers before low available memory reaches Jetsam's foreground band.
+	 */
+	uint32_t guardEn = __atomic_load_n(&gGPUMemGuard, __ATOMIC_RELAXED);
+	uint64_t availMb = redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE);
+	if (redwood_gpu_mem_should_reclaim_w67(guardEn, availMb, REDWOOD_GPU_MEM_SOFT_RECLAIM_MB_W67)) {
+		uint64_t nowNs = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+		uint64_t lastNs = __atomic_load_n(&gGPUPressureReclaimNs, __ATOMIC_RELAXED);
+		if (lastNs == 0 || nowNs - lastNs >= (uint64_t) REDWOOD_GPU_MEM_RECLAIM_COOLDOWN_MS_W67 * NSEC_PER_MSEC) {
+			if (__atomic_compare_exchange_n(&gGPUPressureReclaimNs, &lastNs, nowNs, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+				uint64_t goal = size < (64ull << 20) ? (64ull << 20) : size;
+				uint64_t freed = reclaimMemory(goal);
+				if (freed != 0) {
+					__atomic_fetch_add(&gGPUMemStatW67.reclaim_cnt, 1ull, __ATOMIC_RELAXED);
+					__atomic_fetch_add(&gGPUMemStatW67.reclaim_bytes, freed, __ATOMIC_RELAXED);
+				}
+			}
+		}
+	}
+
+	/*
 	 * Fast path (Phase G11-G1): pop an already-prepared, background-zeroed & dc-civac-flushed
 	 * WC descriptor from ready_clean. Coherent cached BOs bypass WC zero-pool strictly.
 	 */
 	if (!wantCoherent) {
 		memory = gpuZeroPoolTake(size);
+		if (memory != NULL) {
+			int ltag = 0;
+			uint32_t lflags = 0;
+			if (redwood_gpu_ledger_params_w67(__atomic_load_n(&gGPULedgerAcct, __ATOMIC_RELAXED), false, &ltag, &lflags) &&
+			    fTask != TASK_NULL && fTask == current_task()) {
+				IOReturn lkr = memory->setOwnership(fTask, ltag, lflags);
+				if (lkr == kIOReturnSuccess) {
+					__atomic_fetch_add(&gGPUMemStatW67.take_ok, 1ull, __ATOMIC_RELAXED);
+				} else {
+					__atomic_store_n(&gGPUMemStatW67.last_err, (uint32_t) lkr, __ATOMIC_RELAXED);
+					__atomic_fetch_add(&gGPUMemStatW67.take_err, 1ull, __ATOMIC_RELAXED);
+					memory->release();
+					memory = NULL;
+				}
+			}
+		}
 	}
 	if (memory == NULL) {
+		/*
+		 * Wave-67 anti-respring wired headroom guard: never block backboardd (!fYields); for
+		 * apps/games, enforce available-RAM floor and wired-RAM ceiling after synchronous reclaim
+		 * so unmanaged wired pressure cannot starve hotd/redwood_thpd/SpringBoard/backboardd.
+		 */
+		uint64_t totalMb = max_mem >> 20;
+		uint64_t wiredMb = redwood_gpu_pages_to_mb_w67((uint64_t) vm_page_wire_count, PAGE_SIZE);
+		availMb = redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE);
+		if (!redwood_gpu_mem_allow_alloc_w67(guardEn, !fYields, availMb, wiredMb, totalMb, size,
+		    REDWOOD_GPU_MEM_FLOOR_MB_W67, REDWOOD_GPU_MEM_POST_FLOOR_MB_W67,
+		    REDWOOD_GPU_MEM_MAX_WIRED_PCT_W67)) {
+			uint64_t goal = size < (64ull << 20) ? (64ull << 20) : size;
+			uint64_t freed = reclaimMemory(goal);
+			if (freed != 0) {
+				__atomic_fetch_add(&gGPUMemStatW67.reclaim_cnt, 1ull, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&gGPUMemStatW67.reclaim_bytes, freed, __ATOMIC_RELAXED);
+			}
+			availMb = redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE);
+			wiredMb = redwood_gpu_pages_to_mb_w67((uint64_t) vm_page_wire_count, PAGE_SIZE);
+			if (!redwood_gpu_mem_allow_alloc_w67(guardEn, !fYields, availMb, wiredMb, totalMb, size,
+			    REDWOOD_GPU_MEM_FLOOR_MB_W67, REDWOOD_GPU_MEM_POST_FLOOR_MB_W67,
+			    REDWOOD_GPU_MEM_MAX_WIRED_PCT_W67)) {
+				uint64_t denies = __atomic_fetch_add(&gGPUMemStatW67.guard_deny, 1ull, __ATOMIC_RELAXED) + 1ull;
+				if (denies <= 8ull || (denies & 63ull) == 0ull) {
+					IOLog("RedwoodGPU: mem-guard denied %llu KB for pid %d (avail=%lluMB wired=%llu/%lluMB client=%lluMB deny=%llu)\n",
+					    size >> 10, fPid, availMb, wiredMb, totalMb, fBufferBytes >> 20, denies);
+				}
+				return kIOReturnNoMemory;
+			}
+		}
+
 		/*
 		 * dada: the memory is no task's (pageable, wired here by prepare(), mapped only into the client that asks for it), not
 		 * the kernel's: kernel buffers come from the kernel's shared data range, which the Metal clients' buffers filled until
 		 * every allocation of the system's, IOSurfaces' too, failed with KERN_NO_SPACE (g2k4, g2k5: about 1.2 GB of buffers, with
 		 * gigabytes of memory free). The zeroes are pushed out of the cache through a passing kernel mapping.
+		 * Wave-67: tag ownership to fTask (kIOMemoryLedgerTagGraphics) strictly BEFORE prepare() so XNU credits
+		 * fTask's graphics_footprint and phys_footprint (enabling os_proc_available_memory() & per-app Jetsam HWM).
 		 */
 		for (int attempt = 0; attempt < 2; attempt++) {
-			memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
-			    ((gGPUCached || wantCoherent) ? kIOMapDefaultCache : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
-			if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
-				memory->release();
-				memory = NULL;
+			uint32_t acctEn = __atomic_load_n(&gGPULedgerAcct, __ATOMIC_RELAXED);
+			IOOptionBits allocOpts = kIODirectionInOut | kIOMemoryPageable |
+			    (acctEn != 0u ? kIOMemoryPurgeable : 0u) |
+			    ((gGPUCached || wantCoherent) ? kIOMapDefaultCache : kIOMapWriteCombineCache);
+			memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, allocOpts, (vm_size_t) size, PAGE_SIZE);
+			if (memory != NULL) {
+				int ltag = 0;
+				uint32_t lflags = 0;
+				if (redwood_gpu_ledger_params_w67(acctEn, false, &ltag, &lflags) &&
+				    fTask != TASK_NULL && fTask == current_task()) {
+					IOReturn lkr = memory->setOwnership(fTask, ltag, lflags);
+					if (lkr == kIOReturnSuccess) {
+						__atomic_fetch_add(&gGPUMemStatW67.credit_ok, 1ull, __ATOMIC_RELAXED);
+					} else {
+						__atomic_store_n(&gGPUMemStatW67.last_err, (uint32_t) lkr, __ATOMIC_RELAXED);
+						__atomic_fetch_add(&gGPUMemStatW67.credit_err, 1ull, __ATOMIC_RELAXED);
+					}
+				}
+				if (memory->prepare() != kIOReturnSuccess) {
+					memory->release();
+					memory = NULL;
+				}
 			}
 			if (memory != NULL || attempt != 0 || reclaimMemory(size) == 0) {
 				break;
@@ -3953,3 +4211,170 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	}
 	return ret;
 }
+
+void
+RedwoodGPUUserClient::snapshotMemTotals(uint32_t * clients_out, uint64_t * bo_bytes_out, uint64_t * kept_bytes_out)
+{
+	uint32_t clients = 0;
+	uint64_t boBytes = 0, keptBytes = 0;
+
+	if (gGPULock != NULL) {
+		IOLockLock(gGPULock);
+		for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+			RedwoodGPUUserClient * c = gGPUClients[i];
+			if (c == NULL || c->fClosed) {
+				continue;
+			}
+			clients++;
+			boBytes += c->fBufferBytes;
+			keptBytes += c->fKeptBytes;
+		}
+		IOLockUnlock(gGPULock);
+	}
+	if (clients_out != NULL) {
+		*clients_out = clients;
+	}
+	if (bo_bytes_out != NULL) {
+		*bo_bytes_out = boBytes;
+	}
+	if (kept_bytes_out != NULL) {
+		*kept_bytes_out = keptBytes;
+	}
+}
+
+uint64_t
+RedwoodGPUUserClient::jetsamReclaimAll(void)
+{
+	uint64_t freed = 0;
+
+	if (hakios_dada_gpu_ready()) {
+		hakios_dada_gpu_note_vm_reclaim();
+	}
+	freed += gpuZeroPoolDrainTry();
+	freed += MiniIOSurfaceDrainKept(true);
+	if (gGPULock == NULL || !IOLockTryLock(gGPULock)) {
+		return freed;
+	}
+	IOMemoryDescriptor * releaseList[64];
+	uint32_t releaseCount = 0;
+	bool needTlbFlush = false;
+
+	for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+		RedwoodGPUUserClient * c = gGPUClients[i];
+		if (c == NULL || c->fClosed) {
+			continue;
+		}
+		c->reap(NULL);
+		for (uint32_t k = 0; k < GPU_KEPT && releaseCount < 64u; k++) {
+			struct gpu_kept * kept = &c->fKept[k];
+			if (kept->memory == NULL) {
+				continue;
+			}
+			if (redwood_gpu_ready()) {
+				if (hakios_dada_gpu_ready()) {
+					dada_gpu_unmap_deferred(kept->address, kept->size);
+				} else {
+					redwood_gpu_unmap(kept->address, kept->size);
+				}
+				redwood_gpu_address_free(kept->address, kept->size);
+				needTlbFlush = true;
+			}
+			releaseList[releaseCount++] = kept->memory;
+			freed += kept->size;
+			kept->memory = NULL;
+			c->fKeptBytes -= kept->size;
+		}
+	}
+	if (needTlbFlush && redwood_gpu_ready() && hakios_dada_gpu_ready()) {
+		dada_gpu_tlb_flush();
+	}
+	IOLockUnlock(gGPULock);
+	for (uint32_t r = 0; r < releaseCount; r++) {
+		releaseList[r]->release();
+	}
+	return freed;
+}
+
+extern "C" uint64_t
+redwood_gpu_jetsam_reclaim(void)
+{
+	if (__atomic_load_n(&gGPUMemGuard, __ATOMIC_RELAXED) == 0u) {
+		return 0;
+	}
+	uint64_t freed = RedwoodGPUUserClient::jetsamReclaimAll();
+	__atomic_fetch_add(&gGPUMemStatW67.jetsam_cnt, 1ull, __ATOMIC_RELAXED);
+	if (freed != 0) {
+		__atomic_fetch_add(&gGPUMemStatW67.jetsam_bytes, freed, __ATOMIC_RELAXED);
+	}
+	return freed;
+}
+
+static int
+sysctl_redwood_gpu_mem_stats SYSCTL_HANDLER_ARGS
+{
+	char buf[512];
+	uint32_t clients = 0;
+	uint64_t boBytes = 0, keptBytes = 0, zpoolBytes = 0;
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	RedwoodGPUUserClient::snapshotMemTotals(&clients, &boBytes, &keptBytes);
+	if (gZeroPoolLock != NULL) {
+		IOLockLock(gZeroPoolLock);
+		zpoolBytes = gZeroPoolCore.big.ready_bytes + gZeroPoolCore.big.pending_bytes +
+		    gZeroPoolCore.big.in_flight_bytes + gZeroPoolCore.mid.ready_bytes +
+		    gZeroPoolCore.mid.pending_bytes + gZeroPoolCore.mid.in_flight_bytes;
+		IOLockUnlock(gZeroPoolLock);
+	}
+	uint64_t availMb = redwood_gpu_pages_to_mb_w67((uint64_t) memorystatus_available_pages, PAGE_SIZE);
+	uint64_t wiredMb = redwood_gpu_pages_to_mb_w67((uint64_t) vm_page_wire_count, PAGE_SIZE);
+	uint64_t totalMb = max_mem >> 20;
+	int len = snprintf(buf, sizeof(buf),
+	    "acct=%u guard=%u clients=%u bo_mb=%llu kept_mb=%llu zpool_mb=%llu "
+	    "avail_mb=%llu wired_mb=%llu total_mb=%llu "
+	    "credit_ok=%llu credit_err=%llu take_ok=%llu take_err=%llu "
+	    "disown_ok=%llu disown_err=%llu prewarm_ok=%llu prewarm_err=%llu "
+	    "reclaim_cnt=%llu reclaim_mb=%llu jetsam_cnt=%llu jetsam_mb=%llu guard_deny=%llu last_err=%#x",
+	    __atomic_load_n(&gGPULedgerAcct, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPUMemGuard, __ATOMIC_RELAXED),
+	    clients,
+	    (unsigned long long)(boBytes >> 20),
+	    (unsigned long long)(keptBytes >> 20),
+	    (unsigned long long)(zpoolBytes >> 20),
+	    (unsigned long long)availMb,
+	    (unsigned long long)wiredMb,
+	    (unsigned long long)totalMb,
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.credit_ok, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.credit_err, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.take_ok, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.take_err, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.disown_ok, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.disown_err, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.prewarm_ok, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.prewarm_err, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.reclaim_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)(__atomic_load_n(&gGPUMemStatW67.reclaim_bytes, __ATOMIC_RELAXED) >> 20),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.jetsam_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)(__atomic_load_n(&gGPUMemStatW67.jetsam_bytes, __ATOMIC_RELAXED) >> 20),
+	    (unsigned long long)__atomic_load_n(&gGPUMemStatW67.guard_deny, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPUMemStatW67.last_err, __ATOMIC_RELAXED));
+	if (len < 0) {
+		return EINVAL;
+	}
+	size_t outLen = (size_t) len < sizeof(buf) ? (size_t) len + 1 : sizeof(buf);
+	return SYSCTL_OUT(req, buf, outLen);
+}
+
+static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_ledger_acct,
+    CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gGPULedgerAcct, 0, "RedwoodGPU Wave-67 per-task kIOMemoryLedgerTagGraphics footprint accounting (1=on, 0=off)");
+static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_mem_guard,
+    CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gGPUMemGuard, 0, "RedwoodGPU Wave-67 proactive reclaim + wired headroom anti-respring guard (1=on, 0=off)");
+static SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_mem_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_redwood_gpu_mem_stats, "A", "RedwoodGPU Wave-67 memory ledger & anti-respring guard stats");

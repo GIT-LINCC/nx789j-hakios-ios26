@@ -30,6 +30,52 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	} else {
  		if ((max_mem > MEMORYSTATUS_SMALL_MEMORY_THRESHOLD) &&
  		    (max_mem <= MEMORYSTATUS_MEDIUM_MEMORY_THRESHOLD)) {
+@@ -4504,6 +4506,8 @@ memstat_check_system_health_and_kill_hwm(jetsam_state_t state)
+ /*
+  * Purge kernel memory caches
+  */
++extern uint64_t redwood_gpu_jetsam_reclaim(void) __attribute__((weak));
++
+ static void
+ memstat_purge_caches(jetsam_state_t state)
+ {
+@@ -4538,6 +4542,14 @@ memstat_purge_caches(jetsam_state_t state)
+ 	    vmdr_bytes_reclaimed >> 10);
+ #endif /* CONFIG_DEFERRED_RECLAIM */
+ 
++	if (redwood_gpu_jetsam_reclaim != NULL) {
++		uint64_t gpu_reclaimed = redwood_gpu_jetsam_reclaim();
++		if (gpu_reclaimed != 0) {
++			memorystatus_log("memorystatus: recovered %llu MB from RedwoodGPU/MiniIOSurface caches\n",
++			    (unsigned long long)(gpu_reclaimed >> 20));
++		}
++	}
++
+ 	/* TODO: estimate wired memory recovered from zone_gc */
+ 	memorystatus_log("memorystatus: trimming kernel zone allocator\n");
+ 	zone_gc_trim();
+@@ -4815,6 +4827,21 @@ memstat_do_priority_kill(jetsam_state_t state,
+ 		if (priority >= JETSAM_PRIORITY_BACKGROUND && !state->bg_approached) {
+ 			state->bg_approached = true;
+ 			memorystatus_broadcast_jetsam_pressure(kVMPressureBackgroundJetsam);
++		}
++		/*
++		 * Wave-67 anti-cascade guard: wait briefly (max 250 ms, early-exit as soon as
++		 * system health recovers) after killing a foreground app (Band 100..139) so async
++		 * exit page/compressor/GPU-BO teardown finishes before Jetsam marches into core
++		 * system daemons (hotd=140, redwood_thpd=150, SpringBoard=160, backboardd=170).
++		 */
++		if (priority >= JETSAM_PRIORITY_FOREGROUND && priority < 140) {
++			for (int settle = 0; settle < 10; settle++) {
++				struct memorystatus_system_health_s settle_health;
++				if (memstat_check_system_health(&settle_health)) {
++					break;
++				}
++				delay_for_interval(25, NSEC_PER_MSEC);
++			}
+ 		}
+ 	}
+ 	os_reason_free(jetsam_reason);
 diff --git a/config/MASTER b/config/MASTER
 --- a/config/MASTER
 +++ b/config/MASTER

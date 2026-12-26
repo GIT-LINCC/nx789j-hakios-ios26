@@ -185,6 +185,8 @@ MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);
 void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t * freeing, uint32_t * again);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
+/* Evict all non-busy kept surface buffers immediately under memory pressure (Wave-67); returns bytes freed. */
+extern "C" uint64_t MiniIOSurfaceDrainKept(bool try_lock);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (RedwoodGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 /* Clean & invalidate CPU D-cache covering a surface's pixel buffer (for GPU<->CPU coherency on non-coherent DMA). */
