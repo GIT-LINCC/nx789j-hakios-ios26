@@ -72,7 +72,7 @@
   - **排雷清单（按风险排序）**：
     - [ ] **① `DEVELOPMENT` vs 苹果 `RELEASE` 内核调试路径逐项清查**：除已修的 `proc_memstat_skip()` 与 `>=1 GiB` corpse 抑制外，系统排查 `kern_memorystatus.c`、`vm_compressor*`、调度与 IOKit 路径中所有 `#if DEVELOPMENT || DEBUG` 分支，清掉偏离苹果生产版 `RELEASE` 语义的放行/降速/崩溃逻辑
     - [ ] **② `metal2vulkan` 旧版 AIR 2.0–2.3 兼容缺口全面扫雷**：持续对照上游 `steelbrain/metal2vulkan` 最新提交（如 `d237a208` `air.get_array_size` 额外 level 参数、`9e3397cc` Metal 2.3 `simdgroup_async_copy` 等），批量补齐旧版 AIR intrinsic/签名升级，防止大型老引擎游戏进入深层场景后发生 `DeclaredSignatureMismatch` 闪退
-    - [ ] **③ `V53.plist` 静态内存预算与 `InactiveSoft` 策略复盘**：审视 `App.Override.Global`（`5120/5632 MiB`）、`InactiveSoft=256 MiB` 及 `keyboard-service (256/192)`、`widgetkit-extension (160/128)` 等静态阈值，验证多开重应用/大输入法/前台后台切换场景是否误杀或逼近 8 GiB 真机内存墙
+    - [ ] **③ `V53.plist` 静态内存预算、`InactiveSoft` 策略与 Freezer Swap 评估**：审视 `App.Override.Global`（`5120/5632 MiB`）、`InactiveSoft=256 MiB` 及 `keyboard-service (256/192)`、`widgetkit-extension (160/128)` 等静态阈值，验证多开重应用/大输入法/前台后台切换场景是否误杀或逼近 8 GiB 真机内存墙；并同步评估在已打通 UFS 4.0 原生并发（2.89 GB/s）的基础上启用 XNU 闪存冻结换出（`memorystatus_freeze` / `freezer_swap_enabled` -> `/private/var/vm/swapfile`）增强后台多开保活的可行性、`/private/var`（HFS+）加密 swapfile 稳定性与闪存写入损耗
     - [ ] **④ 启发式自动开关与白名单误判审计**：核查 `HeavyGame` 识别白名单、Wave-65 DPU 静态降刷（手柄游玩/低帧率视频/投屏等无触控持续画面场景是否误降刷）、Wave-62 自动充电分离与 Wave-63 自动低延迟音频（非游戏高 GPU 负载如视频剪辑/AI 渲染/导航是否误触发）
     - [x] **⑤ Wave-66 全局 `pri <= 20` 后台禁上 Prime 大核副作用评估**：已在 Wave-69 完成精确收敛（`hakios_cpu_idle.c`：`hakios_w69_bg_prime_iso_max_pri` 在亮屏活跃 GPU/算力突发期保留 `BG <= 10` 严格隔离，放行游戏 `UT 11..20` 如 UE `TaskGraphThreadBP` / `BackgroundThreadPool` 使用空闲 Prime；空闲/桌面/暗屏保持完整 `pri <= 20` 隔离）
     - [ ] **⑥ 升级重型 3A 验收基线**：凡涉及大型游戏/GPU/内存/调度的改动，验收不再止步于冷启首屏，须包含 ≥2 分钟真实运行采集并联合核查应用解密日志（如 `Client.log`）、`ramoops`/崩溃日志、帧连续性及 `footprint`/温控遥测
