@@ -1,0 +1,625 @@
+--- a/RedwoodDiskCacheLRU.h
++++ b/RedwoodDiskCacheLRU.h
+@@ -1,12 +1,14 @@
+ // SPDX-License-Identifier: MIT
+-// Phase G5 (M5a): Unified bounded-LRU persistent disk shader/pipeline cache pruner
+-// for /private/var/mobile/Library/Caches/RedwoodMetal/ (shared across Metal m2v + Turnip).
+-// Pure C++17 POSIX header — host-testable under ASan+UBSan and zero-overhead on iOS arm64e.
++// Phase G5 (M5a) + G65 (Wave-72): Unified bounded-LRU persistent disk shader/pipeline cache pruner
++// and stale runtime/primer garbage collector for /private/var/mobile/Library/Caches/RedwoodMetal/.
++// Pure C++17 POSIX header — host-testable under ASan+UBSan+TSan and zero-overhead on iOS arm64e.
+ #pragma once
+ 
+ #include <dirent.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
+@@ -14,6 +16,7 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -140,17 +143,15 @@
+             // Skip Mesa's self-managed shader cache subtrees to avoid racing with Mesa's
+             // own FOZ / multi-file LRU index; Mesa enforces MESA_SHADER_CACHE_MAX_SIZE itself.
+             if (leaf == "mesa" || leaf == "mesa_shader_cache" ||
+-                leaf == "mesa_shader_cache_db" || leaf == "mesa_shader_cache_sf") {
++                leaf == "mesa_shader_cache_db") {
+                 continue;
+             }
+-            // G17/v35 (C1): Skip metal2vulkan-runtime generation dirs (g0/, g1/, ...);
+-            // cache.rs enforces M2V_SHADER_CACHE_MB itself across two generations.
+-            if (isM2vGenerationDir(leaf)) {
+-                continue;
+-            }
+-            if (depth < opt.maxDepth) {
++            if (depth + 1 <= opt.maxDepth) {
+                 scanCacheDirRecursive(full, depth + 1, opt, nowSec, evictable, subDirsPostOrder, stats);
+-                subDirsPostOrder.push_back(full);
++                if (!isM2vGenerationDir(leaf) && leaf != "translations" && leaf != "renders" &&
++                    leaf != "m2v" && leaf.rfind("runtime-", 0) != 0) {
++                    subDirsPostOrder.push_back(full);
++                }
+             }
+             continue;
+         }
+@@ -245,5 +246,319 @@
+     return stats;
+ }
+ 
++// ---- Wave-72 (P0): Stale runtime-* directory GC, debug log reap & prime-* compaction ----
++
++struct StaleCacheGcOptions {
++    const char *activeRuntimeId = nullptr; // e.g. "g63-b7f25b7df24e" (keeps "runtime-" + activeRuntimeId)
++    const char *activeBuildId = nullptr;   // e.g. "g63-b7f25b7df24e-<turnip_uuid>" (compacts prime-*)
++    uint64_t staleRuntimeMinAgeSeconds = 300;  // Only reap dead runtime-* older than 5 min
++    uint64_t staleLogMaxAgeSeconds = 3600;     // Reap numeric pipelines-<pid>.log older than 1 h
++    uint64_t primeLogMaxBytes = 512ull << 10;  // Rotate prime.log when > 512 KiB
++    uint64_t primeLogKeepBytes = 128ull << 10; // Keep last 128 KiB on rotation
++    unsigned maxDepth = 6;
++    int64_t nowEpochSeconds = 0;               // 0 => time(nullptr)
++    bool allowTestRoot = false;
++};
++
++struct StaleCacheGcStats {
++    bool skipped = false;
++    uint64_t staleRuntimeDirsRemoved = 0;
++    uint64_t staleRuntimeFilesRemoved = 0;
++    uint64_t staleRuntimeBytesReclaimed = 0;
++    uint64_t staleLogsRemoved = 0;
++    uint64_t staleLogBytesReclaimed = 0;
++    uint64_t primeFilesCompacted = 0;
++    uint64_t primeLinesDropped = 0;
++    uint64_t primeBytesReclaimed = 0;
++    bool primeLogRotated = false;
++};
++
++inline bool isSafeRuntimeOrBuildToken(const char *s, size_t minLen, size_t maxLen) {
++    if (!s) return false;
++    const size_t n = strlen(s);
++    if (n < minLen || n > maxLen) return false;
++    for (size_t i = 0; i < n; ++i) {
++        const unsigned char c = static_cast<unsigned char>(s[i]);
++        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
++        if (!ok) return false;
++        if (c == '.' && i + 1 < n && s[i + 1] == '.') return false;
++    }
++    return true;
++}
++
++inline bool isNumericPipelineDebugLog(const std::string &leaf) {
++    static constexpr const char kPrefix[] = "pipelines-";
++    static constexpr const char kSuffix[] = ".log";
++    if (leaf.size() <= sizeof(kPrefix) - 1 + sizeof(kSuffix) - 1) return false;
++    if (leaf.rfind(kPrefix, 0) != 0 || !endsWithStr(leaf, kSuffix)) return false;
++    const size_t start = sizeof(kPrefix) - 1;
++    const size_t end = leaf.size() - (sizeof(kSuffix) - 1);
++    for (size_t i = start; i < end; ++i) {
++        if (leaf[i] < '0' || leaf[i] > '9') return false;
++    }
++    return true;
++}
++
++inline bool removeTreeSafeNoFollow(const std::string &dirPath, unsigned depth, unsigned maxDepth,
++                                   uint64_t &filesRemoved, uint64_t &bytesReclaimed) {
++    if (depth > maxDepth) return false;
++    struct stat dst = {};
++    if (lstat(dirPath.c_str(), &dst) != 0) return errno == ENOENT;
++    if (S_ISLNK(dst.st_mode)) {
++        return unlink(dirPath.c_str()) == 0 || errno == ENOENT;
++    }
++    if (!S_ISDIR(dst.st_mode)) {
++        const uint64_t sz = dst.st_size > 0 ? static_cast<uint64_t>(dst.st_size) : 0ull;
++        if (unlink(dirPath.c_str()) == 0) {
++            ++filesRemoved;
++            bytesReclaimed += sz;
++            return true;
++        }
++        return errno == ENOENT;
++    }
++
++    DIR *dir = opendir(dirPath.c_str());
++    if (!dir) return errno == ENOENT;
++    bool allOk = true;
++    while (dirent *ent = readdir(dir)) {
++        const char *name = ent->d_name;
++        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
++        const std::string child = dirPath + "/" + name;
++        struct stat cst = {};
++        if (lstat(child.c_str(), &cst) != 0) continue;
++        if (S_ISLNK(cst.st_mode)) {
++            if (unlink(child.c_str()) != 0 && errno != ENOENT) allOk = false;
++        } else if (S_ISDIR(cst.st_mode)) {
++            if (!removeTreeSafeNoFollow(child, depth + 1, maxDepth, filesRemoved, bytesReclaimed)) {
++                allOk = false;
++            }
++        } else {
++            const uint64_t sz = cst.st_size > 0 ? static_cast<uint64_t>(cst.st_size) : 0ull;
++            if (unlink(child.c_str()) == 0) {
++                ++filesRemoved;
++                bytesReclaimed += sz;
++            } else if (errno != ENOENT) {
++                allOk = false;
++            }
++        }
++    }
++    closedir(dir);
++    if (rmdir(dirPath.c_str()) != 0 && errno != ENOENT) {
++        allOk = false;
++    }
++    return allOk;
++}
++
++inline bool primeLineMatchesActiveBuild(const std::string &line, const std::string &buildPrefix) {
++    const size_t tab = line.rfind('\t');
++    if (tab == std::string::npos || tab + 1 >= line.size()) return false;
++    return line.compare(tab + 1, buildPrefix.size(), buildPrefix) == 0;
++}
++
++inline void compactPrimeStateFile(const std::string &path, const std::string &activeBuildId,
++                                  StaleCacheGcStats &stats) {
++    struct stat st = {};
++    if (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return;
++
++    const std::string buildPrefix = activeBuildId + "-prime";
++    FILE *in = fopen(path.c_str(), "rb");
++    if (!in) return;
++
++    std::vector<std::string> kept;
++    uint64_t dropped = 0;
++    std::string cur;
++    char buf[8192];
++    auto finishLine = [&]() {
++        while (!cur.empty() && (cur.back() == '\n' || cur.back() == '\r')) cur.pop_back();
++        if (cur.empty()) return;
++        if (primeLineMatchesActiveBuild(cur, buildPrefix)) {
++            kept.push_back(cur);
++        } else {
++            ++dropped;
++        }
++        cur.clear();
++    };
++    while (size_t n = fread(buf, 1, sizeof(buf), in)) {
++        for (size_t i = 0; i < n; ++i) {
++            if (buf[i] == '\n') {
++                finishLine();
++            } else {
++                cur.push_back(buf[i]);
++            }
++        }
++    }
++    finishLine();
++    fclose(in);
++
++    if (dropped == 0) return;
++
++    static std::atomic<uint64_t> gSeq{0};
++    const std::string tmpPath = path + ".gc." + std::to_string(static_cast<long long>(getpid())) +
++                                "." + std::to_string(gSeq.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
++    const int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
++    if (fd < 0) return;
++    FILE *out = fdopen(fd, "wb");
++    if (!out) {
++        close(fd);
++        (void)unlink(tmpPath.c_str());
++        return;
++    }
++    uint64_t newBytes = 0;
++    bool writeOk = true;
++    for (const std::string &line : kept) {
++        if (fwrite(line.data(), 1, line.size(), out) != line.size() || fputc('\n', out) == EOF) {
++            writeOk = false;
++            break;
++        }
++        newBytes += line.size() + 1ull;
++    }
++    if (fclose(out) != 0) writeOk = false;
++    if (!writeOk || rename(tmpPath.c_str(), path.c_str()) != 0) {
++        (void)unlink(tmpPath.c_str());
++        return;
++    }
++
++    const uint64_t oldBytes = static_cast<uint64_t>(st.st_size);
++    ++stats.primeFilesCompacted;
++    stats.primeLinesDropped += dropped;
++    if (oldBytes > newBytes) {
++        stats.primeBytesReclaimed += (oldBytes - newBytes);
++    }
++}
++
++inline void rotatePrimeLogIfOversized(const std::string &logPath, uint64_t maxBytes, uint64_t keepBytes,
++                                      StaleCacheGcStats &stats) {
++    if (maxBytes == 0 || keepBytes == 0 || keepBytes >= maxBytes) return;
++    struct stat st = {};
++    if (lstat(logPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
++    const uint64_t sz = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ull;
++    if (sz <= maxBytes) return;
++
++    FILE *in = fopen(logPath.c_str(), "rb");
++    if (!in) return;
++    const uint64_t offset = sz - keepBytes;
++    if (fseeko(in, static_cast<off_t>(offset), SEEK_SET) != 0) {
++        fclose(in);
++        return;
++    }
++    std::vector<char> tail(static_cast<size_t>(keepBytes));
++    const size_t got = fread(tail.data(), 1, tail.size(), in);
++    fclose(in);
++    if (got == 0) return;
++
++    // Advance past partial first line to keep clean line framing.
++    size_t start = 0;
++    while (start < got && tail[start] != '\n') ++start;
++    if (start + 1 < got) ++start;
++    else start = 0;
++
++    static std::atomic<uint64_t> gLogSeq{0};
++    const std::string tmpPath = logPath + ".gc." + std::to_string(static_cast<long long>(getpid())) +
++                                "." + std::to_string(gLogSeq.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
++    const int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
++    if (fd < 0) return;
++    FILE *out = fdopen(fd, "wb");
++    if (!out) {
++        close(fd);
++        (void)unlink(tmpPath.c_str());
++        return;
++    }
++    const size_t writeLen = got - start;
++    bool ok = (fwrite(tail.data() + start, 1, writeLen, out) == writeLen);
++    if (fclose(out) != 0) ok = false;
++    if (!ok || rename(tmpPath.c_str(), logPath.c_str()) != 0) {
++        (void)unlink(tmpPath.c_str());
++        return;
++    }
++    stats.primeLogRotated = true;
++    if (sz > writeLen) {
++        stats.primeBytesReclaimed += (sz - writeLen);
++    }
++}
++
++inline StaleCacheGcStats reapStaleRuntimeCaches(const char *m2vDir, const StaleCacheGcOptions &opt) {
++    StaleCacheGcStats stats = {};
++    if (!isSafeCacheRoot(m2vDir, opt.allowTestRoot) ||
++        !isSafeRuntimeOrBuildToken(opt.activeRuntimeId, 4, 80)) {
++        stats.skipped = true;
++        return stats;
++    }
++
++    struct stat rootSt = {};
++    if (lstat(m2vDir, &rootSt) != 0 || !S_ISDIR(rootSt.st_mode) || S_ISLNK(rootSt.st_mode)) {
++        stats.skipped = true;
++        return stats;
++    }
++
++    const int64_t nowSec = opt.nowEpochSeconds > 0 ? opt.nowEpochSeconds : static_cast<int64_t>(time(nullptr));
++    const std::string root(m2vDir);
++    const std::string activeDirName = std::string("runtime-") + opt.activeRuntimeId;
++
++    DIR *dir = opendir(root.c_str());
++    if (!dir) {
++        stats.skipped = true;
++        return stats;
++    }
++
++    std::vector<std::string> staleRuntimeDirs;
++    std::vector<std::pair<std::string, uint64_t>> staleLogs;
++    while (dirent *ent = readdir(dir)) {
++        const char *name = ent->d_name;
++        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
++        const std::string leaf(name);
++        const std::string full = root + "/" + leaf;
++
++        struct stat st = {};
++        if (lstat(full.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
++
++        const int64_t mtime = static_cast<int64_t>(st.st_mtime);
++        if (S_ISDIR(st.st_mode) && leaf.rfind("runtime-", 0) == 0 && leaf != activeDirName) {
++            if (opt.staleRuntimeMinAgeSeconds == 0 ||
++                (nowSec >= mtime && static_cast<uint64_t>(nowSec - mtime) >= opt.staleRuntimeMinAgeSeconds)) {
++                staleRuntimeDirs.push_back(full);
++            }
++        } else if (S_ISREG(st.st_mode) && isNumericPipelineDebugLog(leaf)) {
++            if (opt.staleLogMaxAgeSeconds == 0 ||
++                (nowSec >= mtime && static_cast<uint64_t>(nowSec - mtime) >= opt.staleLogMaxAgeSeconds)) {
++                const uint64_t sz = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ull;
++                staleLogs.emplace_back(full, sz);
++            }
++        }
++    }
++    closedir(dir);
++
++    for (const std::string &d : staleRuntimeDirs) {
++        if (removeTreeSafeNoFollow(d, 0, opt.maxDepth, stats.staleRuntimeFilesRemoved,
++                                   stats.staleRuntimeBytesReclaimed)) {
++            ++stats.staleRuntimeDirsRemoved;
++        }
++    }
++
++    for (const auto &entry : staleLogs) {
++        if (unlink(entry.first.c_str()) == 0) {
++            ++stats.staleLogsRemoved;
++            stats.staleLogBytesReclaimed += entry.second;
++        }
++    }
++
++    // Compact append-only prime-* files ONLY when exact activeBuildId is known (never contains "-unknown").
++    if (isSafeRuntimeOrBuildToken(opt.activeBuildId, 8, 128) &&
++        !endsWithStr(std::string(opt.activeBuildId), "-unknown")) {
++        const std::string buildStr(opt.activeBuildId);
++        static const char *const kPrimeFiles[] = {
++            "prime-done",
++            "prime-fn2",
++            "prime-refused2",
++            "prime-bad",
++        };
++        for (const char *pf : kPrimeFiles) {
++            compactPrimeStateFile(root + "/" + pf, buildStr, stats);
++        }
++    }
++
++    rotatePrimeLogIfOversized(root + "/prime.log", opt.primeLogMaxBytes, opt.primeLogKeepBytes, stats);
++    return stats;
++}
++
+ } // namespace redwood
+-
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/cache.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/cache.rs
+@@ -802,24 +802,55 @@
+     (field(0) >= 32 && field(4) == 1).then_some(*header)
+ }
+ 
++/// Wave-72 (P1): Resolve optional sanitized pipeline-cache scope prefix from
++/// `M2V_PIPELINE_CACHE_SCOPE` (e.g. `daemon` -> `pipelines-daemon-`). Invalid, uppercase,
++/// empty, or overly long tokens safely fall back to the default `pipelines-` prefix.
++pub(crate) fn blob_prefix_for_scope(scope: Option<&str>) -> String {
++    match scope {
++        Some(tag)
++            if !tag.is_empty()
++                && tag.len() <= 16
++                && tag
++                    .bytes()
++                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()) =>
++        {
++            format!("{BLOB}-{tag}-")
++        }
++        _ => format!("{BLOB}-"),
++    }
++}
++
++/// Pure testable helper returning `<blob_prefix><64-hex-header>` for a given optional scope.
++pub(crate) fn blob_name_for_scope(header: &[u8; 32], scope: Option<&str>) -> String {
++    format!("{}{}", blob_prefix_for_scope(scope), hex(header))
++}
++
+ /// The name of the blob of a device whose driver writes the pipeline cache header `header`: the
+-/// whole header in hex, opaque bytes.
++/// whole header in hex, opaque bytes, optionally scoped by `M2V_PIPELINE_CACHE_SCOPE`.
+ pub(crate) fn blob_name(header: &[u8; 32]) -> String {
+-    format!("{BLOB}-{}", hex(header))
+-}
+-
+-/// Removes the blobs in `dir` past the [`BLOBS_KEPT`] most recently written, the blob named `own`
+-/// counted among the kept
+-/// whether or not it is there yet. A temporary file, and anything not named as a blob, stays.
++    let scope = std::env::var("M2V_PIPELINE_CACHE_SCOPE").ok();
++    blob_name_for_scope(header, scope.as_deref())
++}
++
++/// Removes the blobs in `dir` matching `own`'s scope prefix past the [`BLOBS_KEPT`] most recently
++/// written, the blob named `own` counted among the kept whether or not it is there yet. Blobs of
++/// other scopes (e.g. `pipelines-daemon-*` vs `pipelines-*`), temporary files, and anything else
++/// stay untouched.
+ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
+     let Ok(entries) = fs::read_dir(dir) else {
+         return;
+     };
++    let default_prefix = format!("{BLOB}-");
++    let prefix = own
++        .len()
++        .checked_sub(64)
++        .filter(|&n| own.starts_with(&default_prefix) && own[..n].ends_with('-'))
++        .map_or(default_prefix.as_str(), |n| &own[..n]);
+     let mut others: Vec<(SystemTime, PathBuf)> = (entries.flatten())
+         .filter_map(|entry| {
+             let name = entry.file_name();
+             let name = name.to_str()?;
+-            let digits = name.strip_prefix(BLOB)?.strip_prefix('-')?;
++            let digits = name.strip_prefix(prefix)?;
+             let blob = digits.len() == 64 && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
+             (blob && name != own).then_some(())?;
+             let time = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+@@ -829,6 +860,66 @@
+     others.sort_unstable_by_key(|(time, _)| std::cmp::Reverse(*time));
+     for (_, path) in others.into_iter().skip(BLOBS_KEPT - 1) {
+         let _ = fs::remove_file(path);
++    }
++}
++
++#[cfg(test)]
++mod w72_blob_scope_tests {
++    use super::*;
++
++    #[test]
++    fn blob_name_scopes_and_sanitizes() {
++        let hdr = [0xabu8; 32];
++        let def = blob_name_for_scope(&hdr, None);
++        assert!(def.starts_with("pipelines-"));
++        assert_eq!(def.len(), "pipelines-".len() + 64);
++
++        let daemon = blob_name_for_scope(&hdr, Some("daemon"));
++        assert!(daemon.starts_with("pipelines-daemon-"));
++        assert_eq!(daemon.len(), "pipelines-daemon-".len() + 64);
++        assert_eq!(&daemon["pipelines-daemon-".len()..], &def["pipelines-".len()..]);
++
++        for bad in ["", "../evil", "DAEMON", "a_b", "a-b", "0123456789abcdefg"] {
++            assert_eq!(blob_name_for_scope(&hdr, Some(bad)), def, "bad scope {bad:?}");
++        }
++    }
++
++    #[test]
++    fn prune_blobs_never_cross_evicts_other_scope() {
++        let dir = std::env::temp_dir().join(format!("m2v-w72-scope-prune-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++
++        let game_blob = blob_name_for_scope(&[0x11; 32], None);
++        fs::write(dir.join(&game_blob), b"game-70mb-blob").unwrap();
++
++        let mut daemon_blobs = Vec::new();
++        for i in 0u8..6 {
++            let name = blob_name_for_scope(&[0x20 + i; 32], Some("daemon"));
++            fs::write(dir.join(&name), format!("daemon-{i}")).unwrap();
++            daemon_blobs.push(name);
++            std::thread::sleep(std::time::Duration::from_millis(15));
++        }
++        let own_daemon = daemon_blobs.last().unwrap();
++        prune_blobs(&dir, own_daemon);
++
++        // Game blob MUST survive daemon prune completely untouched
++        assert!(dir.join(&game_blob).is_file(), "game blob was evicted by daemon prune!");
++        let kept_daemon: Vec<_> = daemon_blobs.iter().filter(|n| dir.join(n).is_file()).collect();
++        assert_eq!(kept_daemon.len(), BLOBS_KEPT);
++        assert!(dir.join(own_daemon).is_file());
++
++        // Pruning game scope MUST leave daemon blobs untouched
++        let own_game = blob_name_for_scope(&[0x12; 32], None);
++        for i in 0u8..5 {
++            let g = blob_name_for_scope(&[0x30 + i; 32], None);
++            fs::write(dir.join(&g), b"old-game").unwrap();
++            std::thread::sleep(std::time::Duration::from_millis(10));
++        }
++        prune_blobs(&dir, &own_game);
++        assert!(dir.join(own_daemon).is_file(), "daemon blob was evicted by game prune!");
++
++        let _ = fs::remove_dir_all(&dir);
+     }
+ }
+ 
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -42,7 +42,7 @@
+ // M36-4: Explicit NUL-terminated component ID in __TEXT,__cstring so live bundle probes never
+ // collide with non-NUL Rust &str literals in libnative_metal_bridge_gpu28.a.
+ __attribute__((used)) static const char kRedwoodMetalComponentId[] =
+-    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g64-w70";
++    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g65-w72";
+ __attribute__((used)) static const char *volatile kRedwoodMetalComponentIdRef = kRedwoodMetalComponentId;
+ static bool gFillsSystemCache;
+ static bool gSystemCacheReaderTried;
+@@ -543,6 +543,17 @@
+     else if (isHeavyGame) setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "4", 0);
+     else if (isAppMedium) setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "2", 0);
+     else setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "0", 0);
++
++    // G65/w72 (P1): Isolate Daemon/RenderServer/Primer VkPipelineCache into pipelines-daemon-<hex>
++    // so backboardd/SpringBoard stay lightweight (~3-6 MiB) instead of loading 70+ MiB 3D game blobs,
++    // while keeping runtime-g63-* translations/renders 100% shared (kill-switch: m2v-daemon-pcache=0).
++    if (bootArgSet("m2v-daemon-pcache=0")) {
++        unsetenv("M2V_PIPELINE_CACHE_SCOPE");
++    } else if (isRenderServer || isPrimerWorker || appTier == AppRenderTier::Daemon) {
++        setenv("M2V_PIPELINE_CACHE_SCOPE", "daemon", 0);
++    } else {
++        unsetenv("M2V_PIPELINE_CACHE_SCOPE");
++    }
+ }
+ 
+ static uint64_t effectiveDiskCacheCapMB(const char *cacheDir, uint64_t requestedCapMB, bool explicitBootArg) {
+@@ -554,7 +565,31 @@
+     return requestedCapMB;
+ }
+ 
+-static void scheduleDiskCacheLruPruneOnce(const std::string &cacheDir, uint64_t capMB) {
++static void runStaleCacheGcIfEnabled(const std::string &cacheDir, const char *who) {
++    if (cacheDir.empty() || bootArgSet("gpu-cache-gc=0")) return;
++    const char *rid = nmb_runtime_build();
++    if (!rid || !rid[0]) return;
++    const std::string bid = prime::buildId();
++    StaleCacheGcOptions gcOpt;
++    gcOpt.activeRuntimeId = rid;
++    gcOpt.activeBuildId = bid.empty() ? nullptr : bid.c_str();
++    const StaleCacheGcStats gst = reapStaleRuntimeCaches(cacheDir.c_str(), gcOpt);
++    if (!gst.skipped && (gst.staleRuntimeDirsRemoved > 0 || gst.staleLogsRemoved > 0 ||
++                         gst.primeFilesCompacted > 0 || gst.primeLogRotated)) {
++        consoleLog("redwood-metal[%s %d]: stale-gc %s active=%s rt_dirs=%llu (%lluK) logs=%llu (%lluK) prime_files=%llu dropped=%llu saved=%lluK rot=%u\n",
++                   who ? who : "", getpid(), cacheDir.c_str(), rid,
++                   (unsigned long long)gst.staleRuntimeDirsRemoved,
++                   (unsigned long long)(gst.staleRuntimeBytesReclaimed >> 10),
++                   (unsigned long long)gst.staleLogsRemoved,
++                   (unsigned long long)(gst.staleLogBytesReclaimed >> 10),
++                   (unsigned long long)gst.primeFilesCompacted,
++                   (unsigned long long)gst.primeLinesDropped,
++                   (unsigned long long)(gst.primeBytesReclaimed >> 10),
++                   gst.primeLogRotated ? 1u : 0u);
++    }
++}
++
++static void scheduleDiskCacheLruPruneOnce(const std::string &cacheDir, uint64_t capMB, bool runStaleGc) {
+     if (cacheDir.empty()) return;
+     if (const char *dis = getenv("REDWOOD_DISK_LRU"); dis && !strcmp(dis, "0")) return;
+     static std::atomic<bool> gScheduled{false};
+@@ -563,8 +598,9 @@
+     struct Args {
+         std::string dir;
+         uint64_t capMB;
++        bool runStaleGc;
+     };
+-    auto *args = new Args{cacheDir, capMB};
++    auto *args = new Args{cacheDir, capMB, runStaleGc};
+     pthread_attr_t attr;
+     pthread_attr_init(&attr);
+     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+@@ -573,6 +609,9 @@
+     if (pthread_create(&th, &attr, [](void *raw) -> void * {
+             auto *a = static_cast<Args *>(raw);
+             pthread_setname_np("redwood-cache-lru");
++            if (a->runStaleGc) {
++                runStaleCacheGcIfEnabled(a->dir, getprogname() ?: "");
++            }
+             DiskCachePruneOptions opt;
+             opt.maxBytes = a->capMB << 20;
+             opt.targetBytes = computeLruTargetBytes(opt.maxBytes);
+@@ -761,7 +800,7 @@
+         parseDiskCacheCapMB(nullptr, getenv("REDWOOD_DISK_CACHE_MAX_MB")),
+         explicitDiskCap);
+     if (!gCacheDirectory.empty()) {
+-        scheduleDiskCacheLruPruneOnce(gCacheDirectory, diskLruCapMB);
++        scheduleDiskCacheLruPruneOnce(gCacheDirectory, diskLruCapMB, isRenderServer || isPrimerWorker);
+     }
+ 
+     // Wire Turnip's RedwoodGPU surface-ID registration (into Rust HostMapping::alias), G2 selective RW_HOST flush, and device-lost reason hooks.
+@@ -814,7 +853,7 @@
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+         const bool oopPrimerPresent = (access("/redwood/bin/redwood-metal-primer", X_OK) == 0);
+         const bool inProcPrimeEnabled = primeEnabled && (!oopPrimerPresent || bootArgSet("gpu-prime-inproc=1"));
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85+G60-v86+G62-w68+G63-w69+G64-w70 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85+G60-v86+G62-w68+G63-w69+G64-w70+G65-w72 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s PCACHE_SCOPE=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",
+@@ -833,7 +872,8 @@
+                    getenv("METAL2VULKAN_RO_SSBO") ?: "0",
+                    getenv("METAL2VULKAN_RW_SSBO") ?: "0",
+                    getenv("METAL2VULKAN_NATIVE_F2I") ?: "0",
+-                   getenv("METAL2VULKAN_PRECOMPILE_SIZED") ?: "0");
++                   getenv("METAL2VULKAN_PRECOMPILE_SIZED") ?: "0",
++                   getenv("M2V_PIPELINE_CACHE_SCOPE") ?: "default");
+         pthread_t mon;
+         if (pthread_create(&mon, nullptr, [](void *) -> void * {
+                 pthread_setname_np("redwood-metal-telemetry");
+@@ -944,6 +984,7 @@
+         auto *a = static_cast<WorkerArgs *>(raw);
+         pthread_setname_np("native-metal-prime");
+         @autoreleasepool {
++            redwood::runStaleCacheGcIfEnabled(a->cacheDir, "primer");
+             prime::run(a->dev, a->cacheDir, a->delaySec, a->listPath, a->fillsSystem);
+         }
+         return nullptr;
