@@ -10,17 +10,17 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 ---
 
-## 1. Status & Main Branch Progress (`main` & Latest Release: `v77`)
+## 1. Status & Main Branch Progress (`main` & Latest Release: `v78`)
 
-The latest pre-built Release is **[`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)** (`2026-12-24`). Latest `main` branch progress and recent highlights:
+The latest pre-built Release is **[`v78`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** (`2026-12-26`). Highlights in `v78` and recent milestones:
 
-- **AAA 3D Game Optimizations & USB Code 43 Self-Heal (Wave-67 – Wave-69, `main`)**:
+- **AAA 3D Game Optimizations & USB Code 43 Self-Heal (Wave-67 – Wave-69, `v78`)**:
   - **`RedwoodMetal_gpu63` + `Turnip gpu42` Pipeline Speedup & Memory Slimming (Wave-68r4 + Wave-69)**: Implemented zero-copy read-only POSIX `mmap` + `MADV_DONTNEED` for `.metallib` loading across `NativeBridgeMetalFrontend.mm` and `metal2vulkan` (cutting Wuthering Waves `MALLOC_LARGE` from `4,001 MB` to `23 MB`) and ported upstream 5-operand `llvm.memset/memcpy/memmove` upgrades; added a bounded 4-thread async pipeline compiler pool (`NBAsyncPipelinePool`, 4 MiB pthread stack avoiding iOS GCD stack overflows, immediate `[d copy]` snapshots, per-job `@autoreleasepool`), O(log N) sorted `Library::function` lookup, immediate `vk::ShaderModule` SPIR-V pruning after `RenderCompiled::finish()`, and raised HeavyGame cache budgets (`m2v 768M / disk LRU 1024M / mesa 768M`). Live-verified on Wuthering Waves v4.0.1 (19,799 PSOs): precompile time dropped from **`655.71 s` to `111.33 s` (5.89× faster)**, compile-time FPS rose from **`2.9–5.0` to `17.9–18.6 FPS`**, post-compile `MALLOC_SMALL` fell from **`2,337 MB` to `1,065 MB` (-1.27 GB)**, total footprint dropped from **`3,484 MB` to `2,147 MB`**, and peak battery dropped from **`44.0°C` (tier-4 throttling) to `38.0°C` (zero throttling)**;
   - **Graphics Ledger Accounting, Full 8 GiB Compressor Pool & Anti-Respring OOM Guard (Wave-67 + Wave-68)**: Added `kIOMemoryPurgeable` + `kIOMemoryLedgerTagGraphics` per-process BO accounting and lock-safe reclaim in `RedwoodGPU`, removed the legacy `vm_compression_limit=262144` cap to restore the full 8 GiB compressor pool, aligned `DEVELOPMENT` `proc_memstat_skip()` with Apple `RELEASE` behavior, suppressed `>=1 GiB` corpses, and added Band 100→140 post-kill settle buffering to prevent OOM cascades into `SpringBoard`/`backboardd`;
   - **Two-Phase DWC3 USB Self-Heal (Wave-68)**: Added a 4 s enumeration stall watchdog and `hw.nx789j_usb_recover` two-phase soft-disconnect/reset recovery (`120 ms` quiet `DCTL.RUN_STOP=0` → `CSFTRST` preserving SMMU bypass → COM7/NCM/MTP wake, immune to wall chargers/OTG), eliminating Windows "Unknown USB Device (Code 43)" lockups;
   - **RE Engine Timebase Compatibility (`e28ebdd`)**: Added per-process `52/1` `mach_timebase_info` compatibility fixing 19.2 MHz 32-bit timer overflow cutscene stutter and freezes in Resident Evil 4.
 
-- **Full-Platform Stock Parity Upgrades (Wave-60 – Wave-66, `main`; see [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md))**:
+- **Full-Platform Stock Parity Upgrades (Wave-60 – Wave-66, `v78`; see [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md))**:
   - **Wi-Fi 7 Datapath Overhaul (Wave-60/60b)**: Ported upstream `UniXNU/Ath12kWifi` 4096/2048 RXDMA rings, 12288 `rx_desc`, 2048-slot O(1) `sk_buff` pool, and inline non-EAPOL fastpath with default RX+TX hardware checksum offload; 6 s LAN benchmark averages `23.60 MB/s` (peak `27.04 MB/s`) with `+0` OOO / `+0` retransmits / `+0` SW checksums, dropping download CPU from `95% @ 1.36 GHz / 86.4°C` to `0% @ 384 MHz / 37.0°C`;
   - **SM8750 UFSHCI 4.0 Native 31-Slot Concurrent I/O (Wave-61)**: Enabled native UFSHCI 4.0 concurrency with a 16-slot fair write cap (reserving `>=15` slots for UI/APFS reads while preserving the 4-layer `unixnu_var` write fence and LUN 4/5 RO lock), achieving **`1.4 GB/s`** 512 MiB `fsync`, **`2.89 GB/s`** 4-thread writes, and cutting write wait from `46.1 s` to `0.19 ms`; tuned `V53.plist` budgets (`gamepolicyd` crashes `102/day -> 0`);
   - **2S PD/PPS Thermal Curves, Charge Limit & RedMagic Bypass Charging (Wave-62)**: Aligned stock `qti_battery_charger.ko` 20-step thermal FCC curves, screen-on sync, charge health cap (`hw.nx789j_chg_limit_soc`), and auto gaming bypass charging (`hw.nx789j_chg_bypass=2`, with 20% floor hysteresis and unconditional shutdown restore, `wr_err=0`);
@@ -29,13 +29,13 @@ The latest pre-built Release is **[`v77`](https://github.com/GIT-LINCC/nx789j-ha
   - **RM692H5 Dynamic Refresh Drop, Outdoor HBM & Smooth Dimming/ACL (Wave-65/65b)**: Flicker-free command-mode static refresh drop (`120 -> 60 -> 30 Hz`, `<1 us` touch snap back to 120 Hz, immune to `FPSMeter` overlays), DDIC smooth dimming `0x53=0x28`, low-light `DBV 4..96`, OLED ACL, outdoor `4064 DBV` HBM overdrive, and live `60/90/120 Hz` switching;
   - **6-Tier Smooth Gaming Thermal Slew & Background Prime Isolation (Wave-66 / Wave-69)**: Matched stock `thermal-engine.conf` 6-tier smooth steps with a 500 ms `±1 OPP` slew glider, dark-screen gaming cap, Smart Auto fan anti-thrash hold, and idle/desktop/dark `pri <= 20` Prime isolation (allowing `UT 11..20` during active bright GPU/compute bursts while keeping `BG <= 10` isolated).
 
-- **100% Zero-VM Apple ID / App Store / iCloud / Standalone APNs Milestone (`main`)**:
+- **100% Zero-VM Apple ID / App Store / iCloud / Standalone APNs Milestone (`v78`)**:
   - **Phase A (Zero-VM Pure-C++20 FairPlay Credential Enrollment)**: Embedded a clean-room C++20 machine-authorization & key-extraction engine inside `redwood_anisetted` (`userland/redwood_fp_enroll.{h,cpp}` + `userland/redwood_fp_enroll_assets.h`, only 3,377 B of constant tables + MbedTLS, zero Apple binaries, zero CPU emulation; algorithm/tables adapted from [hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum) Apache-2.0). On the first App Store download without a credential, `appstored` asynchronously triggers `POST /v1/fairplay/auto_enroll` to run `commerce/machine/authorize`, unwrap `keybag` / `SC Info.sidb`, write `/private/var/hakios/fairplay/<user8>_<key8>.cred` (`0600`, with 5-computer slot limit protection), and arm XNU `/dev/hakios_fp` on-demand page decryption (preserving stock `cryptid=1` ciphertext and Apple CMS signatures). Live-verified on NX789J: the zero-VM generated `.cred` matches the prior Intel macOS VM 4-HWBP extraction **100% byte-for-byte** (`reg=109` slices, `dec=5,756` pages, `err=0`).
   - **Phase B (Pure-`arm64` Zero-VM On-Device NAC Daemon + Clean Settings Sign-Out)**: Added standalone pure-`arm64` (non-PAC) `userland/redwood_nacd.mm` + `com.redwood.nacd.plist` (adapted from [tiann/iauth](https://github.com/tiann/iauth) GPL-3.0-or-later, linking [WindySha/iOSStore](https://github.com/WindySha/iOSStore) MIT + Unicorn 2.1.1 strict-W^X GPL-2.0-or-later, zero Apple binaries in repo/image). Extracts & SHA-256-verifies `AppleAccount_26A434` once on demand via Apple CDN HTTP Range, auto-manages `0644 root:wheel` `nac_signer.conf`, and tears down Unicorn's 32 MiB JIT buffer after 180 s idle. Paired with `AppleAccountUI`/`IDS` late-load hooks, clean Settings Sign-Out + narrow `accountsd` `ACDAccountNotifier` override (leaving `bird` FPFS untouched), and 5 s `IDSSignInController` guard in `inject_store26.m`, **live-verified zero-VM full Sign-Out (`ok=1`) → Sign-In (`signin/v2/login HTTP 200`, `nas=1`) → iCloud Storage/CloudKit sync end-to-end on NX789J**.
   - **Phase C (Zero-VM On-Device Standalone APNs Auto-Provisioning — Last macOS VM Dependency Eliminated)**: Added zero-touch on-device APNs certificate provisioning and automatic 30-day renewal inside `redwood_nacd` (`v1.1.0`) + pure-C++20 [`userland/rw_apns_crypto.h`](userland/rw_apns_crypto.h). When `apns_identity.p12` is missing or nearing expiry, `redwood_nacd` extracts & SHA-256-verifies `macOS 27.0.1 (26A434) apsd` once on demand via Apple CDN HTTP Range (`~17.6 MB`, zero Apple binaries in Git/image), invokes its embedded FairPlay signer in an ephemeral Unicorn ARM64 W^X instance to mint a fresh 1-year **`Apple iPhone Device CA`** Push certificate for a locally generated RSA-1024 keypair from `albert.apple.com`, encodes a `SecPKCS12Import`-verified RFC 7292 `PBE-SHA1-3DES + SHA-1 MAC` PKCS#12 in pure C++20, atomically installs it (`0600 mobile:mobile`), tears down Unicorn immediately, and restarts `apsd` (also exposes `GET /v1/apns/status`, `POST /v1/apns/mint`, and `--mint-apns` / `--apns-status`). **Live-verified on NX789J cold boot with no prior `.p12`**: auto-minted in **15 s** (`1,804 B`, `days=365`), native `apsd` completed full production TLS handshake **5.4 s** later (`ESTABLISHED`), receiving `SystemToken` + Per-App tokens and registering 43 production topics with 0 crashes and `0.0%` idle CPU.
   - Full guides, architecture diagrams, and cross-port checklists in **[docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)** and **[docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)**; reproducible dependency build script in [`scripts/userland/build_nacd_deps.sh`](scripts/userland/build_nacd_deps.sh).
 
-- **Route A+B Dynamic Partition Sizing, Lossless Expansion & Landscape Control/Notification Center Fix (`main`)**:
+- **Route A+B Dynamic Partition Sizing, Lossless Expansion & Landscape Control/Notification Center Fix (`v78`)**:
   - **Route A+B Dynamic Partition Support (256 GB / 512 GB / 1 TB, Zero Rebuild, Zero Wasted Space)**: Removed the 512 GB / 32 GiB hardcoded LBA & unique-GUID lock across `loader/loader.c`, `redwood_ufs.c`, `redwood_ufshc.{h,c}`, and `userland/init.c` while keeping strict GPT CRC, `> userdata_last`, zero-overlap, `>= 4,350,760`, and LUN 5 isolation guards — **Route A (dual-partition)** supports `14 GiB` RO `unixnu` + custom `4–512 GiB` `unixnu_var` (100% compatible with legacy `32 GiB + N GiB`); **Route B (single-partition)** supports carving a single custom `18–526 GiB` `unixnu` (`[0, 14 GiB)` locked RO APFS, `[14 GiB, end)` automatically formatted as `/private/var`);
   - On mounting an existing smaller HFSX volume, `init` automatically invokes `HFSIOC_RESIZE_VOLUME` (`hfs_extendfs`) online (live-verified `18 GiB -> 96 GiB` in 232 ms with **31.4 GB written / 35 GiB used**, 0 errors, preserving all apps/photos/iCloud/jailbreak data); see **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)** and [`scripts/host/nx789j_f2fs_resize.c`](scripts/host/nx789j_f2fs_resize.c);
   - **Landscape Control Center & Notification Center Black-Band / Liquid Glass Fix**: Restored `caenv=CA_DISABLE_FILTER_MERGING=1` and disabled default `m2v-dyn-fb=1` in [pack_t155_full_platform.py](scripts/pack/pack_t155_full_platform.py), eliminating 448 px Turnip GMEM bin-seam horizontal black bands and cyan/green Liquid Glass refraction glitches across rotated `CABackdropLayer` overlays (zero benchmark impact).
@@ -161,9 +161,9 @@ All iOS 26 data stays isolated at the tail of LUN 0 without touching Android `us
 All flashing commands below are **single-line, cross-platform commands** (work identically on Windows PowerShell / CMD, macOS, and Linux — **no hardcoded drive letters or machine-specific hashes**). Every host script auto-detects the connected ADB device (pass `--serial <ID>` or set `ADB_SERIAL` if multiple devices are attached).
 
 > **What Release Provides vs. What You Build**:
-> - **[GitHub Formal Release (`v77`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)** is the latest pre-built Release (`boot.img`, `vendor_boot.img`, and `hkfont01.bin`), saving you from compiling UEFI, XNU, GPU2, camera, and baseband stacks from scratch (earlier releases: [`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76), [`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53), [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40), [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34), [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta));
+> - **[GitHub Formal Release (`v78`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** is the latest pre-built Release (`boot.img`, `vendor_boot.img`, and `hkfont01.bin`), saving you from compiling UEFI, XNU, GPU2, camera, and baseband stacks from scratch (earlier releases: [`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77), [`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76), [`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53), [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40), [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34), [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta));
 > - The **`7.72 GiB` APFS root filesystem (`system-full-t119.apfs`) is NOT hosted on GitHub Releases** — build it locally in Linux/WSL2 from your own legally obtained **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place it into `./release/`.
-> - **Upgrading from `v76` / `v58-wave53` / `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`**: `boot.img`, `hkfont01.bin`, and `system-full-t119.apfs` are unchanged; just download and extract `v77-boot-images.zip` and run Step 5 (preserving all `/private/var` data, iCloud/APNs credentials, and jailbreak packages).
+> - **Upgrading from `v77` / `v76` / `v58-wave53` / `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`**: `boot.img`, `hkfont01.bin`, and `system-full-t119.apfs` are unchanged; just download and extract `v78-boot-images.zip` and run Step 5 (preserving all `/private/var` data, iCloud/APNs credentials, and jailbreak packages).
 
 ### Step 0: Prerequisites
 
@@ -182,20 +182,20 @@ All flashing commands below are **single-line, cross-platform commands** (work i
 
 ### Step 1: Download Release Boot/Font Assets & Place `system-full-t119.apfs`
 
-Download all assets from **[Releases (`v77`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)** into `./release/`:
+Download all assets from **[Releases (`v78`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** into `./release/`:
 
 | Asset | Size | Purpose |
 | :--- | :---: | :--- |
-| `v77-boot-images.zip` | `51.50 MiB` | Contains `boot.img` (UEFI, `8cef9672...`), `vendor_boot.img` (`v77` boot image, `3f65d50b...`), and `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `v78-boot-images.zip` | `52.66 MiB` | Contains `boot.img` (UEFI, `8cef9672...`), `vendor_boot.img` (`v78` boot image, `16959191...`), and `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK font bundle (flashed at `unixnu @ 20 GiB`, unchanged from previous releases) |
 | `SHA256SUMS.txt` | `< 1 KiB` | Complete SHA-256 manifest for the Release assets above |
 
-Download via `gh` CLI (or browser) and unpack the boot images into `./release/v77/`:
+Download via `gh` CLI (or browser) and unpack the boot images into `./release/v78/`:
 
 ```bash
 mkdir release
-gh release download v77 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/v77-boot-images.zip ./release/v77
+gh release download v78 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v78-boot-images.zip ./release/v78
 ```
 
 Then build `system-full-t119.apfs` + `system-full-t119.apfs.sha256` locally from your own **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place them into `./release/`.
@@ -232,7 +232,7 @@ adb shell "su -c 'readlink -f /dev/block/by-name/unixnu; blockdev --getsize64 /d
 ```
 
 > **Custom Partition Sizing (Zero Rebuild, Zero Wasted Space, 256 GB / 512 GB / 1 TB)**:
-> - `main` boot images support **Route A+B dynamic sizing**: fresh installers can either carve **one custom-sized `unixnu` (`≥ 18 GiB`, e.g., `128 GiB` -> 14 GiB RO system + 114 GiB data)** or **`14 GiB unixnu` + custom `4–512 GiB unixnu_var`** with zero wasted space and zero recompilation; existing `32 GiB` users can losslessly add `unixnu_var` and auto-extend online. See **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)** (legacy `v77` pre-built images still expect the 512 GB `32 GiB` `unixnu` start LBA `115,482,368`).
+> - `v78` and later boot images support **Route A+B dynamic sizing**: fresh installers can either carve **one custom-sized `unixnu` (`≥ 18 GiB`, e.g., `128 GiB` -> 14 GiB RO system + 114 GiB data)** or **`14 GiB unixnu` + custom `4–512 GiB unixnu_var`** with zero wasted space and zero recompilation; existing `32 GiB` users can losslessly add `unixnu_var` and auto-extend online. See **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)** (legacy `v77` and earlier pre-built images still expect the 512 GB `32 GiB` `unixnu` start LBA `115,482,368`).
 
 ---
 
@@ -262,7 +262,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### Step 5: Flash Slot A Boot Images & Single-Trial Cold Boot into iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir ./work/backup --run-dir ./work/run-v77
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir ./work/backup --run-dir ./work/run-v78
 ```
 > If Slot A already contains an earlier test build of `vendor_boot_a`, append `--allow-any-prior-a` (Slot B golden stock verification remains strictly enforced).
 
@@ -295,7 +295,7 @@ The script verifies Slot B against `./work/backup/`, writes `boot_a` + `vendor_b
    - **Boot Failure / Hang**: Force-reboot with the power key — single-trial GPT `retries=1` automatically returns to stock **Android `_b`**.
    - **One-Command Restore of Stock Slot A** (from Android `_b`):
      ```bash
-     python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
+     python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
      ```
    - **Jailbreak Tweak Boot Loop (Safe Mode)**: Run `python scripts/host/hot.py run /var/jb/bin/sh -c "touch /var/jb/.tweaks_disabled"` followed by `python scripts/host/hot.py respring` to disable all `/var/jb` tweaks and remove the offending package in Sileo.
 

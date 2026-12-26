@@ -10,17 +10,17 @@
 
 ---
 
-## 一、版本与主分支进展（`main` & 最新 Release: `v77`）
+## 一、版本与主分支进展（`main` & 最新 Release: `v78`）
 
-最新正式预编译 Release 为 **[`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)**（`2026-12-24`）。`main` 分支最新进展与近期主要更新如下：
+最新正式预编译 Release 为 **[`v78`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)**（`2026-12-26`）。`v78` 与近期主要更新如下：
 
-- **大型 3A 游戏专项优化与 USB Code 43 自愈（Wave-67 ～ Wave-69，`main`）**：
+- **大型 3A 游戏专项优化与 USB Code 43 自愈（Wave-67 ～ Wave-69，`v78`）**：
   - **`RedwoodMetal_gpu63` + `Turnip gpu42` 图形栈提速与内存瘦身（Wave-68r4 + Wave-69）**：在 `NativeBridgeMetalFrontend.mm` + `metal2vulkan` 实现 `.metallib` POSIX 只读 `mmap` 零拷贝与 `MADV_DONTNEED`（《鸣潮》`MALLOC_LARGE` 从 `4,001 MB` 降至 `23 MB`），移植上游 5 参数 `llvm.memset/memcpy/memmove` 升级；新增 4 线程限并发异步管线编译池（`NBAsyncPipelinePool`，每线程 4 MiB 栈防 iOS GCD 栈溢出、`[d copy]` 快照与 `@autoreleasepool` 隔离）、`Library::function` O(log N) 排序索引、`RenderCompiled::finish()` 编完即刻释放 Turnip `vk::ShaderModule` SPIR-V 副本以及 HeavyGame 大缓存配额（`m2v 768M / disk LRU 1024M / mesa 768M`）。真机实测《鸣潮》v4.0.1 19,799 条 PSO 编译从 **`655.71 s` 降至 `111.33 s`（提速 5.89×）**，编译期帧率由 **`2.9–5.0` 升至 `17.9–18.6 FPS`**，编完后 `MALLOC_SMALL` 从 **`2,337 MB` 降至 `1,065 MB`（-1.27 GB）**、总 Footprint 从 **`3,484 MB` 降至 `2,147 MB`**、峰值电池从 **`44.0°C`（四级限频）降至 `38.0°C`（零限频）**；
   - **显存记账、8 GiB 压缩池与防黑屏转圈（Wave-67 + Wave-68）**：`RedwoodGPU` 补齐 `kIOMemoryPurgeable` + `kIOMemoryLedgerTagGraphics` 逐进程显存记账与无死锁回收，移除遗留 `vm_compression_limit=262144` 恢复原生 8 GiB 压缩池；对齐苹果 `RELEASE` 内核禁用 `DEVELOPMENT` `proc_memstat_skip()` 免死金牌、抑制 `>=1 GiB` corpse 派生并增加 Band 100→140 击杀防级联缓冲，根治重型 3D 游戏 OOM 拖垮 `SpringBoard`/`backboardd`；
   - **DWC3 USB 两阶段自愈（Wave-68）**：新增 4 秒枚举卡死看门狗与 `hw.nx789j_usb_recover` 两阶段软拔插自愈（屏蔽中断静默 `DCTL.RUN_STOP=0` 120 ms → `CSFTRST` 保留 SMMU 旁路 → 唤醒 COM7/NCM/MTP，纯充电头/OTG 免疫），消除异常卡顿后的 Windows 侧“无法识别的 USB 设备（Code 43）”；
   - **RE Engine 时基兼容（`e28ebdd`）**：新增按进程 `52/1` `mach_timebase_info` 兼容分支，解决 19.2 MHz 32 位计数器溢出导致的《生化危机 4》过场抽搐与卡死。
 
-- **全平台原厂体验对齐专项（Wave-60 ～ Wave-66，`main`，详见 [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md)）**：
+- **全平台原厂体验对齐专项（Wave-60 ～ Wave-66，`v78`，详见 [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md)）**：
   - **Wi-Fi 7 数据面重构（Wave-60/60b）**：合入上游 `UniXNU/Ath12kWifi` 4096/2048 RXDMA 环、12288 `rx_desc`、2048 槽 O(1) `sk_buff` 池与内联非 EAPOL 快路径，默认开启 RX+TX 双向硬件校验卸载；实测 6 秒 LAN 均速 `23.60 MB/s`（峰值 `27.04 MB/s`）、`+0` 乱序/`+0` 重传/`+0` 软校验，下载期间 CPU 从 `95% @ 1.36 GHz / 86.4°C` 降至 `0% @ 384 MHz / 37.0°C`；
   - **UFSHCI 4.0 原生 31 槽并发读写（Wave-61）**：打通 SM8750 UFSHCI 4.0 原生硬件并发驱动与 16 槽写公平上限（保留 `>=15` 槽给 UI/APFS 读，严守 96 GiB `unixnu_var` 四层写锁与 LUN 4/5 只读），实测 512 MiB `fsync` 达 **`1.4 GB/s`**、4 线程并发写达 **`2.89 GB/s`**、写盘阻塞由 `46.1 s` 降至 `0.19 ms`；同步完善 `V53.plist` 预算，`gamepolicyd` 崩溃由 `102x/day` 归零；
   - **2S 双电芯 PD/PPS 温控、充电上限与红魔充电分离（Wave-62）**：对齐原厂 `qti_battery_charger.ko` 20 档温控 FCC 曲线、亮屏同步、健康充电上限（`hw.nx789j_chg_limit_soc`）及游戏自动充电分离旁路供电（`hw.nx789j_chg_bypass=2`，带 20% 低电迟滞防呆与关机强制恢复，`wr_err=0`）；
@@ -29,13 +29,13 @@
   - **RM692H5 动态降刷、户外 HBM 激发与护眼调光/ACL（Wave-65/65b）**：命令模式无闪烁硬件静态降刷（`120 -> 60 -> 30 Hz`，触控 `<1 us` 回弹 120 Hz 且免疫 `FPSMeter` 悬浮窗）、硬件平滑调光 `0x53=0x28`、暗室低亮 `DBV 4..96`、OLED ACL、户外阳光 HBM `4064 DBV` 激发与 `60/90/120 Hz` 实时切刷；
   - **6 档平滑游戏温控与后台 Prime 核隔离（Wave-66 / Wave-69）**：对齐原厂 `thermal-engine.conf` 6 档平滑阶梯 + 500 ms `±1 OPP` 缓降滑翔器、暗屏游戏档自动封顶、Smart Auto 游戏柔风兜底，以及空闲/桌面/暗屏严格隔离 `pri <= 20` 后台出 Prime（亮屏活跃游戏突发期放行 `UT 11..20`、保持 `BG <= 10` 隔离）。
 
-- **全栈 100% 零虚拟机 Apple ID / App Store / iCloud / 独立 APNs 里程碑（`main`）**：
+- **全栈 100% 零虚拟机 Apple ID / App Store / iCloud / 独立 APNs 里程碑（`v78`）**：
   - **阶段 A（纯机内零虚拟机 FairPlay 凭证自生成）**：在 `redwood_anisetted` 中内置纯 C++20 机器授权与密钥解包引擎（`userland/redwood_fp_enroll.{h,cpp}` + `userland/redwood_fp_enroll_assets.h`，仅 3,377 B 常量表 + MbedTLS，零苹果私有二进制、零 CPU 模拟；协议与常量参考 [hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum) Apache-2.0）。首次在 App Store 下载应用时，`appstored` 自动后台调用 `POST /v1/fairplay/auto_enroll` 向苹果完成 `commerce/machine/authorize` 并解包 `keybag` / `SC Info.sidb` 写入 `/private/var/hakios/fairplay/<user8>_<key8>.cred`（内置 5 台授权上限硬保护），随即自动注册至 XNU `/dev/hakios_fp` 按页透明解密（**零改盘、保留原版 `cryptid=1` 与苹果官方 CMS 签名**）；真机实测新生成凭证与原 Intel macOS 虚拟机 4-HWBP 提取件 **SHA-256 100% 逐字节一致**（`reg=109` 切片、`dec=5,756` 页、`err=0`）；
   - **阶段 B（纯 `arm64` 零虚拟机端侧 NAC 守护进程 + 设置页干净退登）**：新增独立 `arm64`（非 PAC）守护进程 `userland/redwood_nacd.mm` + `com.redwood.nacd.plist`（借鉴 [tiann/iauth](https://github.com/tiann/iauth) GPL-3.0-or-later，链接 [WindySha/iOSStore](https://github.com/WindySha/iOSStore) MIT 与 Unicorn 2.1.1 严格 W^X GPL-2.0-or-later，仓库零苹果二进制），按需通过 Apple 官方 CDN HTTP Range 抽取并 SHA-256 校验 `AppleAccount_26A434`（缓存一次永久复用），自动以 `0644 root:wheel` 托管 `nac_signer.conf`，空闲 180 秒自动释放 Unicorn 32 MiB JIT 内存；配合 `inject_store26.m` 补齐 `AppleAccountUI`/`IDS` 延迟加载白名单、设置页退登与 `accountsd` `ACDAccountNotifier` 插件放行（不触碰 `bird` FPFS 云盘），**真机零虚拟机完成「设置页退登 (`ok=1`) → 重新登录 (`signin/v2/login HTTP 200` / `nas=1`) → iCloud 存储空间/CloudKit 同步」全链路闭环**；
   - **阶段 C（纯机内零虚拟机独立 APNs 自动签发，彻底消除最后一道 macOS 虚拟机依赖）**：在 `redwood_nacd`（`v1.1.0`）+ 纯 C++20 加密打包模块 [`userland/rw_apns_crypto.h`](userland/rw_apns_crypto.h) 中集成端侧零干预 APNs 证书签发与 30 天到期自动续签——首次开机检测到缺失或临期 `apns_identity.p12` 时，按需通过 Apple 官方 CDN HTTP Range 抽取并 SHA-256 校验 `macOS 27.0.1 (26A434) apsd`（仅下载 `~17.6 MB` 一次，仓库与镜像零苹果二进制），以临时 Unicorn ARM64 W^X 引擎调用其内置 FairPlay 签名器向 `albert.apple.com` 为本机新生成的 RSA-1024 密钥签发真实 1 年期 **`Apple iPhone Device CA`** 推送证书，纯 C++20 打包为 RFC 7292 `PBE-SHA1-3DES + SHA-1 MAC` PKCS#12 并经 `SecPKCS12Import` 自检后原子落盘（`0600 mobile:mobile`）、自动释放 Unicorn 内存并重启 `apsd`；同时提供 `GET /v1/apns/status`、`POST /v1/apns/mint` 与 CLI `--mint-apns`/`--apns-status`。**NX789J 真机零 `.p12` 冷启实测**：开机 **15 秒**全自动完成签发（`1,804 B`，`days=365`），重启 `apsd` 后 **5.4 秒**完成全量 TLS 握手（生产环境 `ESTABLISHED`）、下发 `SystemToken` + Per-App Token 并注册 43 个系统/iCloud/应用主题，零崩溃、稳态 `0.0% CPU`；
   - 完整教程、架构图与跨项目避坑清单见 **[docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)** 与 **[docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)**，可复现依赖构建脚本见 [`scripts/userland/build_nacd_deps.sh`](scripts/userland/build_nacd_deps.sh)。
 
-- **A+B 全动态容量分区与无损扩容 + 横屏控制中心/通知中心黑带修复（`main`）**：
+- **A+B 全动态容量分区与无损扩容 + 横屏控制中心/通知中心黑带修复（`v78`）**：
   - **A+B 全动态分区支持（256 GB / 512 GB / 1 TB 免重编、零空间浪费）**：在 `loader/loader.c`、`redwood_ufs.c`、`redwood_ufshc.{h,c}` 与 `userland/init.c` 中解除 512 GB `32 GiB` 起止 LBA/GUID 硬编码——**路线 A（双分区）**支持 `14 GiB` `unixnu`（全盘只读系统）+ 任意 `4–512 GiB` 独立 `unixnu_var`（老用户 `32 GiB + N GiB` 100% 兼容）；**路线 B（单分区）**支持直接划 1 个 `18–526 GiB` `unixnu`（前 `14 GiB` 硬件只读，`[14 GiB, 末尾)` 全量自动做 `/private/var`）；
   - `init` 挂载已有较小 HFSX 卷后自动调用 `HFSIOC_RESIZE_VOLUME`（`hfs_extendfs`）在线扩展位图与备用卷头（真机实测 `18 GiB -> 96 GiB` 仅 232 ms，已实际写入 **31.4 GB / 占用 35 GiB** 零错误，原应用/照片/iCloud/越狱完整保留）；完整扩容与二次扩容教程见 **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)**，零依赖在线缩容工具见 [`scripts/host/nx789j_f2fs_resize.c`](scripts/host/nx789j_f2fs_resize.c)；
   - **修复横屏控制中心 / 通知中心 448 px 水平黑带与液态玻璃花屏**：在 [pack_t155_full_platform.py](scripts/pack/pack_t155_full_platform.py) 默认恢复 `caenv=CA_DISABLE_FILTER_MERGING=1` 并关闭 `m2v-dyn-fb=1`，根治 `QuartzCore` 合并液态玻璃/背景模糊滤镜跨 Turnip GMEM `bin_h=448` 瓦片边界采样导致的黑带与青绿畸变（零跑分损耗）。
@@ -161,9 +161,9 @@
 本节所有刷机命令均为**单行跨平台命令**（Windows PowerShell / CMD、macOS 与 Linux 通用，**无任何本机盘符硬编码**），脚本自动探测唯一连接的 ADB 设备（多设备时附加 `--serial <设备序列号>` 或设置环境变量 `ADB_SERIAL`）。
 
 > **开始前请知悉分工**：
-> - **[GitHub 正式版 Release (`v77`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)** 为最新预编译启动/字体镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），免去从头编译 UEFI、XNU、GPU2、相机与基带栈的过程；历史版本可见 [`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76) / [`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53) / [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40) / [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34) / [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)；
+> - **[GitHub 正式版 Release (`v78`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** 为最新预编译启动/字体镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），免去从头编译 UEFI、XNU、GPU2、相机与基带栈的过程；历史版本可见 [`v77`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77) / [`v76`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v76) / [`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53) / [`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40) / [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34) / [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)；
 > - **`7.72 GiB` 的 APFS 系统卷 `system-full-t119.apfs` 不随 Release 分发**，需使用合法自备的 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 在 Linux / WSL2 中按第六节组装生成（并放入 `./release/`），再通过本节脚本安全刷入。
-> - **老用户增量升级（从 `v76` / `v58-wave53` / `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v77-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据、iCloud/APNs 凭证与越狱环境）。
+> - **老用户增量升级（从 `v77` / `v76` / `v58-wave53` / `v58-wave40` / `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v78-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据、iCloud/APNs 凭证与越狱环境）。
 
 ### 第 0 步：准备软硬件环境
 
@@ -182,20 +182,20 @@
 
 ### 第 1 步：下载 Release 启动/字体镜像，并准备 `system-full-t119.apfs`
 
-前往 **[Releases (`v77`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v77)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
+前往 **[Releases (`v78`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
 
 | Release 文件名 | 大小 | 用途 |
 | :--- | :---: | :--- |
-| `v77-boot-images.zip` | `51.50 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v77` 启动镜像，`3f65d50b...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `v78-boot-images.zip` | `52.66 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v78` 启动镜像，`16959191...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与旧版一致，升级无需重刷） |
 | `SHA256SUMS.txt` | `< 1 KiB` | 上述全部 Release 文件的 SHA-256 校验清单 |
 
-使用 GitHub CLI 拉取并解压启动镜像到 `./release/v77/`（或浏览器手动下载并解压）：
+使用 GitHub CLI 拉取并解压启动镜像到 `./release/v78/`（或浏览器手动下载并解压）：
 
 ```bash
 mkdir release
-gh release download v77 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/v77-boot-images.zip ./release/v77
+gh release download v78 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v78-boot-images.zip ./release/v78
 ```
 
 随后按第六节在 Linux / WSL2 中基于 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 构建出 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256`，一并放入 `./release/` 目录。
@@ -234,7 +234,7 @@ adb shell "su -c 'readlink -f /dev/block/by-name/unixnu; blockdev --getsize64 /d
 ```
 
 > **自由选择容量（免重编、零空间浪费，支持 256 GB / 512 GB / 1 TB）**：
-> - `main` 新版镜像已全面支持 **A+B 全动态分区**：新用户既可直接建 **1 个自定义大小 `unixnu`（≥ 18 GiB，如 128 GiB → 自动前 14 GiB 系统 + 后 114 GiB 数据）**，也可建 **`14 GiB unixnu` + 任意大小 `unixnu_var`（4–512 GiB）**，均**零空间浪费、无需改代码重编**；老 32 GiB 用户也可无损增建 `unixnu_var` 自动在线扩卷。详见 **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)**（若使用旧版 `v77` 预编译镜像则仍需遵守 512 GB `32 GiB` 起点 `115,482,368`）。
+> - `v78` 及以上新版镜像已全面支持 **A+B 全动态分区**：新用户既可直接建 **1 个自定义大小 `unixnu`（≥ 18 GiB，如 128 GiB → 自动前 14 GiB 系统 + 后 114 GiB 数据）**，也可建 **`14 GiB unixnu` + 任意大小 `unixnu_var`（4–512 GiB）**，均**零空间浪费、无需改代码重编**；老 32 GiB 用户也可无损增建 `unixnu_var` 自动在线扩卷。详见 **[docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md)**（若使用旧版 `v77` 及更早预编译镜像则仍需遵守 512 GB `32 GiB` 起点 `115,482,368`）。
 
 ---
 
@@ -264,7 +264,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### 第 5 步：刷入 Slot A 启动镜像并单次试启进入 iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir ./work/backup --run-dir ./work/run-v77
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir ./work/backup --run-dir ./work/run-v78
 ```
 > 若之前在 Slot A 刷过其他测试版 `vendor_boot_a`，可追加 `--allow-any-prior-a`（仍会严格校验 Slot B 原厂黄金基线）。
 
@@ -300,7 +300,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir .
    - **开机失败 / 卡死**：强制长按电源键重启即会自动回退至原厂 **Android `_b`**。
    - **一键恢复原厂 Slot A**（在 Android `_b` 中执行）：
      ```bash
-     python scripts/host/run_stage1_trial.py --trial-dir ./release/v77 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
+     python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
      ```
    - **越狱插件引发桌面循环崩溃（Safe Mode）**：执行 `python scripts/host/hot.py run /var/jb/bin/sh -c "touch /var/jb/.tweaks_disabled"` 后 `python scripts/host/hot.py respring`，即可禁用全部第三方插件进入安全模式并在 Sileo 中卸载问题插件。
 
