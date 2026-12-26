@@ -10,6 +10,7 @@ from pathlib import Path
 
 CPP_HARNESS = r"""
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
@@ -47,6 +48,15 @@ static bool isForegroundGameApp(uid_t uid, const char *progname, const char *exe
     return false;
 }
 
+static uint64_t effectiveDiskCacheCapMB(const char *cacheDir, uint64_t requestedCapMB, bool explicitBootArg) {
+    if (explicitBootArg || !cacheDir) return requestedCapMB;
+    static constexpr const char kSharedPrefix[] = "/private/var/mobile/Library/Caches/RedwoodMetal";
+    if (!strncmp(cacheDir, kSharedPrefix, sizeof(kSharedPrefix) - 1) && requestedCapMB < 1024ULL) {
+        return 1024ULL;
+    }
+    return requestedCapMB;
+}
+
 int main() {
     /* System daemons & compositors must NOT be classified as games */
     assert(!isForegroundGameApp(0, "backboardd", "/usr/libexec/backboardd", nullptr));
@@ -75,6 +85,16 @@ int main() {
 
     /* Null safety */
     assert(!isForegroundGameApp(501, nullptr, nullptr, nullptr));
+
+    /* G64/w70: Shared RedwoodMetal/m2v enforces >=1024 MiB floor unless explicitly overridden */
+    assert(effectiveDiskCacheCapMB("/private/var/mobile/Library/Caches/RedwoodMetal/m2v", 192ULL, false) == 1024ULL);
+    assert(effectiveDiskCacheCapMB("/private/var/mobile/Library/Caches/RedwoodMetal/m2v", 384ULL, false) == 1024ULL);
+    assert(effectiveDiskCacheCapMB("/private/var/mobile/Library/Caches/RedwoodMetal/m2v", 1024ULL, false) == 1024ULL);
+    assert(effectiveDiskCacheCapMB("/private/var/mobile/Library/Caches/RedwoodMetal/m2v", 2048ULL, false) == 2048ULL);
+    assert(effectiveDiskCacheCapMB("/private/var/mobile/Library/Caches/RedwoodMetal/m2v", 192ULL, true) == 192ULL);
+    /* Per-sandbox container caches preserve their exact tier cap */
+    assert(effectiveDiskCacheCapMB("/var/mobile/Containers/Data/Application/UUID/Library/Caches/m2v", 192ULL, false) == 192ULL);
+    assert(effectiveDiskCacheCapMB(nullptr, 192ULL, false) == 192ULL);
 
     printf("TEST_METAL_PLUGIN_G1_HOST_ALL_PASS\n");
     return 0;

@@ -1,0 +1,62 @@
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -42,7 +42,7 @@
+ // M36-4: Explicit NUL-terminated component ID in __TEXT,__cstring so live bundle probes never
+ // collide with non-NUL Rust &str literals in libnative_metal_bridge_gpu28.a.
+ __attribute__((used)) static const char kRedwoodMetalComponentId[] =
+-    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g63-w69";
++    "adrenometal-a4f768f6-pr79-pr80-pr84-pr86-pr88-pr89-nx789j-g64-w70";
+ __attribute__((used)) static const char *volatile kRedwoodMetalComponentIdRef = kRedwoodMetalComponentId;
+ static bool gFillsSystemCache;
+ static bool gSystemCacheReaderTried;
+@@ -543,6 +543,15 @@
+     else if (isHeavyGame) setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "4", 0);
+     else if (isAppMedium) setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "2", 0);
+     else setenv("NATIVE_METAL_ASYNC_PIPELINE_THREADS", "0", 0);
++}
++
++static uint64_t effectiveDiskCacheCapMB(const char *cacheDir, uint64_t requestedCapMB, bool explicitBootArg) {
++    if (explicitBootArg || !cacheDir) return requestedCapMB;
++    static constexpr const char kSharedPrefix[] = "/private/var/mobile/Library/Caches/RedwoodMetal";
++    if (!strncmp(cacheDir, kSharedPrefix, sizeof(kSharedPrefix) - 1) && requestedCapMB < 1024ULL) {
++        return 1024ULL;
++    }
++    return requestedCapMB;
+ }
+ 
+ static void scheduleDiskCacheLruPruneOnce(const std::string &cacheDir, uint64_t capMB) {
+@@ -694,7 +703,7 @@
+             if (i == 0 && getuid() == 0) (void)chown(mesaDir.c_str(), 501, 501);
+             setenv("MESA_SHADER_CACHE_DIR", mesaDir.c_str(), 1);
+             // G4/M4b + G17/v35 (C3): Heavy 3D games 512M, AppMedium (App Store/WebKit.GPU) 192M, Daemons 256M.
+-            const char *mesaCap = (appTier == AppRenderTier::HeavyGame) ? "768M"
++            const char *mesaCap = (i == 0 || appTier == AppRenderTier::HeavyGame) ? "768M"
+                                 : (appTier == AppRenderTier::AppMedium) ? "192M" : "256M";
+             setenv("MESA_SHADER_CACHE_MAX_SIZE", mesaCap, 0);
+         }
+@@ -743,8 +752,14 @@
+         return nil;
+     }
+ 
+-    // G5/M5a: Launch asynchronous bounded-LRU cache pruner once per process on a background thread.
+-    const uint64_t diskLruCapMB = parseDiskCacheCapMB(nullptr, getenv("REDWOOD_DISK_CACHE_MAX_MB"));
++    // G5/M5a + G64/w70: Launch asynchronous bounded-LRU cache pruner once per process.
++    // Protect global shared RedwoodMetal/m2v with a >=1024 MiB floor unless overridden.
++    char bootCapVal[32] = {};
++    const bool explicitDiskCap = bootArgValue("m2v-disk-cache-mb=", bootCapVal, sizeof bootCapVal);
++    const uint64_t diskLruCapMB = effectiveDiskCacheCapMB(
++        gCacheDirectory.c_str(),
++        parseDiskCacheCapMB(nullptr, getenv("REDWOOD_DISK_CACHE_MAX_MB")),
++        explicitDiskCap);
+     if (!gCacheDirectory.empty()) {
+         scheduleDiskCacheLruPruneOnce(gCacheDirectory, diskLruCapMB);
+     }
+@@ -799,7 +814,7 @@
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+         const bool oopPrimerPresent = (access("/redwood/bin/redwood-metal-primer", X_OK) == 0);
+         const bool inProcPrimeEnabled = primeEnabled && (!oopPrimerPresent || bootArgSet("gpu-prime-inproc=1"));
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85+G60-v86+G62-w68+G63-w69 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58+G36-v58+G37-v58+G39-v59+G40-v59+G41-v59+G42-v59+G43-v63+G45-v65+G46-v66+G47-v67+G48-v68+G49-v69+G50-v71+G51-v72+G52-v73+G53-v73+G54-v81+G55-v81+G56-v82+G57-v83+G58-v84+G59-v85+G60-v86+G62-w68+G63-w69+G64-w70 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us OOP_PRIME=%u SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s RO_SSBO=%s RW_SSBO=%s NATIVE_F2I=%s PRE_SZ=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",

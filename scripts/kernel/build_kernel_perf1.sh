@@ -192,6 +192,7 @@ HOST_SUITES=(
   scripts/kernel/test_therm_bg_parity_w66_host.py
   scripts/kernel/test_gpu_ledger_oom_w67_host.py
   scripts/kernel/test_usb_recover_wuwa_w68_host.py
+  scripts/kernel/test_wake_touch_guard_w70_host.py
 )
 
 copy_missing_tree() {

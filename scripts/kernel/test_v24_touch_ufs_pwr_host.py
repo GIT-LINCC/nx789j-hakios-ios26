@@ -293,6 +293,17 @@ static void test_gt9916_sleep_fsm(void) {{
     assert(nx789j_touch_sleep_step(&st, 0u, true, false, false, 20000000ULL, &wait_us) == TOUCH_ACT_DARK_WAIT);
     assert(wait_us == 1000000u && !st.sleeping);
 
+    /* 11b. Wave-70: palm/edge contact held while dark defers sleep <= 300 ms, then enters sleep */
+    memset(&st, 0, sizeof(st));
+    assert(nx789j_touch_sleep_step(&st, 2u, true, true, false, 30000000ULL, &wait_us) == TOUCH_ACT_POLL);
+    assert(nx789j_touch_sleep_step(&st, 2u, true, true, false, 30299999ULL, &wait_us) == TOUCH_ACT_POLL);
+    assert(nx789j_touch_sleep_step(&st, 2u, true, true, false, 30300000ULL, &wait_us) == TOUCH_ACT_ENTER_SLEEP);
+    /* With sleep_mode=0, >= 300 ms dark palm falls back to DARK_WAIT (never infinite hot poll) */
+    memset(&st, 0, sizeof(st));
+    assert(nx789j_touch_sleep_step(&st, 0u, true, true, false, 40000000ULL, &wait_us) == TOUCH_ACT_POLL);
+    assert(nx789j_touch_sleep_step(&st, 0u, true, true, false, 40300000ULL, &wait_us) == TOUCH_ACT_DARK_WAIT);
+    assert(wait_us == 1000000u && !st.sleeping);
+
     /* 12. 20,000-step randomized fuzz: balanced ldob14 ON/OFF, NEVER sleep while finger down or bright */
     memset(&st, 0, sizeof(st));
     uint64_t t = 10000000ULL;

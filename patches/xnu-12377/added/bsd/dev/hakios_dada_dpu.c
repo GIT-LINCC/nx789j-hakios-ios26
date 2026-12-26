@@ -1771,9 +1771,13 @@ hakios_dada_panel_power(bool on)
 	lck_mtx_unlock(&panel_lock);
 	{
 		extern void hakios_cpu_idle_set_panel_dark(bool dark) __attribute__((weak));
+		extern void redwood_input_set_panel_dark(bool dark) __attribute__((weak));
 		extern void redwood_sensors_panel_wake(void) __attribute__((weak));
 		if (hakios_cpu_idle_set_panel_dark != NULL) {
 			hakios_cpu_idle_set_panel_dark(cur_dark);
+		}
+		if (redwood_input_set_panel_dark != NULL) {
+			redwood_input_set_panel_dark(cur_dark);
 		}
 		if (redwood_sensors_panel_wake != NULL) {
 			redwood_sensors_panel_wake();

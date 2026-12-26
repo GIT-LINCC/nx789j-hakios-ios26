@@ -2779,8 +2779,11 @@ out:
 }
 
 static void
-nx789j_touch_stationary_keepalive(uint64_t now_us)
+nx789j_touch_stationary_keepalive(uint64_t now_us, bool panel_dark)
 {
+	if (panel_dark) {
+		return;
+	}
 	lck_mtx_lock(&g_touch_contact_mtx);
 	for (uint32_t id = 0u; id < GOODIX_MAX_TOUCHES; id++) {
 		if (nxthp_keepalive_due(contact[id].down, now_us, contact[id].last_post_us,
@@ -2796,10 +2799,12 @@ nx789j_touch_stationary_keepalive(uint64_t now_us)
 static void
 nxthp_apply_touch_batch(const struct nxthp_touch_batch *batch)
 {
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 	static unsigned thp_shown;
 	uint64_t now_us = micros_now();
 	bool slot_seen[GOODIX_MAX_TOUCHES] = { false };
-	bool keepalive = (batch->flags & NXTHP_BATCH_KEEPALIVE) != 0u;
+	bool panel_dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+	bool keepalive = !panel_dark && ((batch->flags & NXTHP_BATCH_KEEPALIVE) != 0u);
 	uint32_t count = batch->count;
 
 	if (count > NX789J_THP_MAX_CONTACTS) {
@@ -3345,6 +3350,7 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_touch_gsi, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
 
 /* ---- Pure v24 GT9916 dark-screen sleep/wake helpers (host-testable, FP_ARITH=0) ---- */
 #define TOUCH_SLEEP_DEBOUNCE_US         500000ULL       /* 500 ms dark debounce before hardware sleep */
+#define TOUCH_DARK_CONTACT_MAX_US       300000ULL       /* Wave-70: cap dark palm sleep deferral at 300 ms */
 #define TOUCH_PRE_WAKE_GRACE_US         1000000ULL      /* 1 s grace window for parallel OLED wake */
 #define TOUCH_ASLEEP_POLL_US            5000000u        /* 5 s (0.2 Hz) fallback while sleeping */
 
@@ -3359,6 +3365,7 @@ struct nx789j_touch_sleep_state {
 	bool     sleeping;
 	uint64_t dark_since_us;
 	uint64_t pre_wake_until_us;
+	uint64_t dark_contact_since_us;
 };
 
 static inline enum nx789j_touch_sleep_action
@@ -3369,23 +3376,51 @@ nx789j_touch_sleep_step(struct nx789j_touch_sleep_state *st, uint32_t sleep_mode
 	if (!panel_dark) {
 		st->dark_since_us = 0ULL;
 		st->pre_wake_until_us = 0ULL;
+		st->dark_contact_since_us = 0ULL;
 		return st->sleeping ? TOUCH_ACT_WAKE : TOUCH_ACT_POLL;
 	}
 	if (pre_wake) {
 		st->dark_since_us = 0ULL;
+		st->dark_contact_since_us = 0ULL;
 		st->pre_wake_until_us = now_us + TOUCH_PRE_WAKE_GRACE_US;
 		return st->sleeping ? TOUCH_ACT_WAKE : TOUCH_ACT_POLL;
 	}
 	if (st->sleeping) {
+		st->dark_contact_since_us = 0ULL;
 		if (wait_us_out != NULL) {
 			*wait_us_out = TOUCH_ASLEEP_POLL_US;
 		}
 		return TOUCH_ACT_DARK_WAIT;
 	}
 	if (contact_down) {
-		st->dark_since_us = 0ULL;
-		return TOUCH_ACT_POLL;
+		if (st->dark_contact_since_us == 0ULL) {
+			st->dark_contact_since_us = now_us;
+			st->dark_since_us = 0ULL;
+			return TOUCH_ACT_POLL;
+		}
+		if (now_us >= st->dark_contact_since_us &&
+		    (now_us - st->dark_contact_since_us) < TOUCH_DARK_CONTACT_MAX_US) {
+			st->dark_since_us = 0ULL;
+			return TOUCH_ACT_POLL;
+		}
+		/* Wave-70: palm/edge grip stayed down >= 300 ms while panel is dark; stop
+		 * deferring sleep indefinitely so goodix_hw_sleep() releases contacts & cuts AVDD. */
+		if (st->pre_wake_until_us != 0ULL && now_us < st->pre_wake_until_us) {
+			if (wait_us_out != NULL) {
+				*wait_us_out = 100000u;
+			}
+			return TOUCH_ACT_DARK_WAIT;
+		}
+		st->pre_wake_until_us = 0ULL;
+		if (sleep_mode == 0u) {
+			if (wait_us_out != NULL) {
+				*wait_us_out = 1000000u;
+			}
+			return TOUCH_ACT_DARK_WAIT;
+		}
+		return TOUCH_ACT_ENTER_SLEEP;
 	}
+	st->dark_contact_since_us = 0ULL;
 	if (st->pre_wake_until_us != 0ULL && now_us < st->pre_wake_until_us) {
 		if (wait_us_out != NULL) {
 			*wait_us_out = 100000u;
@@ -3899,6 +3934,9 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 			sleep_st.sleeping = false;
 			last_poll_us = 0ULL;
 		} else if (act == TOUCH_ACT_DARK_WAIT) {
+			if (!sleep_st.sleeping && sleep_mode == 0u && any_contact_down()) {
+				release_all_contacts();
+			}
 			__atomic_store_n(&g_touch_last_sleep_us, dark_wait_us, __ATOMIC_RELAXED);
 			touch_wait_dark_us(dark_wait_us);
 			continue;
@@ -3923,7 +3961,7 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 			now_us = micros_now();
-			nx789j_touch_stationary_keepalive(now_us);
+			nx789j_touch_stationary_keepalive(now_us, panel_dark);
 
 			if (!thp_rdy || !thp_irq || thp_rst || thp_susp) {
 				sleep_now = 1000u;
@@ -3954,7 +3992,7 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 		nx789j_touch_poll_tick(nx789j_touch_idle_fallback_us(int_latched), 8000u,
 		    &last_poll_us, &before, &reading, &reads, latency);
 		now_us = micros_now();
-		nx789j_touch_stationary_keepalive(now_us);
+		nx789j_touch_stationary_keepalive(now_us, panel_dark);
 		if (now_us >= last_stat_us + 30000000ULL) {
 			last_stat_us = now_us;
 			say("30s(%s %uHz): %u rep in %u polls (edge %u/%uemp lvl %u fb %u; %u bad, %u heal), %u pts (last %u,%u), int %s, avg %llu us\n",
