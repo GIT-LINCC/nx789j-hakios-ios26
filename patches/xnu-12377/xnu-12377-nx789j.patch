@@ -462,7 +462,7 @@ index ffe7ce0..69dad69 100644
  	}
  #endif /* DEVFS */
  
-@@ -1109,11 +1131,720 @@ bsdinit_task(void)
+@@ -1109,11 +1131,724 @@ bsdinit_task(void)
  	lock_trace = 1;
  }
  
@@ -1058,6 +1058,10 @@ index ffe7ce0..69dad69 100644
 +				if (qcom_usb_debug_recover_begin()) {
 +					delay_for_interval(QCOM_USB_W68_DISCONNECT_HOLD_MS, NSEC_PER_MSEC);
 +					int ok = qcom_usb_debug_recover_finish();
++					qcom_usb_debug_get_status(&status);
++					printf("[NX789J-USB] self-heal done ok=%d ph=%u err=%u cr=%d lt=%u ta=0x%x tb=0x%x\n",
++					    ok, status.phase, status.error, status.core_result,
++					    status.last_trace, status.trace_a, status.trace_b);
 +					if (ok && !irq_attached && usb_irq_en != 0 &&
 +					    hakios_soc_is_sm8750 != NULL && hakios_soc_is_sm8750() &&
 +					    gic_v3_spi_attach != NULL && gic_v3_spi_detach != NULL &&

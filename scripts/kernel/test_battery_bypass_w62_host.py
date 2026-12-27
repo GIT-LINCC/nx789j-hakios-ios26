@@ -300,17 +300,49 @@ static void test_bypass_state_machine(void) {
     assert(st.bypass_active == 0u && st.bypass_reason == W62_BYPASS_RSN_DARK && st.screen_on_want == 0u);
     assert(st.target_fcc_ma == 10000u);
 
-    /* Re-enter bright heavy, then cool down for 3 light ticks */
+    /* Re-enter bright heavy, then cool down for 3 light ticks (even with residual 37.5C battery warmth!) */
     in.panel_dark = false;
+    in.raw_batt_dc = 375;
     redwood_adsp_chg_policy_step_w62(&st, &in);
     redwood_adsp_chg_policy_step_w62(&st, &in);
     assert(st.bypass_active == 1u);
     in.gpu_busy_pct = 5u;
+    in.soc_temp_dc = 500;
     redwood_adsp_chg_policy_step_w62(&st, &in);
     assert(st.bypass_active == 1u);
     redwood_adsp_chg_policy_step_w62(&st, &in);
     assert(st.bypass_active == 1u);
     redwood_adsp_chg_policy_step_w62(&st, &in);
+    assert(st.bypass_active == 0u && st.bypass_reason == W62_BYPASS_RSN_IDLE);
+
+    /* 4b. P2-7d: Pure fast-charging warmth (gpu=5%, batt=39.5C, soc=48C) MUST NOT falsely halt charging */
+    in = base_in();
+    in.gpu_busy_pct = 5u;
+    in.raw_batt_dc = 395;
+    in.soc_temp_dc = 480;
+    for (int k = 0; k < 10; k++) {
+        redwood_adsp_chg_policy_step_w62(&st, &in);
+        assert(st.bypass_active == 0u);
+    }
+
+    /* 4c. Moderate GPU (25%) + warm battery (39.0C) OR hot SoC (69.0C) still engages auto bypass cleanly */
+    in.gpu_busy_pct = 25u;
+    in.raw_batt_dc = 390;
+    redwood_adsp_chg_policy_step_w62(&st, &in);
+    redwood_adsp_chg_policy_step_w62(&st, &in);
+    assert(st.bypass_active == 1u && st.bypass_reason == W62_BYPASS_RSN_AUTO_GAME);
+    in.gpu_busy_pct = 5u;
+    in.soc_temp_dc = 500;
+    for (int k = 0; k < 3; k++) redwood_adsp_chg_policy_step_w62(&st, &in);
+    assert(st.bypass_active == 0u && st.bypass_reason == W62_BYPASS_RSN_IDLE);
+
+    in.gpu_busy_pct = 5u;
+    in.soc_temp_dc = 690;
+    redwood_adsp_chg_policy_step_w62(&st, &in);
+    redwood_adsp_chg_policy_step_w62(&st, &in);
+    assert(st.bypass_active == 1u && st.bypass_reason == W62_BYPASS_RSN_AUTO_GAME);
+    in.soc_temp_dc = 500;
+    for (int k = 0; k < 3; k++) redwood_adsp_chg_policy_step_w62(&st, &in);
     assert(st.bypass_active == 0u && st.bypass_reason == W62_BYPASS_RSN_IDLE);
 
     /* 5. Charge health SOC limit */

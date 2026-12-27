@@ -183,11 +183,30 @@ struct mock_hw {{
     uint32_t fail_start_left;
     uint32_t setstall_cnt;
     uint32_t depcmd_cnt;
+    uint32_t csftrst_cnt;
+    uint32_t ulst_leak_cnt;
+    uint32_t wedge_halt;
 }};
+
+static void mock_refresh_halt(struct mock_hw *h) {{
+    uint32_t dctl = h->regs[DWC3_DCTL >> 2];
+    uint32_t g2 = h->regs[DWC3_GUSB2PHYCFG(0) >> 2];
+    uint32_t g3 = h->regs[DWC3_GUSB3PIPECTL(0) >> 2];
+    bool phy_susp = ((g2 & (DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8))) != 0u) ||
+                    ((g3 & DWC3_GUSB3PIPECTL_SUSPHY) != 0u);
+    /* Synopsys DWC3 Databook: DEVCTRLHLT only asserts when RUN_STOP=0, GEVNTCOUNT=0,
+     * and PHYs are awake (not suspended). */
+    if ((dctl & DWC3_DCTL_RUN_STOP) == 0u && h->ev_bytes == 0u && !phy_susp && !h->wedge_halt) {{
+        h->regs[DWC3_DSTS >> 2] |= DWC3_DSTS_DEVCTRLHLT;
+    }} else {{
+        h->regs[DWC3_DSTS >> 2] &= ~DWC3_DSTS_DEVCTRLHLT;
+    }}
+}}
 
 static uint32_t mock_rd(void *c, uint32_t off) {{
     struct mock_hw *h = (struct mock_hw *)c;
     if (off == DWC3_GEVNTCOUNT(0)) return h->ev_bytes;
+    if (off == DWC3_DSTS) mock_refresh_halt(h);
     if (off < sizeof(h->regs)) return h->regs[off >> 2];
     return 0u;
 }}
@@ -198,15 +217,23 @@ static void mock_wr(void *c, uint32_t off, uint32_t val) {{
         uint32_t ack = val & DWC3_GEVNTCOUNT_MASK;
         if (ack <= h->ev_bytes) h->ev_bytes -= ack;
         else h->ev_bytes = 0u;
+        mock_refresh_halt(h);
         return;
     }}
     if (off == DWC3_DCTL) {{
-        h->regs[off >> 2] = val & ~DWC3_DCTL_CSFTRST;
-        if ((val & DWC3_DCTL_RUN_STOP) == 0u) {{
-            h->regs[DWC3_DSTS >> 2] |= DWC3_DSTS_DEVCTRLHLT;
-        }} else {{
-            h->regs[DWC3_DSTS >> 2] &= ~DWC3_DSTS_DEVCTRLHLT;
+        if ((val & (0xfu << 5)) != 0u) h->ulst_leak_cnt++;
+        if ((val & DWC3_DCTL_CSFTRST) != 0u) {{
+            h->csftrst_cnt++;
+            h->wedge_halt = 0u;
+            h->ev_bytes = 0u;
         }}
+        h->regs[off >> 2] = val & ~DWC3_DCTL_CSFTRST;
+        mock_refresh_halt(h);
+        return;
+    }}
+    if (off == DWC3_GUSB2PHYCFG(0) || off == DWC3_GUSB3PIPECTL(0)) {{
+        h->regs[off >> 2] = val;
+        mock_refresh_halt(h);
         return;
     }}
     if (off >= 0xc800u && off < 0xca00u && ((off - 0xc800u) & 0xfu) == 0xcu) {{
@@ -363,7 +390,44 @@ static void test_dwc3_resilience(void) {{
         if (rc < 0) {{ got_err = rc; break; }}
     }}
     assert(got_err == -4);
-    printf("  [PASS] Dwc3.c mock-HW EP0/COM6 non-fatal resilience & persistent escalation verified\\n");
+
+    /* 6. Wave-74b Synopsys DEVCTRLHLT deadlock regressions:
+     * (a) dwc3_stop() with pending GEVNTCOUNT>0 + GUSB3PIPECTL.SUSPHY=1 + stale ULSTCHNGREQ
+     *     MUST wake PHYs, acknowledge GEVNTCOUNT, mask ULSTCHNGREQ, and reach DEVCTRLHLT=1. */
+    hw.fail_start_left = 0u;
+    hw.regs[DWC3_GUSB3PIPECTL(0) >> 2] |= DWC3_GUSB3PIPECTL_SUSPHY;
+    hw.regs[DWC3_DCTL >> 2] |= (0x8u << 5); /* stale ULSTCHNGREQ */
+    push_devt(&hw, DWC3_DEVT_DISCONN);
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    assert(hw.ev_bytes == 8u);
+    assert(dwc3_stop(d) == 0);
+    assert(hw.ev_bytes == 0u);
+    assert((hw.regs[DWC3_DSTS >> 2] & DWC3_DSTS_DEVCTRLHLT) != 0u);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) >> 2] & DWC3_GUSB3PIPECTL_SUSPHY) == 0u);
+    assert(hw.ulst_leak_cnt == 0u);
+
+    /* (b) dwc3_init_flags() with pending GEVNTCOUNT>0 + GUSB3PIPECTL.SUSPHY=1 + stale ULSTCHNGREQ
+     *     (exact live NX789J err=11/cr=-3 failure reproduction) MUST drain events BEFORE DEVCTRLHLT. */
+    hw.regs[DWC3_DCTL >> 2] = DWC3_DCTL_RUN_STOP | (0x5u << 5);
+    hw.regs[DWC3_GUSB3PIPECTL(0) >> 2] |= DWC3_GUSB3PIPECTL_SUSPHY;
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    uint32_t rst_before = hw.csftrst_cnt;
+    assert(dwc3_init_flags(ctx, sizeof(ctx), &plat, &id, dma, 0x80000000ull, sizeof(dma), 0u) == 0);
+    assert(hw.ev_bytes == 0u && hw.csftrst_cnt == rst_before + 1u && hw.ulst_leak_cnt == 0u);
+
+    /* (c) Wedged hardware DEVCTRLHLT=0: cold boot (flags=0) stays fail-closed (-3),
+     *     while DWC3_INIT_FLAG_FORCE_RECOVER stalls EP0 and executes CSFTRST to break deadlock. */
+    hw.wedge_halt = 1u;
+    hw.regs[DWC3_DCTL >> 2] = DWC3_DCTL_RUN_STOP;
+    assert(dwc3_init_flags(ctx, sizeof(ctx), &plat, &id, dma, 0x80000000ull, sizeof(dma), 0u) == -3);
+    assert(hw.wedge_halt == 1u);
+    uint32_t stalls_pre = hw.setstall_cnt;
+    rst_before = hw.csftrst_cnt;
+    assert(dwc3_init_flags(ctx, sizeof(ctx), &plat, &id, dma, 0x80000000ull, sizeof(dma),
+                           DWC3_INIT_FLAG_FORCE_RECOVER) == 0);
+    assert(hw.wedge_halt == 0u && hw.setstall_cnt > stalls_pre && hw.csftrst_cnt == rst_before + 1u);
+    assert(dwc3_start(d) == 0 && hw.ulst_leak_cnt == 0u);
+    printf("  [PASS] Dwc3.c mock-HW EP0/COM6 resilience + DEVCTRLHLT/GEVNTCOUNT/FORCE_RECOVER verified\\n");
 }}
 
 static uint64_t rng = 0x123456789abcdef0ull;

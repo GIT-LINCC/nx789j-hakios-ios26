@@ -36,13 +36,20 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size);
 #define PAGE_BYTES 4096u
 #define USB_GCTL 0xc110u
 #define USB_DCTL 0xc704u
+#define USB_DEVTEN 0xc708u
 #define USB_DSTS 0xc70cu
+#define USB_DALEPENA 0xc720u
 #define USB_GHWPARAMS0 0xc140u
 #define USB_GUSB2PHYCFG 0xc200u
+#define USB_GUSB3PIPECTL 0xc2c0u
 #define USB_GEVNTSIZ0 0xc408u
+#define USB_GEVNTCOUNT0 0xc40cu
+#define USB_GEVNTCOUNT_MASK 0xfffcu
 #define USB_GEVNTSIZ_INTMASK (1u << 31)
 #define USB_EVENT_BYTES 4096u
 #define USB_PHY_KEEP_AWAKE_MASK ((1u << 6) | (1u << 8))
+#define USB_GUSB3_SUSPHY (1u << 17)
+#define USB_DCTL_ULSTCHNGREQ_MASK (0xfu << 5)
 #define USB_RUN_STOP (1u << 31)
 #define PHY_MAP_BYTES 0x1000u
 #define USB_HALTED (1u << 22)
@@ -76,6 +83,15 @@ static volatile uint32_t usb_recover_manual_cnt;
 static volatile uint32_t usb_cable_online_cached;
 static volatile uint32_t usb_cable_attach_edges_cnt;
 static volatile uint32_t usb_irq_storm_resets_cnt;
+static volatile uint32_t usb_phase_cached;
+static volatile uint32_t usb_error_cached;
+static volatile int32_t  usb_core_result_cached;
+static volatile uint32_t usb_last_trace_cached;
+static volatile uint32_t usb_trace_a_cached;
+static volatile uint32_t usb_trace_b_cached;
+static volatile uint64_t usb_buffer_replayed_cached;
+static volatile uint64_t usb_dropped_cached;
+static volatile uint32_t usb_rx_pending_cached;
 static qcom_usb_irq_quiesce_cb usb_irq_quiesce_cb;
 static volatile unsigned int usb_diag_enabled, usb_diag_checkpoint, usb_diag_resetting, usb_diag_target;
 static volatile unsigned int usb_diag_mode, usb_diag_polling;
@@ -336,6 +352,15 @@ static void buffer_status_owned(void)
     native.status.control_replies = __atomic_load_n(&control_reply_count, __ATOMIC_RELAXED);
     native.status.control_reboot_state = !__atomic_load_n(&control_reboot_requested, __ATOMIC_ACQUIRE) ? 0u :
         (__atomic_load_n(&control_reboot_taken, __ATOMIC_ACQUIRE) ? 2u : 1u);
+    __atomic_store_n(&usb_phase_cached, native.status.phase, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_error_cached, native.status.error, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_core_result_cached, native.status.core_result, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_last_trace_cached, native.status.last_trace, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_trace_a_cached, native.status.trace_a, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_trace_b_cached, native.status.trace_b, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_buffer_replayed_cached, native.status.buffer_replayed, __ATOMIC_RELAXED);
+    __atomic_store_n(&usb_dropped_cached, native.status.dropped, __ATOMIC_RELAXED);
+    __atomic_store_n(&usb_rx_pending_cached, native.status.rx_pending, __ATOMIC_RELAXED);
 }
 static char *append_text(char *to, const char *text)
 {
@@ -3369,7 +3394,21 @@ out:
 void qcom_usb_debug_get_status(struct qcom_usb_debug_status *status)
 {
     uint64_t flags;
-    if (!status || !acquire(&flags)) return;
+    if (!status) return;
+    if (!acquire(&flags)) {
+        /* Cross-CPU read-only fallback (e.g. sysctl hw.nx789j_usb_stats on non-boot CPU):
+         * populate key atomic telemetry fields instead of returning bogus phase=0. */
+        status->phase = __atomic_load_n(&usb_phase_cached, __ATOMIC_ACQUIRE);
+        status->error = __atomic_load_n(&usb_error_cached, __ATOMIC_ACQUIRE);
+        status->core_result = __atomic_load_n(&usb_core_result_cached, __ATOMIC_ACQUIRE);
+        status->last_trace = __atomic_load_n(&usb_last_trace_cached, __ATOMIC_ACQUIRE);
+        status->trace_a = __atomic_load_n(&usb_trace_a_cached, __ATOMIC_ACQUIRE);
+        status->trace_b = __atomic_load_n(&usb_trace_b_cached, __ATOMIC_ACQUIRE);
+        status->buffer_replayed = __atomic_load_n(&usb_buffer_replayed_cached, __ATOMIC_RELAXED);
+        status->dropped = __atomic_load_n(&usb_dropped_cached, __ATOMIC_RELAXED);
+        status->rx_pending = __atomic_load_n(&usb_rx_pending_cached, __ATOMIC_RELAXED);
+        return;
+    }
     buffer_status_owned();
     bytes_copy(status, &native.status, sizeof(*status)); release(flags);
 }
@@ -3697,6 +3736,51 @@ void qcom_usb_debug_get_recover_stats(struct qcom_usb_recover_stats *out)
     out->irq_storm_resets = __atomic_load_n(&usb_irq_storm_resets_cnt, __ATOMIC_RELAXED);
 }
 
+/* Self-heal halt helper (works even after a prior failed dwc3_init_flags zeroed native.core):
+ * wakes USB2/PIPE3 PHYs, disables DEVTEN/DALEPENA, masks GEVNTSIZ0, safely clears DCTL.RUN_STOP
+ * (masking ULSTCHNGREQ), and acknowledges pending GEVNTCOUNT0 while polling DSTS.DEVCTRLHLT. */
+static int recover_halt_owned(void)
+{
+    QUSB_U32 val = 0, status = 0;
+    unsigned int i;
+    if (physical_read(0, QUSB_DWC3_BASE + USB_GUSB2PHYCFG, &val) &&
+        (val & USB_PHY_KEEP_AWAKE_MASK) != 0u) {
+        (void)physical_write(0, QUSB_DWC3_BASE + USB_GUSB2PHYCFG, val & ~USB_PHY_KEEP_AWAKE_MASK);
+    }
+    if (physical_read(0, QUSB_DWC3_BASE + USB_GUSB3PIPECTL, &val) &&
+        (val & USB_GUSB3_SUSPHY) != 0u) {
+        (void)physical_write(0, QUSB_DWC3_BASE + USB_GUSB3PIPECTL, val & ~USB_GUSB3_SUSPHY);
+    }
+    (void)physical_write(0, QUSB_DWC3_BASE + USB_DEVTEN, 0u);
+    (void)physical_write(0, QUSB_DWC3_BASE + USB_DALEPENA, 0u);
+    if (physical_read(0, QUSB_DWC3_BASE + USB_GEVNTSIZ0, &val)) {
+        (void)physical_write(0, QUSB_DWC3_BASE + USB_GEVNTSIZ0, val | USB_GEVNTSIZ_INTMASK);
+    }
+    if (!physical_read(0, QUSB_DWC3_BASE + USB_DCTL, &val) ||
+        !physical_write(0, QUSB_DWC3_BASE + USB_DCTL,
+                        val & ~(USB_RUN_STOP | USB_DCTL_ULSTCHNGREQ_MASK))) {
+        return 0;
+    }
+    for (i = 0; i < 500u; i++) {
+        QUSB_U32 cnt = 0;
+        if (physical_read(0, QUSB_DWC3_BASE + USB_GEVNTCOUNT0, &cnt)) {
+            cnt &= USB_GEVNTCOUNT_MASK;
+            if (cnt != 0u) {
+                (void)physical_write(0, QUSB_DWC3_BASE + USB_GEVNTCOUNT0, cnt);
+            }
+        }
+        if (!physical_read(0, QUSB_DWC3_BASE + USB_DCTL, &val) ||
+            !physical_read(0, QUSB_DWC3_BASE + USB_DSTS, &status)) {
+            return 0;
+        }
+        if (!(val & USB_RUN_STOP) && (status & USB_HALTED)) {
+            return 1;
+        }
+        delay_us(0, 100u);
+    }
+    return 0;
+}
+
 /* Phase 1 (called on boot-CPU worker): drop DCTL.RUN_STOP cleanly while keeping SMMU SID 0x40
  * bypass lease intact, then release DAIF/usb_busy so caller sleeps 120 ms with IRQs enabled. */
 int qcom_usb_debug_recover_begin(void)
@@ -3737,16 +3821,17 @@ int qcom_usb_debug_recover_begin(void)
         qcom_usb_irq_quiesce_cb qcb = __atomic_load_n(&usb_irq_quiesce_cb, __ATOMIC_ACQUIRE);
         if (qcb) qcb(1);
     }
-    /* Best-effort dwc3_stop + guaranteed DCTL.RUN_STOP clear so Windows xHCI sees a clean
-     * physical disconnect even when an endpoint was wedged in IO_FAILED. */
+    /* Best-effort dwc3_stop + guaranteed PHY-wake/GEVNTCOUNT-drain halt so Windows xHCI sees
+     * a clean physical disconnect even when an endpoint or event buffer was wedged. */
     native.status.io_failed = 0;
     native.deadline_active = 0;
     (void)dwc3_stop(native.core);
-    (void)halt_inherited();
+    (void)recover_halt_owned();
     __atomic_store_n(&usb_configured_cached, 0u, __ATOMIC_RELEASE);
     data_mark_down_owned();
     ncm_mark_down_owned();
     mtp_mark_down_owned();
+    buffer_status_owned();
     release(flags);
     {
         qcom_usb_data_callback dcb = __atomic_load_n(&usb_data_on_io_cb, __ATOMIC_ACQUIRE);
@@ -3823,12 +3908,14 @@ int qcom_usb_debug_recover_finish(void)
     platform.trace = core_trace;
     ret = dwc3_init_flags(usb_context, sizeof(usb_context), &platform, &identity,
                           usb_dma, dma_device, sizeof(usb_dma),
-                          __atomic_load_n(&usb_ncm_fallback_locked, __ATOMIC_ACQUIRE) ?
-                              (DWC3_INIT_FLAG_NO_NCM | DWC3_INIT_FLAG_NO_MTP) : 0u);
+                          DWC3_INIT_FLAG_FORCE_RECOVER |
+                          (__atomic_load_n(&usb_ncm_fallback_locked, __ATOMIC_ACQUIRE) ?
+                              (DWC3_INIT_FLAG_NO_NCM | DWC3_INIT_FLAG_NO_MTP) : 0u));
     if (ret || native.status.io_failed) {
         native.status.core_result = ret;
         native.status.error = QCOM_USB_DEBUG_CORE_INIT_FAILED;
         native.status.phase = QCOM_USB_DEBUG_IO_FAILED;
+        buffer_status_owned();
         __atomic_store_n(&usb_recovering, 0u, __ATOMIC_RELEASE);
         release(flags);
         (void)__atomic_add_fetch(&usb_recover_err_cnt, 1u, __ATOMIC_RELAXED);
@@ -3840,6 +3927,7 @@ int qcom_usb_debug_recover_finish(void)
         native.status.core_result = ret;
         native.status.error = QCOM_USB_DEBUG_CORE_START_FAILED;
         native.status.phase = QCOM_USB_DEBUG_IO_FAILED;
+        buffer_status_owned();
         __atomic_store_n(&usb_recovering, 0u, __ATOMIC_RELEASE);
         release(flags);
         (void)__atomic_add_fetch(&usb_recover_err_cnt, 1u, __ATOMIC_RELAXED);
@@ -3860,6 +3948,7 @@ int qcom_usb_debug_recover_finish(void)
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
     native.status.error = QCOM_USB_DEBUG_OK;
     native.status.core_result = 0;
+    buffer_status_owned();
     __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_recovering, 0u, __ATOMIC_RELEASE);
     release(flags);

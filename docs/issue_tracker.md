@@ -335,7 +335,7 @@
 
 ## 四、已知硬件/板级受限项（如实记录，不盲写未知寄存器）
 
-- **Apple ID / iCloud / App Store / iMessage / FaceTime**：受苹果硬件 SEP（Secure Enclave）、出厂唯一证书与 `FairPlay` 服务端认证限制，非苹果真机无法原生过检。
+- **Apple ID / App Store / iCloud / APNs 现状与边界**：App Store、Apple ID 登录、游戏存档（`syncdefaultsd`/`gamed`）与 Phase C 零 VM 独立 APNs 推送均已通过本机 `redwood_anisetted`/`redwood_nacd`/`redwood_sapd` 实机打通（详见 [fairplay_appstore_guide.md](fairplay_appstore_guide.md) 与 [icloud_apns_guide.md](icloud_apns_guide.md)）；仅强绑定苹果硬件 SEP 唯一出厂密钥的 **iMessage / FaceTime / Apple Pay / Find My** 仍受硬件边界限制。
 - **屏下指纹 / Face ID（生物识别）**：强绑定苹果 SEP 与专用硬件协议，无原厂硬件通道。
 - **Apple Neural Engine（ANE / Apple Intelligence）**：SM8750 无苹果 H18 ANE 协处理器，`.hwx` 神经网络权重无法硬件运行。
 - **原生相机 Apple Silicon 专属硬件特性边界**（其余核心拍照/三摄/对焦/闪光灯/连拍/1080p&4K 视频/回放均已实机打通）：

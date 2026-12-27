@@ -493,7 +493,7 @@ def test_rootfs_patch_python() -> None:
     v53_p = plistlib.loads(v53_out)["Version4"]
     assert v53_p["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 5120
     assert v53_p["App"]["Override"]["Global"]["ActiveHardMemoryLimit"] == 5632
-    assert v53_p["App"]["Override"]["Global"]["InactiveSoftMemoryLimit"] == 256
+    assert v53_p["App"]["Override"]["Global"]["InactiveSoftMemoryLimit"] == 384
     assert v53_p["Daemon"]["Override"]["com.apple.gamepolicyd"] == {"ActiveSoftMemoryLimit": 48, "InactiveHardMemoryLimit": 32}
     assert v53_p["Daemon"]["Override"]["com.apple.iconservices.iconservicesagent"] == {"ActiveSoftMemoryLimit": 32, "InactiveHardMemoryLimit": 24}
     assert v53_p["Daemon"]["Override"]["com.apple.promotedcontentd"] == {"ActiveSoftMemoryLimit": 24, "InactiveHardMemoryLimit": 16}

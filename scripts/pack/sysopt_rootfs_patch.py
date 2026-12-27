@@ -356,16 +356,16 @@ def _publishes_event_stream(val: Any, stream: str) -> bool:
     return False
 
 # Targeted 8 GiB NX789J Jetsam tuning overrides (merged non-destructively into stock V53 plist)
-# Wave-68: with Wave-67 kIOMemoryLedgerTagGraphics accounting billing ~1.5-2.0 GiB of private GPU BOs
-# into each app's phys_footprint, Wave-61's 3840 MiB ActiveSoft limit prematurely sniped AAA 3D games
-# carrying increased-memory-limit (e.g. Wuthering Waves) via memory-highwater(2). Raise App budgets to
-# 5120 soft / 5632 hard (~71% of 7,935 MiB, matching 8 GiB iPhone increased-memory-limit headroom),
-# while keeping InactiveSoft=256 MiB to evict background hogs and relying on Wave-67/68 kernel GPU
-# headroom guard (448/384 MiB floor, 68% wired cap, pre-kill GPU reclaim, 250 ms post-FG settle).
+# Wave-68 + P2-7d (3): with Wave-67 kIOMemoryLedgerTagGraphics accounting billing ~1.5-2.0 GiB of
+# private GPU BOs into phys_footprint, Wave-68 zero-copy mmap metallibs (-3.9 GiB), Wave-69 SPIR-V
+# prune (-1.3 GiB), Wave-72 backboardd isolation (-250 MiB), and Wave-74 AppMedium pcache isolation
+# (-100+ MiB), keep App ActiveSoft=5120 / ActiveHard=5632 MiB (~71% of 7,935 MiB) and relax
+# InactiveSoft 256 -> 384 MiB (still far below stock 1024 MiB hog threshold) for smoother daily
+# multi-app switching while keeping Wave-67/68 kernel GPU headroom & pre-kill reclaim guards active.
 JETSAM_APP_GLOBAL_UPDATES: dict[str, Any] = {
     "ActiveSoftMemoryLimit": 5120,
     "ActiveHardMemoryLimit": 5632,
-    "InactiveSoftMemoryLimit": 256,
+    "InactiveSoftMemoryLimit": 384,
     "FreezerEligible": True,
     "MallocLargeCache": True,
     "ThreadLimit": 512,
@@ -1819,10 +1819,10 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
             if k not in JETSAM_SYSTEM_XPCSERVICE_UPDATES:
                 assert ver_sxpcs.get(k) == v, f"unrelated SystemXPCService {k} drifted"
 
-    # Explicit budget assertions for key targets (Wave-68: 5120/5632/256 with GPU graphics ledger active)
+    # Explicit budget assertions for key targets (Wave-68 + P2-7d: 5120/5632/384 with GPU ledger + Wave-72/74 isolation)
     assert v4_ver["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 5120
     assert v4_ver["App"]["Override"]["Global"]["ActiveHardMemoryLimit"] == 5632
-    assert v4_ver["App"]["Override"]["Global"]["InactiveSoftMemoryLimit"] == 256
+    assert v4_ver["App"]["Override"]["Global"]["InactiveSoftMemoryLimit"] == 384
     assert v4_ver["Daemon"]["Override"]["com.apple.SpringBoard"]["ActiveSoftMemoryLimit"] == 768
     assert v4_ver["Daemon"]["Override"]["com.apple.gamepolicyd"]["ActiveSoftMemoryLimit"] == 48
     assert v4_ver["Daemon"]["Override"]["com.apple.gamepolicyd"]["InactiveHardMemoryLimit"] == 32

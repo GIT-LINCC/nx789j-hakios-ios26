@@ -587,6 +587,15 @@ static volatile uint32_t g_stat_slew_p1_khz_w66;   /* w66: active slewed Prime b
 static volatile uint32_t g_stat_slew_gpu_mhz_w66;  /* w66: active slewed GPU battery thermal cap MHz (0=unthrottled) */
 static volatile uint64_t g_stat_slew_steps_w66;    /* w66: total smooth +/-1 OPP thermal cap glide steps */
 static volatile uint64_t g_stat_dark_p2_caps_w66;  /* w66: dark-standby profile=2 efficiency cap hits */
+static volatile int      g_game_pace_w73 = 1;      /* w73: 0=v78/w66 legacy, 1=30/60/90/120 FPS paced GPU/DDR/CPU/therm */
+static volatile uint32_t g_stat_gp_cap_idx_w73;    /* w73: active frame-paced GPU OPP ceiling index (0=unthrottled) */
+static volatile uint32_t g_stat_gp_cap_mhz_w73;    /* w73: active frame-paced GPU OPP ceiling MHz (0=unthrottled) */
+static volatile uint32_t g_stat_gp_band_w73;       /* w73: locked FPS band (0/30/60/90/120) */
+static volatile uint32_t g_stat_gp_fps10_w73;      /* w73: last measured presented FPS * 10 */
+static volatile uint32_t g_stat_gp_wait_us_w73;    /* w73: last measured mean GPU fence wait us/frame */
+static volatile uint64_t g_stat_gp_ddr_saved_w73;  /* w73: ticks where peak 0x3fff DDR was relaxed to active_ib */
+static volatile uint64_t g_stat_gp_cpu_saved_w73;  /* w73: ticks where CPU GPU-feed floor was scaled to real demand */
+static volatile uint64_t g_stat_gp_releases_w73;   /* w73: fast/window upward releases on load or FPS pressure */
 
 static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
 static inline bool dada_gpu_burst_sched_lease_allowed_w32(bool gov_running, bool panel_dark,
@@ -5292,6 +5301,392 @@ dada_cpu_dark_cap_lvl_w66(bool enabled, int eff_mode, int profile, uint32_t doma
 }
 /* ---- End pure Wave-66 stock-aligned 6-tier smooth thermal envelope, slew glider & dark profile-2 cap ---- */
 
+/* ---- Pure Wave-73 frame-paced 30/60/90/120 FPS gaming efficiency governor (host-testable, FP_ARITH=0) ---- */
+/*
+ * Root-cause evidence from live NX789J Wuthering Waves (60 FPS sustained 3D) telemetry on Wave-72:
+ *   1. dada_gpu_next_level_v78() pinned GPU to 1100 MHz (TURBO_L2) / 832 MHz whenever gpu_sustained
+ *      was active with gpu_busy >= 15%, while dada_gpu_frame_cap() only recognized 118-128 FPS (120 Hz)
+ *      and disabled itself whenever eff_gpu_cap <= 11 (900 MHz). A 60 FPS game using only 43-50% of
+ *      832 MHz (~416 MHz real GPU work) therefore burned 9.6-10.8 W until battery reached 46.0 C (T6
+ *      emergency cliff to 443 MHz / 1.36 GHz).
+ *   2. dada_ddr_target_ib_v78() pinned MC0/SH0 to peak 0x3fff (4800 MHz TURBO) at >=15% GPU busy even
+ *      when frame-capped with headroom or at 44 C battery.
+ *   3. dada_cpu_burst_floor_khz_v78() floored Perf/Prime to 2.23-2.88 GHz despite 1.04/1.64 GHz real
+ *      CPU demand.
+ *
+ * Wave-73 preserves 100% of Geekbench 5/7 Compute (which runs off-screen <25 FPS or with gpu_burst_active,
+ * keeping 1100 MHz + 0x3fff DDR + full v78 CPU feed) and profile==2 (explicit Gaming mode), while giving
+ * frame-capped 30/60/90/120 FPS games demand-matched GPU OPPs (660-734 MHz SVS+/SVS_L1 for 60 FPS),
+ * active-tier 0x2000 DDR, demand-scaled CPU feed floors (+35% headroom), 20 ms spike fast-release, and
+ * earlier smooth profile==1 thermal equilibrium (40.8..44.8 C) to prevent 46.0 C cliffs.
+ */
+#define DADA_GP_W73_SPARE_STEP_US      500000u  /* 500 ms steady headroom per -1 OPP glide */
+#define DADA_GP_W73_FAST_BUSY          880u     /* 20 ms instant release threshold on busy spike */
+#define DADA_GP_W73_FAST_EMA           820u     /* 20 ms instant release threshold on EMA saturation */
+#define DADA_GP_W73_DDR_COOL_DC        425      /* relax 0x3fff peak DDR at >=42.5 C unless burst */
+#define DADA_GP_W73_DDR_BURST_DC       435      /* keep 0x3fff for active compute bursts up to 43.5 C */
+#define DADA_GP_W73_CPU_WARM_DC        415      /* demand-scale CPU feed floor at >=41.5 C or paced */
+#define DADA_GP_W73_CPU_HEADROOM_PCT   135ull   /* +35% headroom above smoothed CPU demand */
+#define DADA_GP_W73_PERF_MIN_FLOOR     1555200ull
+#define DADA_GP_W73_PRIME_MIN_FLOOR    1785600ull
+
+struct dada_game_pace_state_w73 {
+	uint32_t cap_idx;     /* 0 = unthrottled; else active GPU OPP ceiling index */
+	uint32_t spare_us;    /* accumulated steady-headroom window (0..500000 us) */
+	uint8_t  fps_band;    /* 0 = none, 30, 60, 90, or 120 */
+	uint8_t  pad[3];
+};
+
+static inline uint8_t
+dada_game_pace_detect_band_w73(uint64_t elapsed_us, uint64_t frames, bool was_capped, uint8_t prev_band)
+{
+	if (elapsed_us == 0ull || elapsed_us > 750000ull || frames == 0ull || frames > 120ull) {
+		return 0u;
+	}
+	uint64_t fps_x10 = (frames * 10000000ull) / elapsed_us;
+	if (was_capped && prev_band == 120u) {
+		if (fps_x10 >= 1120ull && fps_x10 <= 1280ull) return 120u;
+	} else if (fps_x10 >= 1160ull && fps_x10 <= 1280ull) {
+		return 120u;
+	}
+	if (was_capped && prev_band == 90u) {
+		if (fps_x10 >= 840ull && fps_x10 <= 960ull) return 90u;
+	} else if (fps_x10 >= 870ull && fps_x10 <= 950ull) {
+		return 90u;
+	}
+	if (was_capped && prev_band == 60u) {
+		if (fps_x10 >= 540ull && fps_x10 <= 660ull) return 60u;
+	} else if (fps_x10 >= 570ull && fps_x10 <= 650ull) {
+		return 60u;
+	}
+	if (was_capped && prev_band == 30u) {
+		if (fps_x10 >= 265ull && fps_x10 <= 335ull) return 30u;
+	} else if (fps_x10 >= 280ull && fps_x10 <= 330ull) {
+		return 30u;
+	}
+	return 0u;
+}
+
+static inline bool
+dada_game_pace_fast_release_w73(struct dada_game_pace_state_w73 *st, bool gpu_burst_active,
+    uint32_t gpu_busy, uint32_t gpu_ema)
+{
+	if (st == NULL || st->cap_idx == 0u) {
+		return false;
+	}
+	if (gpu_burst_active || gpu_busy >= DADA_GP_W73_FAST_BUSY || gpu_ema >= DADA_GP_W73_FAST_EMA) {
+		st->cap_idx = 0u;
+		st->spare_us = 0u;
+		st->fps_band = 0u;
+		return true;
+	}
+	return false;
+}
+
+static inline uint32_t
+dada_game_pace_update_w73(struct dada_game_pace_state_w73 *st, bool enabled, bool gpu_burst_active,
+    bool slow_120, uint64_t elapsed_us, uint64_t frames, uint64_t wait_us,
+    uint32_t gpu_ema, uint32_t gpu_busy, uint32_t gpu_low, uint32_t gpu_cap,
+    bool *released_out)
+{
+	if (released_out != NULL) {
+		*released_out = false;
+	}
+	if (st == NULL) {
+		return 0u;
+	}
+	bool had_cap = (st->cap_idx != 0u);
+	if (!enabled || gpu_burst_active || gpu_ema >= 840u || gpu_busy >= 900u || gpu_cap <= gpu_low) {
+		st->cap_idx = 0u;
+		st->spare_us = 0u;
+		st->fps_band = 0u;
+		if (had_cap && released_out != NULL) {
+			*released_out = true;
+		}
+		return 0u;
+	}
+	uint8_t band = dada_game_pace_detect_band_w73(elapsed_us, frames, had_cap, st->fps_band);
+	if (band == 0u || (band == 120u && slow_120)) {
+		st->cap_idx = 0u;
+		st->spare_us = 0u;
+		st->fps_band = 0u;
+		if (had_cap && released_out != NULL) {
+			*released_out = true;
+		}
+		return 0u;
+	}
+	/* Moving to a higher FPS lock (e.g. 30 FPS cutscene -> 60 FPS play): release immediately. */
+	if (had_cap && st->fps_band != 0u && band > st->fps_band) {
+		st->cap_idx = 0u;
+		st->spare_us = 0u;
+		st->fps_band = 0u;
+		if (released_out != NULL) {
+			*released_out = true;
+		}
+		return 0u;
+	}
+
+	uint32_t floor_idx, start_idx, ema_dn, ema_up;
+	uint64_t wait_enter, wait_hold;
+	if (band == 120u) {
+		floor_idx = 10u; start_idx = 11u;
+		wait_enter = 3800ull; wait_hold = 4400ull;
+		ema_dn = 680u; ema_up = 760u;
+	} else if (band == 90u) {
+		floor_idx = 9u; start_idx = 11u;
+		wait_enter = 5000ull; wait_hold = 5800ull;
+		ema_dn = 660u; ema_up = 760u;
+	} else if (band == 60u) {
+		floor_idx = 8u; start_idx = 10u;
+		wait_enter = 6500ull; wait_hold = 7800ull;
+		ema_dn = 650u; ema_up = 760u;
+	} else {
+		floor_idx = 6u; start_idx = 9u;
+		wait_enter = 9500ull; wait_hold = 12000ull;
+		ema_dn = 600u; ema_up = 720u;
+	}
+	if (floor_idx < gpu_low) {
+		floor_idx = gpu_low;
+	}
+	if (floor_idx >= gpu_cap) {
+		st->cap_idx = 0u;
+		st->spare_us = 0u;
+		st->fps_band = 0u;
+		return 0u;
+	}
+
+	if (!had_cap) {
+		if (gpu_ema >= ema_dn || wait_us > frames * wait_enter) {
+			st->spare_us = 0u;
+			st->fps_band = 0u;
+			return 0u;
+		}
+		uint32_t init_cap = (start_idx < gpu_cap) ? start_idx : (gpu_cap - 1u);
+		if (init_cap < floor_idx) {
+			init_cap = floor_idx;
+		}
+		st->cap_idx = init_cap;
+		st->spare_us = 0u;
+		st->fps_band = band;
+		return st->cap_idx;
+	}
+
+	if (st->cap_idx > gpu_cap) {
+		st->cap_idx = gpu_cap;
+	}
+	st->fps_band = band;
+
+	/* Pressure detected: immediately step UP by +1 OPP (or release to unthrottled). */
+	if (gpu_ema >= ema_up || gpu_busy >= 840u || wait_us > frames * wait_hold) {
+		st->spare_us = 0u;
+		if (released_out != NULL) {
+			*released_out = true;
+		}
+		if (st->cap_idx + 1u >= gpu_cap) {
+			st->cap_idx = 0u;
+			st->fps_band = 0u;
+			return 0u;
+		}
+		st->cap_idx++;
+		return st->cap_idx;
+	}
+
+	/* Plentiful headroom: accumulate 500 ms before gliding down by -1 OPP toward floor_idx. */
+	if (gpu_ema < ema_dn && wait_us <= frames * wait_enter) {
+		uint32_t add = (elapsed_us > DADA_GP_W73_SPARE_STEP_US)
+		    ? DADA_GP_W73_SPARE_STEP_US : (uint32_t)elapsed_us;
+		uint32_t next_spare = st->spare_us + add;
+		if (next_spare >= DADA_GP_W73_SPARE_STEP_US) {
+			if (st->cap_idx > floor_idx) {
+				st->cap_idx--;
+				st->spare_us = 0u;
+			} else {
+				st->spare_us = DADA_GP_W73_SPARE_STEP_US;
+			}
+		} else {
+			st->spare_us = next_spare;
+		}
+		return st->cap_idx;
+	}
+
+	/* In sweet spot (between ema_dn and ema_up): hold steady, zero oscillation. */
+	st->spare_us = 0u;
+	return st->cap_idx;
+}
+
+static inline uint32_t
+dada_ddr_target_ib_w73(uint32_t base_ib, bool enabled, int profile, bool panel_dark,
+    bool gpu_burst_active, uint32_t game_pace_cap, uint32_t gpu_ema, int32_t batt_dc,
+    uint32_t ddr_active_ib, bool *saved_out)
+{
+	if (saved_out != NULL) {
+		*saved_out = false;
+	}
+	if (!enabled || panel_dark || profile == 2 || base_ib <= ddr_active_ib) {
+		return base_ib;
+	}
+	bool valid_batt = (batt_dc > -2000 && batt_dc <= 1000);
+	if (gpu_burst_active && (!valid_batt || batt_dc < DADA_GP_W73_DDR_BURST_DC)) {
+		return base_ib;
+	}
+	if (game_pace_cap == 0u && gpu_ema >= 600u && (!valid_batt || batt_dc < DADA_GP_W73_DDR_COOL_DC)) {
+		return base_ib;
+	}
+	if (saved_out != NULL) {
+		*saved_out = true;
+	}
+	return ddr_active_ib;
+}
+
+static inline uint64_t
+dada_cpu_burst_floor_khz_w73(uint64_t base_floor_khz, bool enabled, int profile, uint32_t domain,
+    uint32_t demand_khz, bool panel_dark, bool gpu_burst_active, uint32_t game_pace_cap,
+    int32_t batt_dc, bool *saved_out)
+{
+	if (saved_out != NULL) {
+		*saved_out = false;
+	}
+	if (!enabled || panel_dark || profile == 2 || base_floor_khz == 0ull || gpu_burst_active ||
+	    domain > 1u) {
+		return base_floor_khz;
+	}
+	bool warm = (batt_dc >= DADA_GP_W73_CPU_WARM_DC && batt_dc <= 1000);
+	if (game_pace_cap == 0u && !warm) {
+		return base_floor_khz;
+	}
+	uint64_t min_floor = (domain == 1u) ? DADA_GP_W73_PRIME_MIN_FLOOR : DADA_GP_W73_PERF_MIN_FLOOR;
+	uint64_t dem_headroom = ((uint64_t)demand_khz * DADA_GP_W73_CPU_HEADROOM_PCT) / 100ull;
+	uint64_t paced = (dem_headroom > min_floor) ? dem_headroom : min_floor;
+	if (paced < base_floor_khz) {
+		if (saved_out != NULL) {
+			*saved_out = true;
+		}
+		return paced;
+	}
+	return base_floor_khz;
+}
+
+static inline uint32_t
+dada_batt_therm_tier_w73(struct dada_therm_smooth_state_w66 *st, bool enabled, bool w73_en,
+    int profile, int fan_duty, int32_t batt_dc, uint32_t uptime_s, uint32_t prev_tier)
+{
+	if (!w73_en || profile == 2) {
+		return dada_batt_therm_tier_w66(st, enabled, profile, fan_duty, batt_dc, uptime_s, prev_tier);
+	}
+	if (!enabled || batt_dc <= -2000 || batt_dc > 1000) {
+		if (st != NULL) {
+			st->up_streak = 0u;
+			st->pending_tier = 0u;
+		}
+		return 0u;
+	}
+	if (prev_tier > DADA_THERM_W66_MAX_TIER) {
+		prev_tier = DADA_THERM_W66_MAX_TIER;
+	}
+	int32_t up[6];
+	if (fan_duty >= 80) {
+		up[0] = 408; up[1] = 418; up[2] = 428; up[3] = 438; up[4] = 448; up[5] = 460;
+	} else if (fan_duty >= 40) {
+		up[0] = 405; up[1] = 415; up[2] = 425; up[3] = 435; up[4] = 445; up[5] = 457;
+	} else {
+		up[0] = 400; up[1] = 412; up[2] = 424; up[3] = 434; up[4] = 444; up[5] = 455;
+	}
+
+	uint32_t target = prev_tier;
+	for (uint32_t t = DADA_THERM_W66_MAX_TIER; t >= 1u; t--) {
+		if (batt_dc >= up[t - 1u]) {
+			if (t > target) {
+				target = t;
+			}
+			break;
+		}
+	}
+	while (target > 0u) {
+		int32_t hyst = (target == DADA_THERM_W66_MAX_TIER) ? 20 : 15;
+		if (batt_dc <= up[target - 1u] - hyst) {
+			target--;
+		} else {
+			break;
+		}
+	}
+	if (uptime_s < DADA_BOOT_THERM_WINDOW_S_W25 && prev_tier == 0u && target <= 2u) {
+		target = 0u;
+	}
+	if (target > prev_tier && target < DADA_THERM_W66_MAX_TIER && st != NULL) {
+		if (st->pending_tier == (uint8_t)target) {
+			if (st->up_streak < 255u) {
+				st->up_streak++;
+			}
+		} else {
+			st->pending_tier = (uint8_t)target;
+			st->up_streak = 1u;
+		}
+		if (st->up_streak < DADA_THERM_W66_CONFIRM) {
+			return prev_tier;
+		}
+		st->up_streak = 0u;
+		st->pending_tier = 0u;
+		return target;
+	}
+	if (st != NULL) {
+		st->up_streak = 0u;
+		st->pending_tier = 0u;
+	}
+	return target;
+}
+
+static inline void
+dada_batt_therm_caps_w73(uint32_t tier, bool w73_en, int profile, int fan_duty, bool gpu_sustained,
+    struct dada_batt_therm_caps *out)
+{
+	if (!w73_en || profile == 2) {
+		dada_batt_therm_caps_w66(tier, profile, fan_duty, gpu_sustained, out);
+		return;
+	}
+	bool high_fan = (fan_duty >= 80);
+	bool mid_fan = (fan_duty >= 40);
+
+	out->perf_max_khz = 0u;
+	out->prime_max_khz = 0u;
+	out->gpu_max_idx = 0u;
+	out->touch_cap = 0u;
+	if (tier == 0u) {
+		return;
+	}
+	if (tier == 1u) {
+		out->perf_max_khz = high_fan ? 2745600u : 2572800u;
+		out->prime_max_khz = high_fan ? 3072000u : 2880000u;
+		out->gpu_max_idx = (high_fan || (gpu_sustained && mid_fan)) ? 12u : 11u; /* 967 / 900 MHz */
+		out->touch_cap = 0u;
+	} else if (tier == 2u) {
+		out->perf_max_khz = high_fan ? 2572800u : 2400000u;
+		out->prime_max_khz = high_fan ? 2880000u : 2668800u;
+		out->gpu_max_idx = 10u; /* 832 MHz SVS_L2 */
+		out->touch_cap = 1u;
+	} else if (tier == 3u) {
+		out->perf_max_khz = high_fan ? 2400000u : 2227200u;
+		out->prime_max_khz = high_fan ? 2668800u : 2476800u;
+		out->gpu_max_idx = 9u;  /* 734 MHz SVS_L1 equilibrium */
+		out->touch_cap = 1u;
+	} else if (tier == 4u) {
+		out->perf_max_khz = high_fan ? 2227200u : 1996800u;
+		out->prime_max_khz = high_fan ? 2476800u : 2246400u;
+		out->gpu_max_idx = 8u;  /* 660 MHz SVS+ steady 60 FPS cool zone */
+		out->touch_cap = 2u;
+	} else if (tier == 5u) {
+		out->perf_max_khz = high_fan ? 1996800u : 1785600u;
+		out->prime_max_khz = high_fan ? 2246400u : 1958400u;
+		out->gpu_max_idx = 7u;  /* 607 MHz SVS smooth cool-down glide */
+		out->touch_cap = 2u;
+	} else {
+		out->perf_max_khz = 1363200u;
+		out->prime_max_khz = 1478400u;
+		out->gpu_max_idx = 5u;  /* 443 MHz emergency redline */
+		out->touch_cap = 3u;
+	}
+}
+/* ---- End pure Wave-73 frame-paced 30/60/90/120 FPS gaming efficiency governor ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -5369,6 +5764,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	struct dada_gpu_bridge_w54 gbridge_st = { 0u, 0u, 0u };
 	bool gpu_sustained = false;
 	uint32_t frame_cap = 0, spare_us = 0;
+	struct dada_game_pace_state_w73 gp_w73_st = { 0u, 0u, 0u, { 0u, 0u, 0u } };
 	uint64_t slow_start = 0;
 	uint64_t frame_start = 0, frames_start = 0, wait_start = 0;
 	uint32_t ddr_dark_arg = ddr_dark_ib;
@@ -5719,10 +6115,11 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 						therm_uptime_s = (uint32_t)MIN(up_ns / NSEC_PER_SEC, 0xffffffffull);
 					}
 					bool use_w66 = nx789j && (__atomic_load_n(&g_therm_smooth_w66, __ATOMIC_ACQUIRE) != 0);
+					bool use_w73_t = (__atomic_load_n(&g_game_pace_w73, __ATOMIC_ACQUIRE) != 0);
 					uint32_t next_blvl;
 					if (use_w66) {
-						uint32_t next_tier = dada_batt_therm_tier_w66(&therm_w66_st,
-						    g_batt_therm_en != 0, g_cpu_profile, fan_duty_now,
+						uint32_t next_tier = dada_batt_therm_tier_w73(&therm_w66_st,
+						    g_batt_therm_en != 0, use_w73_t, g_cpu_profile, fan_duty_now,
 						    batt_dc, therm_uptime_s, therm_tier_w66);
 						if (next_tier != therm_tier_w66) {
 							say("the governor: w66 smooth_therm T%u -> T%u (batt=%d.%d C iOS_cap=%d C profile=%d fan=%d%% gbr=%u)\n",
@@ -5804,9 +6201,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		}
 		struct dada_batt_therm_caps bcaps;
 		bool use_w66_caps = nx789j && (__atomic_load_n(&g_therm_smooth_w66, __ATOMIC_ACQUIRE) != 0);
+		bool use_w73 = nx789j && (__atomic_load_n(&g_game_pace_w73, __ATOMIC_ACQUIRE) != 0);
 		if (use_w66_caps) {
-			dada_batt_therm_caps_w66(g_batt_therm_en != 0 ? therm_tier_w66 : 0u,
-			    g_cpu_profile, fan_duty_now, gpu_sustained, &bcaps);
+			dada_batt_therm_caps_w73(g_batt_therm_en != 0 ? therm_tier_w66 : 0u,
+			    use_w73, g_cpu_profile, fan_duty_now, gpu_sustained, &bcaps);
 			if (therm_slew_tick_w66) {
 				bool emerg_w66 = (g_batt_therm_en != 0 && therm_tier_w66 >= DADA_THERM_W66_MAX_TIER);
 				if (domains > 0u) {
@@ -6004,6 +6402,17 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			    eff_mode, g_cpu_profile, d, feed_busy, knee_khz, panel_dark,
 			    g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
 			    touch_since_ns, gburst_since_ns, gpu_sustained);
+			{
+				bool cpu_saved_w73 = false;
+				bool gburst_cpu_w73 = (!panel_dark && gburst_since_ns < DADA_GPU_BURST_CPU_WIN_NS_W23E);
+				uint32_t gp_cap_cpu = (gpu_sustained && !panel_dark) ? gp_w73_st.cap_idx : 0u;
+				burst_floor_khz = dada_cpu_burst_floor_khz_w73(burst_floor_khz,
+				    use_w73, g_cpu_profile, d, cpu_demand_khz[d], panel_dark,
+				    gburst_cpu_w73, gp_cap_cpu, batt_dc, &cpu_saved_w73);
+				if (cpu_saved_w73 && !short_sample) {
+					__atomic_add_fetch(&g_stat_gp_cpu_saved_w73, 1ull, __ATOMIC_RELAXED);
+				}
+			}
 			if (burst_floor_khz > want_khz) {
 				want_khz = burst_floor_khz;
 			}
@@ -6154,30 +6563,98 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 			/* OPPs 10 and 11 share bus level 10 on the NX789J 0xe8 bin.
 			 * Share the limit with the driver's asynchronous Ring-1 floor. */
-			if (!nx789j || g_cpu_profile != 1 || eff_mode != 1 || !g_gpu_therm_v78 ||
-			    !gpu_sustained || cam_live || panel_dark || hakios_fb_presented == NULL ||
-			    eff_gpu_cap <= 11u || gpu_low > 11u || gpu_mhz[11] != 900u || gpu_ema >= 850u) {
+			if (use_w73) {
 				frame_cap = 0;
 				spare_us = 0;
-				frame_start = 0;
-			} else if (!short_sample) {
-				uint64_t elapsed_ns, wait, slow;
-				uint64_t frames = hakios_fb_presented(&wait, &slow);
-				absolutetime_to_nanoseconds(now - frame_start, &elapsed_ns);
-				bool reset = frame_start == 0 || slow != slow_start;
-				if (reset || elapsed_ns >= (frame_cap ? 125u : 500u) * NSEC_PER_MSEC) {
-					uint64_t wait_ns;
-					absolutetime_to_nanoseconds(wait - wait_start, &wait_ns);
-					frame_cap = dada_gpu_frame_cap(frame_cap, &spare_us, reset,
-					    elapsed_ns / NSEC_PER_USEC, frames - frames_start, wait_ns / NSEC_PER_USEC, gpu_ema);
-					slow_start = slow;
-					frame_start = now;
-					frames_start = frames;
-					wait_start = wait;
+				if (!nx789j || g_cpu_profile != 1 || eff_mode != 1 || !g_gpu_therm_v78 ||
+				    !gpu_sustained || cam_live || panel_dark || hakios_fb_presented == NULL ||
+				    eff_gpu_cap <= gpu_low || gpu_low > 11u || gpu_mhz[11] != 900u) {
+					gp_w73_st.cap_idx = 0u;
+					gp_w73_st.spare_us = 0u;
+					gp_w73_st.fps_band = 0u;
+					frame_start = 0;
+				} else {
+					if (dada_game_pace_fast_release_w73(&gp_w73_st, gburst_active, gpu_busy, gpu_ema)) {
+						__atomic_add_fetch(&g_stat_gp_releases_w73, 1ull, __ATOMIC_RELAXED);
+						frame_start = 0;
+					} else if (!short_sample) {
+						uint64_t elapsed_ns, wait, slow;
+						uint64_t frames = hakios_fb_presented(&wait, &slow);
+						absolutetime_to_nanoseconds(now - frame_start, &elapsed_ns);
+						bool reset = (frame_start == 0);
+						uint64_t win_ms = (gp_w73_st.cap_idx != 0u) ? 125u : 500u;
+						if (reset || elapsed_ns >= win_ms * NSEC_PER_MSEC) {
+							if (!reset && elapsed_ns > 0ull) {
+								uint64_t wait_ns = 0ull;
+								uint64_t df = (frames >= frames_start) ? (frames - frames_start) : 0ull;
+								uint64_t dw = (wait >= wait_start) ? (wait - wait_start) : 0ull;
+								bool rel = false;
+								absolutetime_to_nanoseconds(dw, &wait_ns);
+								uint64_t el_us = elapsed_ns / NSEC_PER_USEC;
+								uint64_t wt_us = wait_ns / NSEC_PER_USEC;
+								(void)dada_game_pace_update_w73(&gp_w73_st, true, gburst_active,
+								    slow != slow_start, el_us, df, wt_us,
+								    gpu_ema, gpu_busy, gpu_low, eff_gpu_cap, &rel);
+								if (rel) {
+									__atomic_add_fetch(&g_stat_gp_releases_w73, 1ull, __ATOMIC_RELAXED);
+								}
+								__atomic_store_n(&g_stat_gp_fps10_w73,
+								    (el_us > 0ull && df <= 120ull) ? (uint32_t)((df * 10000000ull) / el_us) : 0u,
+								    __ATOMIC_RELAXED);
+								__atomic_store_n(&g_stat_gp_wait_us_w73,
+								    (df > 0ull) ? (uint32_t)(wt_us / df) : 0u,
+								    __ATOMIC_RELAXED);
+							}
+							slow_start = slow;
+							frame_start = now;
+							frames_start = frames;
+							wait_start = wait;
+						}
+					}
 				}
-			}
-			if (frame_cap != 0) {
-				eff_gpu_cap = gpu_low <= 10u && gpu_mhz[10] == 832u ? frame_cap : 11u;
+				if (gp_w73_st.cap_idx != 0u) {
+					uint32_t gp_eff = MAX(gp_w73_st.cap_idx, gpu_low);
+					if (gp_eff < eff_gpu_cap) {
+						eff_gpu_cap = gp_eff;
+					}
+				}
+				__atomic_store_n(&g_stat_gp_cap_idx_w73, gp_w73_st.cap_idx, __ATOMIC_RELAXED);
+				__atomic_store_n(&g_stat_gp_cap_mhz_w73,
+				    (gp_w73_st.cap_idx != 0u && gp_w73_st.cap_idx < gpu_speeds) ? gpu_mhz[gp_w73_st.cap_idx] : 0u,
+				    __ATOMIC_RELAXED);
+				__atomic_store_n(&g_stat_gp_band_w73, (uint32_t)gp_w73_st.fps_band, __ATOMIC_RELAXED);
+			} else {
+				gp_w73_st.cap_idx = 0u;
+				gp_w73_st.spare_us = 0u;
+				gp_w73_st.fps_band = 0u;
+				__atomic_store_n(&g_stat_gp_cap_idx_w73, 0u, __ATOMIC_RELAXED);
+				__atomic_store_n(&g_stat_gp_cap_mhz_w73, 0u, __ATOMIC_RELAXED);
+				__atomic_store_n(&g_stat_gp_band_w73, 0u, __ATOMIC_RELAXED);
+				if (!nx789j || g_cpu_profile != 1 || eff_mode != 1 || !g_gpu_therm_v78 ||
+				    !gpu_sustained || cam_live || panel_dark || hakios_fb_presented == NULL ||
+				    eff_gpu_cap <= 11u || gpu_low > 11u || gpu_mhz[11] != 900u || gpu_ema >= 850u) {
+					frame_cap = 0;
+					spare_us = 0;
+					frame_start = 0;
+				} else if (!short_sample) {
+					uint64_t elapsed_ns, wait, slow;
+					uint64_t frames = hakios_fb_presented(&wait, &slow);
+					absolutetime_to_nanoseconds(now - frame_start, &elapsed_ns);
+					bool reset = frame_start == 0 || slow != slow_start;
+					if (reset || elapsed_ns >= (frame_cap ? 125u : 500u) * NSEC_PER_MSEC) {
+						uint64_t wait_ns;
+						absolutetime_to_nanoseconds(wait - wait_start, &wait_ns);
+						frame_cap = dada_gpu_frame_cap(frame_cap, &spare_us, reset,
+						    elapsed_ns / NSEC_PER_USEC, frames - frames_start, wait_ns / NSEC_PER_USEC, gpu_ema);
+						slow_start = slow;
+						frame_start = now;
+						frames_start = frames;
+						wait_start = wait;
+					}
+				}
+				if (frame_cap != 0) {
+					eff_gpu_cap = gpu_low <= 10u && gpu_mhz[10] == 832u ? frame_cap : 11u;
+				}
 			}
 			if (hakios_dada_gpu_set_thermal_cap != NULL) {
 				hakios_dada_gpu_set_thermal_cap(eff_gpu_cap);
@@ -6300,6 +6777,15 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t base_target_ib = dada_ddr_target_ib_v78(g_gpu_therm_v78 != 0, eff_mode, panel_dark, cam_live, touch_stage,
 			    compute_burst, gburst_active, gpu_sustained, gpu, gpu_busy, gpu_ema, level[0], p0_khz, busy[0], p0_dem,
 			    p1_lvl, p1_khz, p1_busy, p1_dem, peak_ib, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
+			{
+				bool ddr_saved_w73 = false;
+				base_target_ib = dada_ddr_target_ib_w73(base_target_ib, use_w73, g_cpu_profile,
+				    panel_dark, gburst_active, gp_w73_st.cap_idx, gpu_ema, batt_dc,
+				    ddr_active_ib, &ddr_saved_w73);
+				if (ddr_saved_w73 && !short_sample) {
+					__atomic_add_fetch(&g_stat_gp_ddr_saved_w73, 1ull, __ATOMIC_RELAXED);
+				}
+			}
 			uint32_t target_ib = dada_ddr_smooth_target_ib_w26(eff_mode, panel_dark, cam_live, touch_stage,
 			    cur_ddr_ib, base_target_ib, gpu_ema, p0_khz, p0_dem, p1_khz, p1_dem,
 			    ddr_active_ib, ddr_idle_ib);
@@ -7002,6 +7488,60 @@ sysctl_nx789j_therm_w66_stats(__unused struct sysctl_oid *oidp, __unused void *a
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_therm_w66_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_therm_w66_stats, "A",
     "NX789J Wave-66 smooth 6-tier gaming thermal & background Prime isolation telemetry");
+
+static int
+sysctl_nx789j_game_pace(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = __atomic_load_n(&g_game_pace_w73, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&g_game_pace_w73, val, __ATOMIC_RELEASE);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_game_pace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_game_pace, "I",
+    "NX789J Wave-73 frame-paced 30/60/90/120 FPS gaming efficiency governor (0=legacy v78/w66, 1=on)");
+
+static int
+sysctl_nx789j_game_pace_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[320];
+	uint32_t fps10 = __atomic_load_n(&g_stat_gp_fps10_w73, __ATOMIC_RELAXED);
+	int len = snprintf(buf, sizeof(buf),
+	    "en=%d cap_idx=%u cap_mhz=%u band=%u fps=%u.%u wait_us=%u gema=%u "
+	    "ddr_ib=%#x batt_dc=%d tier=%u/6 ddr_saved=%llu cpu_saved=%llu rel=%llu",
+	    __atomic_load_n(&g_game_pace_w73, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_stat_gp_cap_idx_w73, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_stat_gp_cap_mhz_w73, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_stat_gp_band_w73, __ATOMIC_RELAXED),
+	    fps10 / 10u, fps10 % 10u,
+	    __atomic_load_n(&g_stat_gp_wait_us_w73, __ATOMIC_RELAXED),
+	    g_stat_gpu_ema_busy, g_stat_ddr_ib, (int)g_batt_temp_dc,
+	    __atomic_load_n(&g_stat_therm_tier_w66, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_stat_gp_ddr_saved_w73, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_stat_gp_cpu_saved_w73, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_stat_gp_releases_w73, __ATOMIC_RELAXED));
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_game_pace_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_game_pace_stats, "A",
+    "NX789J Wave-73 frame-paced gaming GPU/DDR/CPU efficiency telemetry");
 
 /*
  * Wave-25 kern.redwood.thermal* compatibility sysctls for SM8750 (replaces SM7325 redwood_thermal.c):

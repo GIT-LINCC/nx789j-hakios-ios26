@@ -528,16 +528,23 @@ redwood_adsp_chg_policy_step_w62(struct battmgr_chg_policy_w62 *st, const struct
 		next_bypass = true;
 		reason = W62_BYPASS_RSN_MANUAL;
 	} else {
-		/* W62_BYPASS_MODE_AUTO_GAME: auto-engage only on >=10W/HV/1A adapter while bright & gaming/warm */
+		/*
+		 * W62_BYPASS_MODE_AUTO_GAME + P2-7d ④: auto-engage ONLY on >=10W/HV/1A adapter while
+		 * bright & under real compute/graphics load. Pure fast-charging warmth (e.g. raw_batt>=38C
+		 * with gpu_busy=5% watching video/navigating) is handled by the stock 20-tier thermal FCC
+		 * curve and MUST NOT falsely trip FCC=0 bypass; likewise exit promptly once GPU cools back
+		 * to idle (<15%) and SoC <= 55C without waiting for residual battery warmth to cool to 35.5C.
+		 */
 		bool high_pwr = (in->usb_max_mw >= 10000LL) || (in->usb_vbus_mv >= 7000) || (in->usb_icl_ma >= 1000);
 		bool soc_valid = (in->soc_temp_dc > -2700 && in->soc_temp_dc < 1500);
 		bool batt_valid = (in->raw_batt_dc > -2700 && in->raw_batt_dc < 1500);
 		bool heavy = (in->gpu_busy_pct >= 35u) ||
-		    (soc_valid && in->soc_temp_dc >= 620) ||
-		    (batt_valid && in->raw_batt_dc >= 380);
+		    (soc_valid && in->soc_temp_dc >= 680) ||
+		    (in->gpu_busy_pct >= 20u &&
+		        ((soc_valid && in->soc_temp_dc >= 620) ||
+		         (batt_valid && in->raw_batt_dc >= 380)));
 		bool light = (in->gpu_busy_pct < 15u) &&
-		    (!soc_valid || in->soc_temp_dc <= 550) &&
-		    (!batt_valid || in->raw_batt_dc <= 355);
+		    (!soc_valid || in->soc_temp_dc <= 550);
 
 		if (in->panel_dark) {
 			/* Screen off -> immediately resume full-speed charging */

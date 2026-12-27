@@ -47,9 +47,10 @@ struct dwc3_platform {
 };
 
 struct dwc3;
-#define DWC3_INIT_FLAG_NO_NCM     (1u << 0)
-#define DWC3_INIT_FLAG_NO_MTP     (1u << 1)
-#define DWC3_INIT_FLAG_SUPERSPEED (1u << 2)
+#define DWC3_INIT_FLAG_NO_NCM        (1u << 0)
+#define DWC3_INIT_FLAG_NO_MTP        (1u << 1)
+#define DWC3_INIT_FLAG_SUPERSPEED    (1u << 2)
+#define DWC3_INIT_FLAG_FORCE_RECOVER (1u << 3)
 
 struct dwc3_init_diag {
     uint32_t snpsid;

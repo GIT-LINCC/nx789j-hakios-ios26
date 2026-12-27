@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Phase G5 (M5a) + G65 (Wave-72): Unified bounded-LRU persistent disk shader/pipeline cache pruner
-// and stale runtime/primer garbage collector for /private/var/mobile/Library/Caches/RedwoodMetal/.
+// Phase G5 (M5a) + G65 (Wave-72) + G66 (Wave-74): Unified bounded-LRU persistent disk shader/pipeline
+// cache pruner, stale runtime/primer GC, and cross-process shared-cache budget policy helpers
+// for /private/var/mobile/Library/Caches/RedwoodMetal/.
 // Pure C++17 POSIX header — host-testable under ASan+UBSan+TSan and zero-overhead on iOS arm64e.
 #pragma once
 
@@ -26,6 +27,62 @@ static constexpr const char kUnifiedCacheRoot[] = "/private/var/mobile/Library/C
 static constexpr uint64_t kDefaultDiskCacheCapMB = 384;
 static constexpr uint64_t kMinDiskCacheCapMB = 32;
 static constexpr uint64_t kMaxDiskCacheCapMB = 4096;
+static constexpr uint64_t kSharedShaderCacheFloorMB = 2048;
+static constexpr uint64_t kSharedDiskLruFloorMB = 3072;
+static constexpr uint64_t kDefaultPipelineCacheBoundMB = 128;
+static constexpr uint64_t kHeavyGamePipelineCacheBoundMB = 1024;
+static constexpr uint64_t kMinPipelineCacheBoundMB = 32;
+static constexpr uint64_t kMaxPipelineCacheBoundMB = 2048;
+
+inline bool isGlobalSharedRedwoodCachePath(const char *cacheDir) {
+    if (!cacheDir) return false;
+    static constexpr size_t kRootLen = sizeof(kUnifiedCacheRoot) - 1;
+    if (strncmp(cacheDir, kUnifiedCacheRoot, kRootLen) != 0) return false;
+    const char next = cacheDir[kRootLen];
+    return next == '\0' || next == '/';
+}
+
+// Wave-74 + 74c: All processes sharing /private/var/mobile/Library/Caches/RedwoodMetal MUST open
+// metal2vulkan's generation store with a consistent >=2048 MiB budget (1024 MiB/gen), otherwise:
+//   (1) Daemon (64 MiB -> 32 MiB/gen) or AppMedium (96 MiB -> 48 MiB/gen) immediately rolls young+1;
+//   (2) Even at 768 MiB (384 MiB/gen), WuWa v4.0.12's live-measured ~690 MiB SPIR-V working set
+//       (19,799 Startup PSOs) spans 2 generations and self-thrashes on every launch as old->young
+//       promotions cross 384 MiB, rolling twice (g22->g23->g24), deleting unread shaders, and
+//       serializing all 4 async compiler threads behind flock(state). At 1024 MiB/gen, the entire
+//       working set stays lock-free inside ONE young generation with zero rollovers & zero churn.
+inline uint64_t effectiveSharedShaderCacheCapMB(const char *cacheDir, uint64_t tierCapMB, bool explicitBootArg) {
+    if (explicitBootArg) return tierCapMB;
+    if (isGlobalSharedRedwoodCachePath(cacheDir) && tierCapMB < kSharedShaderCacheFloorMB) {
+        return kSharedShaderCacheFloorMB;
+    }
+    return tierCapMB;
+}
+
+// Wave-74 + 74c: Raise VkPipelineCache bound to 1024 MiB for HeavyGame (default pipelines-<64hex>)
+// and any unisolated shared-root writer (WuWa v4.0.12 Startup PSOs alone reach 415 MiB before
+// 5,470 OnLoad open-world PSOs), while isolated "daemon" and "app" scopes stay bounded at 128 MiB.
+inline uint64_t effectivePipelineCacheBoundMB(const char *cacheDir, const char *scope,
+                                              bool isHeavyGame, uint64_t explicitBoundMB) {
+    if (explicitBoundMB >= kMinPipelineCacheBoundMB && explicitBoundMB <= kMaxPipelineCacheBoundMB) {
+        return explicitBoundMB;
+    }
+    if (scope && scope[0] != '\0') {
+        return kDefaultPipelineCacheBoundMB;
+    }
+    if (isHeavyGame || isGlobalSharedRedwoodCachePath(cacheDir)) {
+        return kHeavyGamePipelineCacheBoundMB;
+    }
+    return kDefaultPipelineCacheBoundMB;
+}
+
+// Wave-74 + 74c: Global shared cache disk-LRU floor (3072 MiB) matching 2048M m2v + 1024M VkPipelineCache.
+inline uint64_t effectiveSharedDiskLruCapMB(const char *cacheDir, uint64_t requestedCapMB, bool explicitBootArg) {
+    if (explicitBootArg) return requestedCapMB;
+    if (isGlobalSharedRedwoodCachePath(cacheDir) && requestedCapMB < kSharedDiskLruFloorMB) {
+        return kSharedDiskLruFloorMB;
+    }
+    return requestedCapMB;
+}
 
 struct DiskCachePruneOptions {
     uint64_t maxBytes = kDefaultDiskCacheCapMB << 20;
@@ -146,9 +203,15 @@ inline void scanCacheDirRecursive(const std::string &dirPath, unsigned depth,
                 leaf == "mesa_shader_cache_db") {
                 continue;
             }
+            // G17/v35 (C1) + G66/w74: Skip active metal2vulkan-runtime generation dirs (g0/, g1/, ...);
+            // cache.rs manages two-generation rotation and state.bytes accounting itself, while dead
+            // historical runtime-* trees are reaped wholesale by reapStaleRuntimeCaches().
+            if (isM2vGenerationDir(leaf)) {
+                continue;
+            }
             if (depth + 1 <= opt.maxDepth) {
                 scanCacheDirRecursive(full, depth + 1, opt, nowSec, evictable, subDirsPostOrder, stats);
-                if (!isM2vGenerationDir(leaf) && leaf != "translations" && leaf != "renders" &&
+                if (leaf != "translations" && leaf != "renders" &&
                     leaf != "m2v" && leaf.rfind("runtime-", 0) != 0) {
                     subDirsPostOrder.push_back(full);
                 }

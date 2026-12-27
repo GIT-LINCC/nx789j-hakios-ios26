@@ -213,7 +213,7 @@ def classify_subsystem(rel_path: str) -> str:
         return "usb"
     if any(k in name for k in ("store26", "ne26", "fp_persona", "fairplay_", "fpdec_", "jb_t114", "poster_", "settings_", "cjk_")):
         return "store"
-    if any(k in name for k in ("sysopt", "fb_", "wifi_", "wcn7860", "fan_", "ufs_", "hfs_", "xpc_sink", "hotd_", "shutdown", "bright_power", "power_ufs", "rpmh_", "touch_", "hid_", "pack_trial", "periph_", "system_full", "t109_", "p0_t123", "p1_t124", "b1_anim", "swift_clock", "display_parity", "therm_bg_parity", "shoulder_trigger", "timebase_compat", "thp_gsi", "thpd", "hakios_scm")):
+    if any(k in name for k in ("sysopt", "fb_", "wifi_", "wcn7860", "fan_", "ufs_", "hfs_", "xpc_sink", "hotd_", "shutdown", "bright_power", "power_ufs", "rpmh_", "touch_", "hid_", "pack_trial", "periph_", "system_full", "t109_", "p0_t123", "p1_t124", "b1_anim", "swift_clock", "display_parity", "therm_bg_parity", "game_pace", "shoulder_trigger", "timebase_compat", "thp_gsi", "thpd", "hakios_scm")):
         return "sysopt"
     return "other"
 
