@@ -2256,7 +2256,15 @@ rw_proc_wants_baa_hooks(const char *proc)
 	       strcmp(proc, "accountsd") == 0 ||
 	       strcmp(proc, "ind") == 0 ||
 	       strcmp(proc, "familycircled") == 0 ||
-	       strcmp(proc, "com.apple.sbd") == 0;
+	       strcmp(proc, "com.apple.sbd") == 0 ||
+	       strcmp(proc, "bird") == 0 ||
+	       strcmp(proc, "cloudphotod") == 0 ||
+	       strcmp(proc, "syncdefaultsd") == 0 ||
+	       strcmp(proc, "dataaccessd") == 0 ||
+	       strcmp(proc, "calaccessd") == 0 ||
+	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
+	       strcmp(proc, "cdpd") == 0 ||
+	       strcmp(proc, "icloudmailagent") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -2719,6 +2727,7 @@ rw_proc_is_icloud_kc_only(const char *proc)
 	       strcmp(proc, "com.apple.sbd") == 0 ||
 	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
 	       strcmp(proc, "syncdefaultsd") == 0 ||
+	       strcmp(proc, "icloudmailagent") == 0 ||
 	       strcmp(proc, "gamed") == 0;
 }
 
@@ -3242,7 +3251,15 @@ rw_proc_wants_icloud_identity_align(const char *proc)
 	       strcmp(proc, "ind") == 0 ||
 	       strcmp(proc, "familycircled") == 0 ||
 	       strcmp(proc, "cloudd") == 0 ||
-	       strcmp(proc, "com.apple.sbd") == 0;
+	       strcmp(proc, "com.apple.sbd") == 0 ||
+	       strcmp(proc, "bird") == 0 ||
+	       strcmp(proc, "cloudphotod") == 0 ||
+	       strcmp(proc, "syncdefaultsd") == 0 ||
+	       strcmp(proc, "dataaccessd") == 0 ||
+	       strcmp(proc, "calaccessd") == 0 ||
+	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
+	       strcmp(proc, "cdpd") == 0 ||
+	       strcmp(proc, "icloudmailagent") == 0;
 }
 
 /*
@@ -9011,7 +9028,7 @@ static void
 rw_gsa_diag_append(const char *hook_name, const char *url_cstr, const char *op_cstr,
     int has_cpd, int aligned)
 {
-	if (!(g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_sbd)) {
+	if (!(g_is_akd || rw_proc_wants_icloud_identity_align(g_proc))) {
 		return;
 	}
 	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
@@ -10978,6 +10995,109 @@ static volatile int g_akd_all_done = 0;
 static bool g_wants_vfx = false;
 
 static void
+rw_aa_followup_diag_log(const char *method_tag, id ident)
+{
+	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
+		return;
+	}
+	char sid[96];
+	sid[0] = '\0';
+	if ([ident isKindOfClass:[NSString class]]) {
+		const char *raw = [(NSString *)ident UTF8String];
+		if (raw != NULL) {
+			rw_aa_sanitize_diag_text(raw, strlen(raw), sid, sizeof(sid));
+		}
+	}
+	char line[224];
+	int n = snprintf(line, sizeof(line), "[%s] %s id=%s\n",
+	    g_proc, method_tag != NULL ? method_tag : "AAFollowUpPost",
+	    sid[0] != '\0' ? sid : "none");
+	if (n > 0) {
+		size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
+		rw_gsa_diag_write_line(line, wlen);
+	}
+}
+
+static void (*orig_aa_fu_post_comp)(id, SEL, id, id, id);
+static void
+hook_aa_fu_post_comp(id self, SEL _cmd, id ident, id userInfo, id completion)
+{
+	rw_aa_followup_diag_log("AAFollowUpPost", ident);
+	void (*orig_fn)(id, SEL, id, id, id) =
+	    __atomic_load_n(&orig_aa_fu_post_comp, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, ident, userInfo, completion);
+	}
+}
+
+static BOOL (*orig_aa_fu_post_err)(id, SEL, id, id, NSError **);
+static BOOL
+hook_aa_fu_post_err(id self, SEL _cmd, id ident, id userInfo, NSError **error)
+{
+	rw_aa_followup_diag_log("AAFollowUpPostSync", ident);
+	BOOL (*orig_fn)(id, SEL, id, id, NSError **) =
+	    __atomic_load_n(&orig_aa_fu_post_err, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, ident, userInfo, error) : NO;
+}
+
+static void (*orig_acd_renew_creds)(id, SEL, id, id, id);
+static void
+hook_acd_renew_creds(id self, SEL _cmd, id account, id options, id completion)
+{
+	if (g_is_accountsd &&
+	    __atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) < RW_AKD_GSA_DIAG_MAX_LINES) {
+		char stype[64];
+		stype[0] = '\0';
+		char sclient[64];
+		sclient[0] = '\0';
+		if (account != nil && [account respondsToSelector:@selector(accountType)]) {
+			id at = ((id (*)(id, SEL))objc_msgSend)(account, @selector(accountType));
+			if (at != nil && [at respondsToSelector:@selector(identifier)]) {
+				id tid = ((id (*)(id, SEL))objc_msgSend)(at, @selector(identifier));
+				if ([tid isKindOfClass:[NSString class]]) {
+					const char *raw = [(NSString *)tid UTF8String];
+					if (raw != NULL) {
+						rw_aa_sanitize_diag_text(raw, strlen(raw), stype, sizeof(stype));
+					}
+				}
+			}
+		}
+		if ([self respondsToSelector:@selector(client)]) {
+			id cli = ((id (*)(id, SEL))objc_msgSend)(self, @selector(client));
+			if (cli != nil && [cli respondsToSelector:@selector(bundleID)]) {
+				id bid = ((id (*)(id, SEL))objc_msgSend)(cli, @selector(bundleID));
+				if ([bid isKindOfClass:[NSString class]]) {
+					const char *raw = [(NSString *)bid UTF8String];
+					if (raw != NULL) {
+						rw_aa_sanitize_diag_text(raw, strlen(raw), sclient, sizeof(sclient));
+					}
+				}
+			}
+		}
+		int force = 0;
+		if ([options isKindOfClass:[NSDictionary class]]) {
+			id fv = [(NSDictionary *)options objectForKey:@"ACRenewCredentialsShouldForceKey"];
+			if ([fv respondsToSelector:@selector(boolValue)]) {
+				force = [(id)fv boolValue] ? 1 : 0;
+			}
+		}
+		char line[256];
+		int n = snprintf(line, sizeof(line), "[accountsd] ACRenewCreds client=%s type=%s force=%d\n",
+		    sclient[0] != '\0' ? sclient : "unknown",
+		    stype[0] != '\0' ? stype : "unknown", force);
+		if (n > 0) {
+			size_t wlen = (size_t)n >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)n;
+			rw_gsa_diag_write_line(line, wlen);
+		}
+	}
+	void (*orig_fn)(id, SEL, id, id, id) =
+	    __atomic_load_n(&orig_acd_renew_creds, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, account, options, completion);
+	}
+}
+
+static void
 install_anisette_hooks(void)
 {
 	static bool done_nat = false;
@@ -11015,6 +11135,8 @@ install_anisette_hooks(void)
 	static bool done_aaui_so_ui = false;
 	static bool done_ids_signin = false;
 	static bool done_acd_can_rm = false;
+	static bool done_acd_renew_diag = false;
+	static bool done_aa_fu_diag = false;
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
@@ -11035,7 +11157,7 @@ install_anisette_hooks(void)
 		}
 	}
 	if (rw_proc_wants_baa_hooks(g_proc)) {
-		if (!g_is_sbd && !done_ak_aps_str && objc_getClass("AKAppleIDPushHelperService") != Nil) {
+		if (!g_is_icloud_kc_only && !g_is_cdpd && !done_ak_aps_str && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 			done_ak_aps_str = true;
 			if (rw_hook_method("AKAppleIDPushHelperService", "publicAPSTokenString",
 			        false, (IMP)hook_ak_public_aps_token_string, (IMP *)&orig_ak_public_aps_token_string)) {
@@ -11103,6 +11225,15 @@ install_anisette_hooks(void)
 					rw_log("redwood_store[%s]: AAURLSessionContext opt-in Absinthe skip armed\n", g_proc);
 				}
 			}
+		}
+		if (!done_aa_fu_diag && objc_getClass("AAFollowUpController") != Nil) {
+			done_aa_fu_diag = true;
+			int fcnt = 0;
+			fcnt += rw_hook_method("AAFollowUpController", "postFollowUpWithIdentifier:userInfo:completion:",
+			    false, (IMP)hook_aa_fu_post_comp, (IMP *)&orig_aa_fu_post_comp) ? 1 : 0;
+			fcnt += rw_hook_method("AAFollowUpController", "postFollowUpWithIdentifier:userInfo:error:",
+			    false, (IMP)hook_aa_fu_post_err, (IMP *)&orig_aa_fu_post_err) ? 1 : 0;
+			rw_record_boot_hooks(RW_GRP_AA, fcnt);
 		}
 	}
 	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
@@ -11194,6 +11325,13 @@ install_anisette_hooks(void)
 		done_acd_can_rm = true;
 		if (rw_hook_method("ACDAccountNotifier", "canRemoveAccount:inStore:error:",
 		        false, (IMP)hook_acd_can_remove, (IMP *)&orig_acd_can_remove)) {
+			rw_record_boot_hooks(RW_GRP_AA, 1);
+		}
+	}
+	if (g_is_accountsd && !done_acd_renew_diag && objc_getClass("ACDAccountStore") != Nil) {
+		done_acd_renew_diag = true;
+		if (rw_hook_method("ACDAccountStore", "renewCredentialsForAccount:options:completion:",
+		        false, (IMP)hook_acd_renew_creds, (IMP *)&orig_acd_renew_creds)) {
 			rw_record_boot_hooks(RW_GRP_AA, 1);
 		}
 	}
@@ -11406,7 +11544,7 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (!done_ams_ani && !g_is_preferences && !g_is_sbd && objc_getClass("AMSAnisette") != Nil) {
+	if (!done_ams_ani && !g_is_preferences && !g_is_icloud_kc_only && !g_is_cdpd && objc_getClass("AMSAnisette") != Nil) {
 		int cnt = 0;
 		/* Do NOT short-circuit +headersForRequest:account:type:bag: so stock AMS merges both V1 MD & V1.5 AMD */
 		cnt += rw_hook_method("AMSAnisette", "_headersForRequest:account:type:",
@@ -14842,6 +14980,26 @@ hook_cdpd_post_followup(id self, SEL _cmd, id fctx, void (^completion)(BOOL, NSE
 	}
 }
 
+/* CDPDFollowUpController: B32@0:8@"CDPFollowUpContext"16^@"NSError"24 */
+static BOOL (*orig_cdpd_fu_post_item)(id, SEL, id, NSError **);
+static BOOL
+hook_cdpd_fu_post_item(id self, SEL _cmd, id fctx, NSError **error)
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_POST_FOLLOWUP, false)) {
+		if (__atomic_fetch_add(&g_cdpd_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+			rw_log("redwood_store[cdpd]: CDPDFollowUpController postFollowUpItemForContext suppressed (clearFollowUp untouched)\n");
+		}
+		if (error != NULL) {
+			*error = nil;
+		}
+		return YES;
+	}
+	BOOL (*orig_fn)(id, SEL, id, NSError **) =
+	    __atomic_load_n(&orig_cdpd_fu_post_item, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, fctx, error) : NO;
+}
+
 /* CDPDStateMachine: B16@0:8 */
 static BOOL (*orig_cdpd_allow_enroll)(id, SEL);
 static BOOL
@@ -14884,6 +15042,11 @@ install_cdpd_hooks(void)
 		cnt += rw_hook_method("CDPDClientHandler",
 		    "postFollowUpWithContext:completion:",
 		    false, (IMP)hook_cdpd_post_followup, (IMP *)&orig_cdpd_post_followup) ? 1 : 0;
+	}
+	if (objc_getClass("CDPDFollowUpController") != Nil) {
+		cnt += rw_hook_method("CDPDFollowUpController",
+		    "postFollowUpItemForContext:error:",
+		    false, (IMP)hook_cdpd_fu_post_item, (IMP *)&orig_cdpd_fu_post_item) ? 1 : 0;
 	}
 	if (objc_getClass("CDPDStateMachine") != Nil) {
 		cnt += rw_hook_method("CDPDStateMachine",
@@ -16027,6 +16190,41 @@ rw_load_storefront(void)
 	g_storefront = (parsed != nil && parsed.length > 0) ? parsed : @DEFAULT_STOREFRONT;
 }
 
+static volatile int g_icloud_align_in_add_image = 0;
+static volatile int g_icloud_align_add_image_registered = 0;
+
+static void
+rw_icloud_align_on_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (__atomic_load_n(&g_icloud_align_in_add_image, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (objc_getClass("AKAppleIDSession") == Nil && objc_getClass("AARequest") == Nil) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_icloud_align_in_add_image, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	install_anisette_hooks();
+	__atomic_store_n(&g_icloud_align_in_add_image, 0, __ATOMIC_RELEASE);
+}
+
+static void
+rw_icloud_align_register_add_image_if_needed(void)
+{
+	if (objc_getClass("AKAppleIDSession") != Nil && objc_getClass("AARequest") != Nil) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_icloud_align_add_image_registered, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	__atomic_store_n(&g_icloud_align_in_add_image, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(rw_icloud_align_on_add_image);
+	__atomic_store_n(&g_icloud_align_in_add_image, 0, __ATOMIC_RELEASE);
+}
+
 __attribute__((constructor))
 static void
 redwood_store26_init(void)
@@ -16070,10 +16268,14 @@ redwood_store26_init(void)
 		return;
 	}
 	if (g_is_cdpd) {
+		g_needs_kc_compat = true;
+		install_akd_kc_hooks();
 		install_cdpd_hooks();
+		install_anisette_hooks();
+		rw_icloud_align_register_add_image_if_needed();
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
+			rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 kc=1 icloud_align=1 hooks=%s)\n", hooks_buf);
 		}
 		return;
 	}
@@ -16084,13 +16286,15 @@ redwood_store26_init(void)
 			install_cloudd_compat_hooks();
 			rw_cloudd_register_add_image_if_needed();
 		}
-		if (g_is_sbd) {
+		bool icloud_align = rw_proc_wants_icloud_identity_align(g_proc) && !g_is_cloudd;
+		if (icloud_align) {
 			install_anisette_hooks();
+			rw_icloud_align_register_add_image_if_needed();
 		}
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[%s]: loaded (icloud_kc_only=1 kc=1 cloudd_compat=%d sbd_align=%d hooks=%s)\n",
-			    g_proc, g_is_cloudd ? 1 : 0, g_is_sbd ? 1 : 0, hooks_buf);
+			rw_log("redwood_store[%s]: loaded (icloud_kc_only=1 kc=1 cloudd_compat=%d icloud_align=%d hooks=%s)\n",
+			    g_proc, g_is_cloudd ? 1 : 0, icloud_align ? 1 : 0, hooks_buf);
 		}
 		return;
 	}

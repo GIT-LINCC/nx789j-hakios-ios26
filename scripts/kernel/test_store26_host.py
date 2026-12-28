@@ -195,6 +195,10 @@ def gate1_static_and_lf() -> None:
     assert "AKStrongDeviceIdentitySigner" in mtxt and "_shouldExcludeBAAForProcessName:requestHostName:completion:" in mtxt
     assert "AKAppleIDSession" in mtxt and "hook_ak_sess_appleid_hdrs_sync" in mtxt and "hook_ak_sess_appleid_hdrs_async" in mtxt
     assert "LakituRequest" in mtxt and "hook_lakitu_url_req" in mtxt and 'g_is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);' in mtxt
+    assert "AAFollowUpController" in mtxt and "hook_aa_fu_post_comp" in mtxt and "hook_aa_fu_post_err" in mtxt
+    assert "ACDAccountStore" in mtxt and "renewCredentialsForAccount:options:completion:" in mtxt and "hook_acd_renew_creds" in mtxt
+    assert "CDPDFollowUpController" in mtxt and "postFollowUpItemForContext:error:" in mtxt and "hook_cdpd_fu_post_item" in mtxt
+    assert "rw_icloud_align_register_add_image_if_needed" in mtxt
     assert "fchown(fd, 501, 501)" in mtxt
     assert "_isProcessExemptedFromVMBAA" in mtxt and "hook_nat_vm_baa_exempt" in mtxt
     assert "hook_baa_update_from_anisette" in mtxt and "hook_baa_encode_with_coder" in mtxt and "hook_baa_all_headers" in mtxt
@@ -1915,7 +1919,24 @@ int main(void) {
         assert(rw_proc_wants_icloud_identity_align("familycircled") == true);
         assert(rw_proc_wants_icloud_identity_align("cloudd") == true);
         assert(rw_proc_wants_icloud_identity_align("com.apple.sbd") == true);
+        assert(rw_proc_wants_icloud_identity_align("bird") == true);
+        assert(rw_proc_wants_icloud_identity_align("cloudphotod") == true);
+        assert(rw_proc_wants_icloud_identity_align("syncdefaultsd") == true);
+        assert(rw_proc_wants_icloud_identity_align("dataaccessd") == true);
+        assert(rw_proc_wants_icloud_identity_align("calaccessd") == true);
+        assert(rw_proc_wants_icloud_identity_align("ProtectedCloudKeySyncing") == true);
+        assert(rw_proc_wants_icloud_identity_align("cdpd") == true);
+        assert(rw_proc_wants_icloud_identity_align("icloudmailagent") == true);
         assert(rw_proc_wants_baa_hooks("com.apple.sbd") == true);
+        assert(rw_proc_wants_baa_hooks("bird") == true);
+        assert(rw_proc_wants_baa_hooks("cloudphotod") == true);
+        assert(rw_proc_wants_baa_hooks("syncdefaultsd") == true);
+        assert(rw_proc_wants_baa_hooks("dataaccessd") == true);
+        assert(rw_proc_wants_baa_hooks("calaccessd") == true);
+        assert(rw_proc_wants_baa_hooks("ProtectedCloudKeySyncing") == true);
+        assert(rw_proc_wants_baa_hooks("cdpd") == true);
+        assert(rw_proc_wants_baa_hooks("icloudmailagent") == true);
+        assert(rw_proc_is_icloud_kc_only("icloudmailagent") == true);
         assert(rw_proc_wants_icloud_identity_align("appstored") == false);
         assert(rw_proc_wants_icloud_identity_align("itunesstored") == false);
         assert(rw_proc_wants_icloud_identity_align("amsaccountsd") == false);
