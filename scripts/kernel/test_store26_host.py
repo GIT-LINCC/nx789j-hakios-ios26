@@ -269,6 +269,9 @@ def gate1_static_and_lf() -> None:
     assert "ak_addProvisioningUDIDHeader" in mtxt and "hook_ak_add_prov_udid_hdr" in mtxt
     assert "_shouldProcessPushMessage:withAccount:" in mtxt and "hook_ak_should_process_push" in mtxt
     assert "rw_ak_push_should_suppress_cmd" in mtxt and "RW_AK_PUSH_CMD_LOGIN_CODE" in mtxt
+    assert "rw_ak_push_should_suppress_cmd_ex" in mtxt and "RW_SELF_2FA_DISABLE_PATH" in mtxt
+    assert "AKAppleIDCodeGenerator" in mtxt and "generateLoginCode:" in mtxt and "hook_ak_generate_login_code" in mtxt
+    assert "rw_ak_login_code_url_build" in mtxt and "rw_ak_login_code_validate" in mtxt
     assert 'rw_apply_gsa_identity_to_mreq(mreq, nil, "ak_addDeviceUDID")' in mtxt
     assert "RW_AKD_GSA_DIAG_LOG_PATH" in mtxt and "rw_gsa_diag_append" in mtxt
     assert "rw_aa_login_safe_endpoint" in mtxt and "rw_aa_login_diag_append" in mtxt
@@ -310,6 +313,7 @@ def gate1_static_and_lf() -> None:
                 "winBuyGuid", "winBuyURL", "winBuyUA", "effGuid", "sigHdr", "sigB64", "sha20",
                 "xtoken", "secToken", "gsToken", "assetURL", "adsid", "dsidStr", "guidStr",
                 "nonceStr", "bodyEnc", "repSig", "nsTok", "pass_raw", "pass_clean", "p12Pass", "p12_buf",
+                "loginCode", "codeObj",
             ):
                 assert bad_tok not in ln, f"Forbidden secret/URL logging ({bad_tok}) in {STORE_M}: {ln!r}"
     ani_h = REPO / "userland/redwood_anisette_util.h"
@@ -332,6 +336,8 @@ def gate1_static_and_lf() -> None:
     assert "X-Redwood-ADI-Platform" in amtxt and "X-Apple-I-Locale" in amtxt and "X-Apple-I-SRL-NO" in amtxt
     assert "apple_auth::ProfileKind::store" in amtxt and "X-Apple-AMD-M" in amtxt and "/store" in amtxt
     assert "apple_auth::generate_kbsync" in amtxt and "/kbsync" in amtxt
+    assert "rw_ani_derive_login_code" in amtxt and "rw_ani_login_code_ttl_sec" in amtxt and '"/login_code"' in amtxt
+    assert 'login_code\\":true' in amtxt
     assert "RW_V55_ANISETTE_HTTP_LOGIC" in amtxt and "recv_http_request" in amtxt
     assert '"/md"' in amtxt and '"/md/start"' in amtxt and '"/md/finish"' in amtxt and '"/md/erase"' in amtxt
     assert '"/store/start"' in amtxt and '"/store/finish"' in amtxt and '"/store/erase"' in amtxt
@@ -1989,6 +1995,27 @@ int main(void) {
     assert(rw_ak_push_should_suppress_cmd(true, 310ULL) == false);
     assert(rw_ak_push_should_suppress_cmd(true, 0ULL) == false);
     assert(rw_ak_push_should_suppress_cmd(true, 101ULL) == false);
+    /* Self-2FA push gate + /login_code URL & range validation */
+    assert(rw_ak_push_should_suppress_cmd_ex(true, true, 100ULL) == false);
+    assert(rw_ak_push_should_suppress_cmd_ex(true, false, 100ULL) == true);
+    assert(rw_ak_push_should_suppress_cmd_ex(false, false, 100ULL) == false);
+    assert(rw_ak_push_should_suppress_cmd_ex(true, false, 300ULL) == false);
+    char lcu[128];
+    assert(rw_ak_login_code_url_build("http://127.0.0.1:6969/", lcu, sizeof(lcu)) == true);
+    assert(strcmp(lcu, "http://127.0.0.1:6969/login_code") == 0);
+    assert(rw_ak_login_code_url_build("http://127.0.0.1:6969", lcu, sizeof(lcu)) == true);
+    assert(strcmp(lcu, "http://127.0.0.1:6969/login_code") == 0);
+    assert(rw_ak_login_code_url_build("http://127.0.0.1:6969/v1/headers", lcu, sizeof(lcu)) == true);
+    assert(strcmp(lcu, "http://127.0.0.1:6969/login_code") == 0);
+    assert(rw_ak_login_code_url_build("https://example.com/", lcu, sizeof(lcu)) == false);
+    assert(rw_ak_login_code_url_build("http://192.168.1.10:6969/", lcu, sizeof(lcu)) == false);
+    assert(rw_ak_login_code_url_build(NULL, lcu, sizeof(lcu)) == false);
+    uint32_t lcv = 777u;
+    assert(rw_ak_login_code_validate(0LL, &lcv) == true && lcv == 0u);
+    assert(rw_ak_login_code_validate(4217LL, &lcv) == true && lcv == 4217u);
+    assert(rw_ak_login_code_validate(999999LL, &lcv) == true && lcv == 999999u);
+    assert(rw_ak_login_code_validate(-1LL, &lcv) == false && lcv == 0u);
+    assert(rw_ak_login_code_validate(1000000LL, &lcv) == false && lcv == 0u);
     assert(rw_anisette_reprov_cooldown_allow(15999LL, 1000LL, 15000LL) == false);
     assert(rw_anisette_reprov_cooldown_allow(16000LL, 1000LL, 15000LL) == true);
     assert(rw_anisette_reprov_cooldown_allow(500LL, 1000LL, 15000LL) == true);
@@ -2655,6 +2682,40 @@ int main(void) {
     assert(rw_ani_serial_is_valid("SHORT77", 7u) == false);
     assert(rw_ani_serial_is_valid("BAD SERIAL!", 11u) == false);
     assert(rw_ani_serial_is_valid(NULL, 10u) == false);
+
+    /* v80: ADIGenerateOTPCode clean-room SHA-1(otp16 || mid60) % 1000000 golden oracle vectors (macOS 27 26A434 adid) */
+    {
+        static const uint8_t mid60[60] = {
+            0xa9,0xc3,0x06,0x15,0x12,0x1f,0xfe,0xb6,0xa0,0x76,0xb9,0xd4,0x09,0x1e,0xdc,0x1c,
+            0x0d,0xff,0xe2,0x10,0xc0,0xcc,0xf8,0x2f,0xa5,0x8c,0xfd,0x0c,0x75,0x1d,0xc3,0x4d,
+            0xed,0x49,0x7f,0x5a,0x35,0x02,0x4e,0xf0,0x77,0xe1,0x13,0x0c,0x14,0x53,0xf9,0x44,
+            0x75,0x55,0x83,0x0b,0x7b,0x01,0x78,0xbf,0x02,0x67,0x6d,0x27
+        };
+        static const struct { uint8_t otp[16]; uint32_t expected; } vecs[4] = {
+            /* high bit 0: 0x08e3148af7e7cbd5 % 1000000 = 948117 */
+            { {0xc3,0x69,0xb8,0x22,0x82,0x71,0xbb,0x28,0x39,0x5a,0x8b,0x7c,0xca,0x72,0xa7,0xad}, 948117u },
+            /* high bit 1: 0xc92e1597e4ee270e % 1000000 = 263118 */
+            { {0x38,0x8f,0xcd,0xba,0x7d,0x98,0x49,0xcf,0x5b,0xd5,0x8d,0xe9,0x41,0x80,0x20,0xb6}, 263118u },
+            /* high bit 1: 0x9c19f77896ae9696 % 1000000 = 684822 */
+            { {0x10,0x67,0x4f,0x93,0x4e,0x06,0xba,0xe6,0x16,0x1f,0x41,0x14,0xfe,0x95,0xdc,0xa7}, 684822u },
+            /* high bit 1: 0xdcfef65ca00680b9 % 1000000 = 857401 */
+            { {0x94,0xd0,0xf6,0x56,0x75,0x7f,0x1d,0xc4,0x5e,0x9a,0x0f,0xee,0x60,0x85,0x2c,0xe6}, 857401u },
+        };
+        for (size_t i = 0u; i < 4u; i++) {
+            uint32_t got = 0xffffffffu;
+            assert(rw_ani_derive_login_code(vecs[i].otp, mid60, &got) == true);
+            assert(got == vecs[i].expected);
+        }
+        uint32_t dummy = 0u;
+        assert(rw_ani_derive_login_code(NULL, mid60, &dummy) == false);
+        assert(rw_ani_derive_login_code(vecs[0].otp, NULL, &dummy) == false);
+        assert(rw_ani_derive_login_code(vecs[0].otp, mid60, NULL) == false);
+        assert(rw_ani_login_code_ttl_sec(0LL) == 30u);
+        assert(rw_ani_login_code_ttl_sec(29LL) == 1u);
+        assert(rw_ani_login_code_ttl_sec(30LL) == 30u);
+        assert(rw_ani_login_code_ttl_sec(1766900000LL) == 10u);
+        assert(rw_ani_login_code_ttl_sec(-5LL) == 30u);
+    }
 
     puts("ASAN_ANISETTED_HTTP_OK");
     return 0;

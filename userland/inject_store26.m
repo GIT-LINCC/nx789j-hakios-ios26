@@ -3593,11 +3593,56 @@ rw_diag_fnv24(const char *s, size_t n)
 }
 
 #define RW_AK_PUSH_CMD_LOGIN_CODE 100ULL /* 0x64: AKPushMessageCommandShowLoginCode -> ADIGenerateOTPCode */
+#define RW_SELF_2FA_DISABLE_PATH  "/private/var/hakios_sapd/disable_self_2fa"
+
+static inline __attribute__((unused)) bool
+rw_ak_push_should_suppress_cmd_ex(bool anisette_enabled, bool self_2fa_enabled, uint64_t cmd)
+{
+	return anisette_enabled && !self_2fa_enabled && cmd == RW_AK_PUSH_CMD_LOGIN_CODE;
+}
 
 static inline __attribute__((unused)) bool
 rw_ak_push_should_suppress_cmd(bool anisette_enabled, uint64_t cmd)
 {
-	return anisette_enabled && cmd == RW_AK_PUSH_CMD_LOGIN_CODE;
+	return rw_ak_push_should_suppress_cmd_ex(anisette_enabled, false, cmd);
+}
+
+static inline __attribute__((unused)) bool
+rw_ak_login_code_url_build(const char *base_url, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) out[0] = '\0';
+	if (base_url == NULL || out == NULL || cap < 32u) return false;
+	if (strncmp(base_url, "http://", 7u) != 0) return false;
+	const char *host = base_url + 7u;
+	bool is_lb = false;
+	if (strncmp(host, "127.0.0.1", 9u) == 0 &&
+	    (host[9] == ':' || host[9] == '/' || host[9] == '\0')) {
+		is_lb = true;
+	} else if (strncmp(host, "localhost", 9u) == 0 &&
+	    (host[9] == ':' || host[9] == '/' || host[9] == '\0')) {
+		is_lb = true;
+	} else if (strncmp(host, "[::1]", 5u) == 0 &&
+	    (host[5] == ':' || host[5] == '/' || host[5] == '\0')) {
+		is_lb = true;
+	}
+	if (!is_lb) return false;
+	const char *path_start = strchr(host, '/');
+	size_t prefix_len = path_start != NULL ? (size_t)(path_start - base_url) : strlen(base_url);
+	static const char k_ep[] = "/login_code";
+	const size_t ep_len = sizeof(k_ep) - 1u;
+	if (prefix_len == 0u || prefix_len + ep_len + 1u > cap) return false;
+	memcpy(out, base_url, prefix_len);
+	memcpy(out + prefix_len, k_ep, ep_len + 1u);
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_ak_login_code_validate(int64_t raw_val, uint32_t *out_code)
+{
+	if (out_code != NULL) *out_code = 0u;
+	if (raw_val < 0LL || raw_val > 999999LL) return false;
+	if (out_code != NULL) *out_code = (uint32_t)raw_val;
+	return true;
 }
 
 static inline __attribute__((unused)) bool
@@ -9546,16 +9591,117 @@ hook_ak_public_aps_token(id self, SEL _cmd)
 }
 
 /*
+ * Self-2FA Trusted Device support (clean-room ADIGenerateOTPCode via redwood_anisetted /login_code):
+ *   - Active whenever loopback redwood_anisetted is configured and the emergency kill-switch
+ *     file /private/var/hakios_sapd/disable_self_2fa is absent.
+ *   - Hooks +[AKAppleIDCodeGenerator generateLoginCode:] in akd so BOTH Settings -> Get Verification
+ *     Code and incoming APNs cmd=100 Allow/Don't Allow popups generate genuine Apple 6-digit codes.
+ *   - Never logs the live 6-digit code value anywhere.
+ */
+static bool
+rw_self_2fa_enabled(void)
+{
+	NSString *urlStr = rw_anisette_configured_url();
+	if (urlStr == nil || urlStr.UTF8String == NULL) {
+		return false;
+	}
+	if (!rw_anisette_is_loopback_url(urlStr.UTF8String)) {
+		return false;
+	}
+	return access(RW_SELF_2FA_DISABLE_PATH, F_OK) != 0;
+}
+
+static bool
+rw_fetch_login_code(uint32_t *out_code)
+{
+	if (out_code != NULL) *out_code = 0u;
+	if (out_code == NULL || t_in_anisette_fetch > 0) {
+		return false;
+	}
+	NSString *baseStr = rw_anisette_configured_url();
+	if (baseStr == nil || baseStr.UTF8String == NULL) {
+		return false;
+	}
+	char epBuf[360];
+	if (!rw_ak_login_code_url_build(baseStr.UTF8String, epBuf, sizeof(epBuf))) {
+		return false;
+	}
+	NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:epBuf]];
+	if (url == nil) {
+		return false;
+	}
+
+	t_in_anisette_fetch++;
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"GET";
+	[req setValue:@"RedwoodAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+	long status = 0;
+	NSData *respData = nil;
+	for (int attempt = 0; ; attempt++) {
+		status = 0;
+		respData = rw_sync_http_request(rw_sapd_session(), req, 8, 4096u, &status, NULL);
+		if (!rw_anisette_should_retry_connect(true, status, attempt)) {
+			break;
+		}
+		usleep(150000);
+	}
+	t_in_anisette_fetch--;
+
+	if (status != 200 || respData == nil || respData.length == 0u) {
+		return false;
+	}
+	id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
+		return false;
+	}
+	id codeObj = ((NSDictionary *)parsed)[@"code"];
+	if (![codeObj isKindOfClass:[NSNumber class]]) {
+		return false;
+	}
+	int64_t raw = [(NSNumber *)codeObj longLongValue];
+	return rw_ak_login_code_validate(raw, out_code);
+}
+
+static id (*orig_ak_generate_login_code)(id, SEL, NSError **);
+static uint32_t g_ak_codegen_log_cnt = 0;
+
+static id
+hook_ak_generate_login_code(id self, SEL _cmd, NSError **errorOut)
+{
+	if (g_is_akd && rw_self_2fa_enabled()) {
+		uint32_t code = 0u;
+		if (rw_fetch_login_code(&code)) {
+			if (errorOut != NULL) {
+				*errorOut = nil;
+			}
+			if (__atomic_fetch_add(&g_ak_codegen_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				rw_log("redwood_store[akd]: AKAppleIDCodeGenerator generateLoginCode -> local ADI OK\n");
+			}
+			rw_gsa_diag_append("login_code", "akd/2fa/generate", "ok", 200, 1);
+			return [NSNumber numberWithUnsignedInt:code];
+		}
+		if (__atomic_fetch_add(&g_ak_codegen_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("redwood_store[akd]: AKAppleIDCodeGenerator local /login_code unavailable, delegating to orig\n");
+		}
+		rw_gsa_diag_append("login_code", "akd/2fa/generate", "unavailable", 503, 0);
+	}
+	id (*orig_fn)(id, SEL, NSError **) = __atomic_load_n(&orig_ak_generate_login_code, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, errorOut) : nil;
+}
+
+/*
  * akd: -[AKAppleIDPushHelperService _shouldProcessPushMessage:withAccount:] (0x1001976ec).
- * With native standalone APNs active on non-SEP hardware, Apple delivers 2FA login-code push
- * notifications (command == 0x64 / 100) to this device. Approving the prompt calls
- * +[AKAppleIDCodeGenerator generateLoginCode:] -> com.apple.adid (ADIGenerateOTPCode), which
- * always fails -45017 -> AKAnisetteError -8004 ("Unable to generate verification code").
- * Suppress ONLY command == 100 via Apple's native gate so FollowUp/device-list/PCS/circle
- * pushes pass through untouched while 2FA approval cleanly stays on real trusted devices/SMS.
+ * When self-2FA is enabled (default on loopback redwood_anisetted), allows command == 100
+ * (AKPushMessageCommandShowLoginCode) through so akd calls our hooked
+ * +[AKAppleIDCodeGenerator generateLoginCode:] and presents the native Allow/Don't Allow
+ * map & 6-digit code alert. If /private/var/hakios_sapd/disable_self_2fa is present, cleanly
+ * suppresses command == 100 as an emergency fallback.
  */
 static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
 static uint32_t g_ak_push_suppress_log_cnt = 0;
+static uint32_t g_ak_push_allow_log_cnt = 0;
 
 static BOOL
 hook_ak_should_process_push(id self, SEL _cmd, id message, id account)
@@ -9564,13 +9710,22 @@ hook_ak_should_process_push(id self, SEL _cmd, id message, id account)
 		SEL cmd_sel = sel_registerName("command");
 		if ([message respondsToSelector:cmd_sel]) {
 			uint64_t cmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, cmd_sel);
-			if (rw_ak_push_should_suppress_cmd(rw_anisette_configured_url() != nil, cmd)) {
+			bool ani_on = (rw_anisette_configured_url() != nil);
+			bool self2fa = rw_self_2fa_enabled();
+			if (rw_ak_push_should_suppress_cmd_ex(ani_on, self2fa, cmd)) {
 				if (__atomic_fetch_add(&g_ak_push_suppress_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
-					rw_log("redwood_store[akd]: suppress 2FA login-code push cmd=%llu (non-SEP adid unavailable)\n",
+					rw_log("redwood_store[akd]: suppress 2FA login-code push cmd=%llu (self-2FA disabled)\n",
 					    (unsigned long long)cmd);
 				}
-				rw_gsa_diag_append("push_suppress", "akd/push/login_code", "none", 0, 1);
+				rw_gsa_diag_append("push_suppress", "akd/push/login_code", "disabled", 0, 1);
 				return NO;
+			}
+			if (ani_on && self2fa && cmd == RW_AK_PUSH_CMD_LOGIN_CODE) {
+				if (__atomic_fetch_add(&g_ak_push_allow_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("redwood_store[akd]: allow 2FA login-code push cmd=%llu (self-2FA active)\n",
+					    (unsigned long long)cmd);
+				}
+				rw_gsa_diag_append("push_allow", "akd/push/login_code", "self_2fa", 200, 1);
 			}
 		}
 	}
@@ -11138,6 +11293,18 @@ install_anisette_hooks(void)
 	static bool done_acd_renew_diag = false;
 	static bool done_aa_fu_diag = false;
 
+	static bool done_akd_codegen = false;
+
+	if (g_is_akd && !done_akd_codegen && objc_getClass("AKAppleIDCodeGenerator") != Nil) {
+		done_akd_codegen = true;
+		if (rw_hook_method("AKAppleIDCodeGenerator", "generateLoginCode:",
+		        true, (IMP)hook_ak_generate_login_code, (IMP *)&orig_ak_generate_login_code)) {
+			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+			if (g_store_verbose) {
+				rw_log("redwood_store[akd]: +[AKAppleIDCodeGenerator generateLoginCode:] self-2FA hook armed\n");
+			}
+		}
+	}
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
 		int pcnt = 0;

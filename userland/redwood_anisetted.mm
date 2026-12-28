@@ -528,6 +528,101 @@ rw_ani_backoff_on_success(rw_ani_backoff_t *b)
 	b->fail_streak = 0u;
 	b->until_ms = 0LL;
 }
+
+static inline uint32_t
+rw_ani_rotl32(uint32_t x, unsigned n)
+{
+	return (x << n) | (x >> (32u - n));
+}
+
+static inline void
+rw_ani_sha1_compress(uint32_t h[5], const uint8_t block[64])
+{
+	uint32_t w[80];
+	for (size_t i = 0u; i < 16u; i++) {
+		w[i] = ((uint32_t)block[i * 4u] << 24) |
+		       ((uint32_t)block[i * 4u + 1u] << 16) |
+		       ((uint32_t)block[i * 4u + 2u] << 8) |
+		       ((uint32_t)block[i * 4u + 3u]);
+	}
+	for (size_t i = 16u; i < 80u; i++) {
+		w[i] = rw_ani_rotl32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+	}
+	uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+	for (size_t i = 0u; i < 80u; i++) {
+		uint32_t f, k;
+		if (i < 20u) {
+			f = (b & c) | ((~b) & d);
+			k = 0x5A827999u;
+		} else if (i < 40u) {
+			f = b ^ c ^ d;
+			k = 0x6ED9EBA1u;
+		} else if (i < 60u) {
+			f = (b & c) | (b & d) | (c & d);
+			k = 0x8F1BBCDCu;
+		} else {
+			f = b ^ c ^ d;
+			k = 0xCA62C1D6u;
+		}
+		uint32_t tmp = rw_ani_rotl32(a, 5u) + f + e + k + w[i];
+		e = d;
+		d = c;
+		c = rw_ani_rotl32(b, 30u);
+		b = a;
+		a = tmp;
+	}
+	h[0] += a;
+	h[1] += b;
+	h[2] += c;
+	h[3] += d;
+	h[4] += e;
+	volatile uint32_t *vw = w;
+	for (size_t i = 0u; i < 80u; i++) vw[i] = 0u;
+}
+
+/*
+ * Clean-room Apple ADIGenerateOTPCode derivation verified bit-for-bit against macOS 27 (26A434) adid:
+ *   digest = SHA-1(otp16 || mid60)    (76-byte input; platform-agnostic for Mac & iOS ADI)
+ *   code   = be64(digest[0..7]) % 1000000   (unsigned 64-bit modulo -> 0..999999)
+ */
+static inline __attribute__((unused)) bool
+rw_ani_derive_login_code(const uint8_t otp16[16], const uint8_t mid60[60], uint32_t *out_code)
+{
+	if (otp16 == NULL || mid60 == NULL || out_code == NULL) {
+		return false;
+	}
+	uint8_t blk0[64];
+	uint8_t blk1[64];
+	memcpy(blk0, otp16, 16u);
+	memcpy(blk0 + 16u, mid60, 48u);
+	memset(blk1, 0, sizeof(blk1));
+	memcpy(blk1, mid60 + 48u, 12u);
+	blk1[12] = 0x80u;
+	/* Bit length = 76 * 8 = 608 = 0x0260 in big-endian 64-bit trailer at bytes 56..63 */
+	blk1[62] = 0x02u;
+	blk1[63] = 0x60u;
+
+	uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+	rw_ani_sha1_compress(h, blk0);
+	rw_ani_sha1_compress(h, blk1);
+
+	uint64_t v = ((uint64_t)h[0] << 32) | (uint64_t)h[1];
+	*out_code = (uint32_t)(v % 1000000ULL);
+
+	volatile uint8_t *v0 = blk0;
+	volatile uint8_t *v1 = blk1;
+	volatile uint32_t *vh = h;
+	for (size_t i = 0u; i < 64u; i++) { v0[i] = 0u; v1[i] = 0u; }
+	for (size_t i = 0u; i < 5u; i++) vh[i] = 0u;
+	return true;
+}
+
+static inline __attribute__((unused)) uint32_t
+rw_ani_login_code_ttl_sec(int64_t unix_sec)
+{
+	int64_t s = (unix_sec >= 0LL) ? unix_sec : 0LL;
+	return (uint32_t)(30LL - (s % 30LL));
+}
 /* END RW_V55_ANISETTE_HTTP_LOGIC */
 
 /* BEGIN RW_V58_FPDEC_WATCH_LOGIC */
@@ -1994,6 +2089,40 @@ struct AnisetteState {
 		return out;
 	}
 
+	std::string build_login_code_json(void) {
+		pthread_mutex_lock(&mu);
+		bool ok = provision_locked(false);
+		std::string out;
+		if (ok && profile) {
+			try {
+				int64_t now = (int64_t)time(NULL);
+				if (now < 0LL) now = 0LL;
+				uint32_t ctr = apple_auth::time_counter(now);
+				uint32_t ttl = rw_ani_login_code_ttl_sec(now);
+				apple_auth::Block otp16 = profile->otp(ctr);
+				apple_auth::MachineId mid60 = profile->machine_id();
+				uint32_t code = 0u;
+				bool derived = rw_ani_derive_login_code(otp16.data(), mid60.data(), &code);
+				volatile uint8_t *votp = otp16.data();
+				for (size_t i = 0u; i < otp16.size(); i++) votp[i] = 0u;
+				if (derived) {
+					const char *aplat = rw_ani_platform_name(platform_of_profile(*profile));
+					char buf[160];
+					int n = snprintf(buf, sizeof(buf),
+					    "{\"code\":%u,\"counter\":%u,\"ttl\":%u,\"adi_platform\":\"%s\"}",
+					    code, ctr, ttl, aplat);
+					if (n > 0 && (size_t)n < sizeof(buf)) {
+						out.assign(buf, (size_t)n);
+					}
+				}
+			} catch (const std::exception &e) {
+				fprintf(stderr, "[redwood_anisetted] login_code error: %s\n", e.what());
+			}
+		}
+		pthread_mutex_unlock(&mu);
+		return out;
+	}
+
 	bool provision_store_locked(bool force_reset) {
 		if (force_reset) {
 			store_profile.reset();
@@ -2452,7 +2581,7 @@ struct AnisetteState {
 		out.reserve(288u + ri.size() + ver.size());
 		char head[192];
 		snprintf(head, sizeof(head),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"adi_platform\":\"%s\",\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"rinfo\":\"",
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"adi_platform\":\"%s\",\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"login_code\":true,\"rinfo\":\"",
 		    prov ? "true" : "false", aplat, sprov ? "true" : "false", md_cnt);
 		out += head;
 		out += ri;
@@ -3856,6 +3985,21 @@ handle_client(int cfd)
 
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/login_code")) {
+			if (strcmp(method, "GET") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string body = g_state.build_login_code_json();
+			if (!body.empty()) {
+				send_http_json(cfd, 200, "OK", body);
+			} else {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"login_code_unavailable\"}");
+			}
 			close(cfd);
 			return;
 		}
