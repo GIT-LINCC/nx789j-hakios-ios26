@@ -12,7 +12,22 @@
 
 ## 一、版本与主分支进展（`main` & 最新 Release: `v78`）
 
-最新正式预编译 Release 为 **[`v78`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)**（`2026-12-27`）。`v78` 与近期主要更新如下：
+最新正式预编译 Release 为 **[`v78`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)**（`2026-12-27`）。`main` 分支最新突破（`v78` 之后，可从源码构建）与 `v78` 主要更新如下：
+
+- **全网首发：纯开源免 SEP 自充 Apple ID 2FA 受信任设备（`main` / `f153b34`）**：
+  - 彻底突破非 SEP 硬件无法充当 Apple ID 双因素认证（2FA）受信任设备的限制（传统方案均因原生 `ADIGenerateOTPCode` 报 `-45017 -> AKAnisetteError -8004` 而只能静默拦截 `cmd=100`）：基于 Clean-Room 推导的确定性公式 `code = be64(SHA-1(otp16 || mid60)[0..7]) % 1_000_000`，在 `userland/redwood_anisetted.mm` 中以零苹果二进制、零 CPU 模拟的纯 RFC 3174 SHA-1 实现严格回环端点 `GET 127.0.0.1:6969/login_code`（`POST` 返回 `405`、`Cache-Control: no-store`、栈缓冲即时擦除、日志零打印明文码，`/health` 输出 `"login_code":true`）；
+  - 在 `userland/inject_store26.m` 挂钩 `akd` 唯一总入口 `+[AKAppleIDCodeGenerator generateLoginCode:]` 并默认放行 APNs `command == 100`（`AKPushMessageCommandShowLoginCode`，保留紧急回退开关 `/private/var/hakios_sapd/disable_self_2fa`）；兼容 Mac ADI 与原生 iOS ADI；
+  - **NX789J 真机 + 苹果生产网页实测通过**：手机设置 → 双重认证设备页显示「此设备为受信任设备，可以接收 Apple 账户验证码」，网页登录 `account.apple.com` 时本机直接弹出原生「允许 / 不允许」地图弹窗并生成 6 位验证码，**苹果生产服务器直接验证通过完成登录**（完整算法、挂钩锚点与跨项目移植清单见 **[docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)**）。
+
+- **`apple-auth v0.1.6` 原生 iOS ADI、全同步/CDP 守护进程身份对齐与「iPhone 尚未激活」弹窗治理（`main` / `3f05fa1` + `0bebe78`）**：
+  - 将 `patches/apple-auth-store-v1-md.patch` 变基至 **`apple-auth v0.1.6`**，在 `redwood_anisetted.mm` 新增原生 **iOS 软 ADI（`platform=3`，`<iPhone18,2> <iPhone OS;26.6.2;23G90>`、`X-Apple-I-Locale`、10 位合成序列号、Base64 `X-Apple-I-MD-LU`）** 并自动无损识别既有 Mac `profile.bin`（支持 `/private/var/hakios_sapd/adi_platform.txt` 与 `/reprovision?platform=iphone|mac` 切换）；
+  - 将 HTTPS `*.icloud.com` 身份对齐与 BAA 豁免扩展至全部 15 个同步/CDP 守护进程（新增 `bird`/`cloudphotod`/`syncdefaultsd`/`dataaccessd`/`calaccessd`/`ProtectedCloudKeySyncing`/`cdpd`/`icloudmailagent` 与 `dyld` 延迟镜像监听），收紧 `CDPDFollowUpController -postFollowUpItem:error:` 守卫并修复 `C2RequestOptions -copyAndDecorateRequest:` ARC `ns_returns_retained` ABI，大幅消除运行期反复弹出的「更新 Apple 账户设置」与偶发重新登录提示；
+  - 在 `libredwood26_t112.dylib`（`scripts/userland/build_inject26_t112.py`）默认钩住 `-[SBTelephonyManager _provisioningUpdateWithStatus:slot:]`（回退开关 `RW_SB_PROV_GUARD=0`），优雅抑制运营商 OTA 触发的「iPhone 尚未激活」弹窗且零影响 SIM/5G/VoLTE/短信。
+
+- **`NativeMetal A830` 原生 GPU 驱动视觉零缺陷闭环与默认全面切换（`main` / `16adafe` + `1af2863`，P2-7h / P2-7i）**：
+  - 基于上游 `UniXNU/NativeMetal` + Mesa 完成纯 `AIR -> NIR -> IR3 -> PM4` 动态库 `libNativeMetalA830.dylib`（零 Vulkan / Turnip / LLVM / PrivateFrameworks 链接，零内核 ABI 变更），并在 `RedwoodMetal_gpu67` 中**默认全进程切换至 NativeMetal A830**（完整保留 `Turnip gpu42` 零重刷回退与 `NX_GPU_BACKEND=m2v` / `nativemetal=0` / `nx_nativemetal.conf` 逃生开关）；
+  - 根治 Adreno 830 L1 抢占故障（`pre_flt=0`、`ring_flushes=0`，实机累计 155 万次提交零故障）、`ib_writer.cpp` A8XX 分箱违例与 `QCTDD10982019` 勘误，实现无锁直通 `wait_fence_redwood_raw` 消除 20–140 ms P99 尖刺，补齐 RE4 A8XX VS 双波再汇聚防发丝拉丝、广义纯 GPU 2-Plane YCbCr CSC（204/204 ASan/UBSan）、PR #146 线性纹理子矩形拷贝、XR10 载体与 iOS 26.6.2 OpenGL ES `GLIR`（`/usr/lib/libLLVM.dylib` + `yInvert` + `swizzleKey`）；
+  - **NX789J 真机终验超越 Turnip 基线**：`Redwood3DBench` 跃升至 **`339.5–347.0 FPS`（`p99` 由 `140.2 ms` 降至 `3.89–4.12 ms`，-97%）**、120 Hz 桌面 `>18 ms` 掉帧 **-78.1%**；《鸣潮》暖启着色器编译压至 **`16.06 s`**（超越 Turnip `18.39 s`）、Footprint **`2,332 MB`**（较 Turnip 省 **`2.56 GB`**）、登录 **`86.6 FPS`** / 大世界 **`60–62 FPS`**；《生化危机 4》3D 森林 **`31–34 FPS`** 零拉丝零抽搐；全应用矩阵 12 款应用（B 站 **`60–64 FPS`** 全彩正向视频与弹幕、酷安 **`108 FPS`** 视频与 HDR/6 图、苹果地图路网字形、相机 **`32 FPS`** 零蓝线、小黑盒 `114 FPS`、地铁跑酷 `114–120 FPS` 等）纹理失败 **`233 -> 0`**、全程零黑帧（详见 [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md)）。
 
 - **大型 3A 游戏降温与缓存零翻代、系统合成器轻量特化、USB 自愈死锁根治、息屏唤醒与 UFS 4.0 链路防跌速根治（Wave-67 ～ Wave-74c，`v78`）**：
   - **重度 3D 游戏长跑降温（Wave-73）+ 3A 着色器缓存零清零/零翻代与旧版 AIR 兼容（Wave-74 / Wave-74c，`RedwoodMetal_gpu66`）+ 隐性排雷（P2-7d）**：在 `hakios_dada_cpu.c` 新增全档帧率余量调频（30/60/90/120 FPS，20 ms 复杂场景瞬时解锁）、DDR 峰值按需退峰与平滑热阶梯前移（`hw.nx789j_game_pace`），实测《鸣潮》60 FPS（`62.6 FPS`）GPU 稳落 `660 MHz` 甜点、电池由 **`46.0°C`（悬崖降频）降至 `43.0°C`（平稳运行）**；在 `RedwoodMetal_gpu66`（锁定 Runtime ID `g63-b7f25b7df24e` 零重编）实现 3 域 `VkPipelineCache` 隔离（`daemon 2.8M / app 207K / game 415M`）、3A `VkPipelineCache` 上限可配并抬至 **`1024 MiB`**、全局共享目录全进程 `M2V_SHADER_CACHE_MB` 对齐至 **`2048 MiB`**（单代 `1024 MiB` 完整容纳《鸣潮》`685 MiB` 工作集，彻底消除 `768 MiB` 下单代 `384 MiB` 触发的 2 次自我翻代清空与 `flock` 迁移锁串行化）、共享盘 LRU 保底 **`3072 MiB`** 并跳过活跃 `gN/`、`MESA` 抬至 `1024M`，实测《鸣潮》19,799 条启动 PSO 由旧版 **`95–140 s`**、初版 `51.46 s` 降至首轮归并 **`33.08 s`** 与次轮稳态单代热命中 **`18.39 s`**（`1,077 PSO/s`、**0 翻代、0 字节新增写入**、总缓存稳守 `1,462 MiB` 零膨胀）；同步合入 4 项上游旧版 AIR 2.0–2.3 兼容补丁（`083f9e71`/`8ce2552b`/`973816a1`/`dc321365`）、修复 Wave-62 纯快充 `38°C` 误停充、优化 `V53.plist` `InactiveSoft=384 MiB` 与通用静态引擎识别；
@@ -80,7 +95,7 @@
 | 模块 | 状态 | 说明 |
 | :--- | :---: | :--- |
 | 显示与触控 | 正常 | 1216×2688 @ 120 Hz 单层零拷贝直扫，支持无闪烁动态降刷（`120/60/30 Hz`）、`60/90/120 Hz` 切刷、户外 HBM `4064 DBV`、平滑调光/ACL 与真 0-nit 息屏；GT9916 20 MHz SE4 GSI DMA + 原厂 THP 托管（`~449 Hz`）与 125 Hz 静按保活 |
-| GPU（Adreno 830） | 正常 | 最高 1100 MHz，`main` 已升级 `RedwoodMetal_gpu66` + `Turnip gpu42`（Metal + OpenGL ES 3.0，支持零拷贝 `mmap` `.metallib`、4 线程异步 PSO 编译、显存记账、SPIR-V 瘦身、3 域 `daemon/app/game` 管线缓存隔离、2048M/1024M/3072M 3A 缓存零翻代保底、4 项旧版 AIR 2.0–2.3 补丁与过期缓存自动回收；《鸣潮》热启 PSO 压至 **`18.39 s`**、`v77` 实测 GB5 Compute **`20,326`**、GB7 GPU **`18,977`** 达原厂安卓 98.7%） |
+| GPU（Adreno 830） | 正常 | 最高 1100 MHz，`main` 已默认切换纯原生 **`NativeMetal A830`**（`RedwoodMetal_gpu67` + `libNativeMetalA830.dylib`，纯 `AIR -> NIR -> IR3 -> PM4`，支持零重刷回落 `Turnip gpu42`；《鸣潮》暖启 **`16.06 s`** / 省 **`2.56 GB`** 内存 / 大世界 **`60–62 FPS`**、RE4 **`31–34 FPS`** 零拉丝、`Redwood3DBench` **`347 FPS` / P99 `3.9 ms`**、B 站 `GLIR` **`60–64 FPS`**、12 款应用零黑帧；`v78` Turnip `RedwoodMetal_gpu66` 热启 `18.39 s`，`v77` 实测 GB5 Compute **`20,326`**、GB7 GPU **`18,977`** 达原厂安卓 98.7%） |
 | 硬件视频编解码 | 正常 | Iris VPU v3.5 系统级 `libredwood-vt.dylib`，支持 H.264/HEVC 4K 及 10-bit P010/HLG |
 | CPU、温控风扇与充电 | 正常 | Oryon 3 档策略（`hw.nx789j_cpu_profile`）+ 原厂 6 档平滑温控、Wave-73 游戏帧率余量调频（`hw.nx789j_game_pace`）与后台 Prime 核隔离，Geekbench 5 实测 2071 / 7375；主动 PWM 风扇智能温控；2S PD/PPS 温控 FCC、健康充电上限与红魔游戏充电分离旁路供电 |
 | 5G/LTE 基带与通话 | 正常 | 5G/LTE 数据、VoLTE 通话、短信、独立听筒与 `AMIC3` 主麦，`LUN 5` 永久只读 |
@@ -88,7 +103,7 @@
 | 存储与持久化 | 正常 | SM8750 UFSHCI 4.0 原生 31 槽并发读写（4 线程写 `2.89 GB/s`）；只读 APFS 系统卷（7.72 GiB）+ 可写 HFSX+Journal `/private/var`（默认 `unixnu` 单分区 18.0 GiB，或可选 `unixnu_var` 独立分区 `4–512 GiB` 自定义，已实测无损扩至 96 GiB；支持 FPFS `fsctl` 与原子 `clonefile`）+ 完整 `/private/var/mobile` USB MTP + CJK 字体包 |
 | 扬声器、马达与传感器 | 正常 | 双 1115K SmartPA 原厂对称声学与游戏自动低延迟音频、AW86927 Boost/VBAT 补偿与 CoreHaptics 锐度马达、ADSP 传感器、L1+L5 GNSS、ST21NFC 与物理静音滑块 |
 | 相机（四摄） | 可用（持续调优） | 主摄 / 超广角 / 2x ISZ / 前置 UDC 接入原厂多帧与 HDR 库；暗室场景较接近原厂，户外逆光/夜景及 `pLTMStats` 仍在完善 |
-| Apple ID、App Store、iCloud 与 APNs | 正常（非 ADP，100% 零虚拟机） | 本地 `redwood_anisetted`（内置纯 C++20 零虚拟机 FairPlay 机器授权自动提取 `credential.bin`）+ `redwood_nacd`（纯 `arm64` Unicorn W^X 端侧 NAC 签名与**零虚拟机自动 APNs 证书签发/续签**，空闲自动释放 JIT）+ GSA/`*.icloud.com`/`cloudd`/`sbd` 全链路身份对齐与设置页干净退登 + 内核 `/dev/hakios_fp` 按页透明解密 + HFSX FPFS；**全程零 Mac / 零虚拟机**即可完成 Apple ID 登录/退登、iCloud 存储空间/备忘录/云盘、原版 App Store 应用（含微信、农行 App 等）与原生独立 APNs 实时推送 |
+| Apple ID、App Store、iCloud、APNs 与 2FA | 正常（非 ADP，100% 零虚拟机） | 本地 `redwood_anisetted`（`apple-auth v0.1.6` 原生 iOS/Mac ADI + 纯 C++20 零虚拟机 FairPlay 自动提取 `credential.bin` + **全网首发纯开源免 SEP 自充 2FA `GET /login_code`**）+ `redwood_nacd`（纯 `arm64` Unicorn W^X 端侧 NAC 与**零虚拟机自动 APNs 证书签发/续签**）+ 全同步/CDP 守护进程身份对齐、设置页干净退登、`akd` 自充 2FA 弹窗（实测通过 `account.apple.com` 生产网页验证）与 SpringBoard 激活弹窗抑制 + 内核 `/dev/hakios_fp` 按页透明解密 + HFSX FPFS；**全程零 Mac / 零虚拟机**即可完成 Apple ID 登录/退登、本机自充 2FA 受信任设备、iCloud 存储空间/备忘录/云盘、原版 App Store 应用（含微信、农行 App 等）与原生独立 APNs 实时推送 |
 | 越狱与 USB 调试 | 正常 | `/var/jb` 无根越狱（Procursus / Sileo / OpenSSH），Dual-CDC 串口 + `hotd` 高速 USB/SSH 隧道 + DWC3 USB 自愈死锁根治（Wave-74b，`rec=3/3/0` 零 Code 43） |
 | 受限项 | 受限 | 不支持 Face ID / Touch ID、iCloud 高级数据保护（缺 SEP）、Apple Intelligence（无 ANE）、肩键与 RGB 灯效 |
 
@@ -135,7 +150,7 @@
 | :--- | :--- |
 | **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)**（本仓） | iOS 26.6.2 移植源码、UEFI Loader（14 GiB 硬件写锁）、UEFI 驱动提取脚本、XNU `12377` 补丁与驱动、`usbcdc/`、GPU2 补丁、刷机工具及 Release 启动/字体镜像 |
 | **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)**（Recovery） | 适配红魔 10 Pro（`NX789J`）的 Rust Android Recovery，用于划分 `32 GiB unixnu` 分区或救砖 |
-| 上游开源基线 | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng)（`66421cb`）、[apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu)（`12377.121.6`）、[apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs)（`715.120.4`）、[UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`a4f768f6`）、[UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan)（`87a869f7`）、[Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa)（`85fda3b`）、[superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)、[iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel)、[hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum)（Apache-2.0）、[tiann/iauth](https://github.com/tiann/iauth)（GPL-3.0-or-later）、[WindySha/iOSStore](https://github.com/WindySha/iOSStore)（MIT）、[Unicorn Engine](https://github.com/unicorn-engine/unicorn)（GPL-2.0-or-later） |
+| 上游开源基线 | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng)（`66421cb`）、[apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu)（`12377.121.6`）、[apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs)（`715.120.4`）、[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)（`100be55` + A830）、[UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`a4f768f6`）、[UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan)（`87a869f7`）、[Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa)（`85fda3b`）、[superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)、[iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel)、[apple-auth/apple-auth](https://github.com/apple-auth/apple-auth)（`v0.1.6`，MIT）、[hyperion-cs/appleseum](https://github.com/hyperion-cs/appleseum)（Apache-2.0）、[tiann/iauth](https://github.com/tiann/iauth)（GPL-3.0-or-later）、[WindySha/iOSStore](https://github.com/WindySha/iOSStore)（MIT）、[Unicorn Engine](https://github.com/unicorn-engine/unicorn)（GPL-2.0-or-later） |
 
 > 注：本仓不分发厂商闭源 UEFI 驱动；直接用 Release 启动镜像无需重编 UEFI。若从源码编译 UEFI，请用 [scripts/uefi/extract-uefi-drivers.py](scripts/uefi/extract-uefi-drivers.py) 从本机原厂 `uefi` 固件提取所需 `.efi` 文件（清单见 [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)）。
 
@@ -330,7 +345,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir .
    # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 同源底座，含 mkapfs.py / apfs-tool / unzbm.c / xnu-clang / codesign / userland)
    # - https://github.com/linux-apfs/apfsprogs               (apfsck 镜像校验工具)
    # - https://github.com/UniXNU/UniXNU                      (vendor_boot 打包模块，按需设 UNIXNU_SCRIPTS=/path/to/UniXNU/scripts)
-   # - https://github.com/apple-auth/apple-auth @ v0.1.3 + https://github.com/Mbed-TLS/mbedtls @ v3.6.2 (仅从源码重编 redwood_anisetted 时需要)
+   # - https://github.com/apple-auth/apple-auth @ v0.1.6 + https://github.com/Mbed-TLS/mbedtls @ v3.6.2 (仅从源码重编 redwood_anisetted 时需要)
    # - AEA 解密工具（如 https://github.com/blacktop/ipsw `ipsw extract --dmg fs` 或自备 `aea_decrypt`）
    # - 合法自备的 iPhone 17 Pro (iPhone18,1) iOS 26.6.2 (23G90) IPSW (iPhone18,1_26.6.2_23G90_Restore.ipsw) 与 iPhoneOS SDK
    ```
@@ -365,9 +380,9 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir .
 | 路径 | 说明 |
 | :--- | :--- |
 | [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md) & [scripts/fairplay/](scripts/fairplay/README.md) | 原生 Apple ID / App Store 解密指南与个人 `credential.bin` 提取脚本 |
-| [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md) & [scripts/apns/](scripts/apns/README.md) | 免 SEP iCloud 同步与独立 APNs 推送配置指南及 `apns_identity.p12` 签发脚本 |
+| [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md) & [scripts/apns/](scripts/apns/README.md) | 免 SEP iCloud 同步、零虚拟机独立 APNs 推送与**纯开源自充 2FA 受信任设备**完整指南及脚本 |
 | [docs/dualboot.md](docs/dualboot.md) & `dualboot/` | 可选 120 Hz 触控双系统引导菜单构建、试跑与救砖文档 |
-| [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md) | 全平台原厂体验对齐路线图、Wave-60–69 实测台账与隐性风险排雷清单 |
+| [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md) | 全平台原厂体验对齐路线图、Wave-60–74c 与 NativeMetal A830（P2-7h/7i）实测台账 |
 | [docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md) | A+B 全动态分区与无损扩容指南（256 GB / 512 GB / 1 TB） |
 | [docs/issue_tracker.md](docs/issue_tracker.md) | 历史研发记录与问题跟踪台账 |
 | `docs/{system_full_t119,hfs_s2_t117,jailbreak_t114,gpu_g1_t117,gpu_g2_t120,scanout_sync_t121,btaudio_t118}.md` | 系统卷、HFSX、越狱、GPU、扫描同步与蓝牙音频专题说明 |
