@@ -1,0 +1,28 @@
+From: NX789J NativeMetal A830 bring-up
+Subject: ir3: run dual-wave reconvergence pass for all shader stages on A8xx
+
+Upstream commit c6a4b8e9c7 ("ir3: Handle dual-wave reconvergence") enabled
+calc_reconvergence(so, true) on has_dual_wave_dispatch GPUs (Adreno 8xx / A830)
+only for compute and fragment shaders. On Adreno 830, vertex shaders using
+subgroup votes (e.g. air.simd_broadcast_first + air.simd_all -> bany in
+Resident Evil 4's VS_SkinningMesh8Velocity) also execute with co-issued waves
+that diverge across wave-uniform branches; omitting MESA_SHADER_VERTEX leaves
+the bany branch target and reconvergence merge blocks without (jp) markers,
+corrupting vertex coordinates into horizontal ribbons across the viewport.
+
+Run the wave-pair reconvergence pass for all shader stages when
+has_dual_wave_dispatch is true.
+
+--- a/src/freedreno/ir3/ir3_reconvergence.c
++++ b/src/freedreno/ir3/ir3_reconvergence.c
+@@ -405,9 +405,7 @@ ir3_calc_reconvergence(struct ir3_shader_variant *so)
+ {
+    so->branchstack = 0;
+ 
+-   if (so->compiler->info->props.has_dual_wave_dispatch &&
+-       (ir3_shader_compute(so) ||
+-        so->type == MESA_SHADER_FRAGMENT)) {
++   if (so->compiler->info->props.has_dual_wave_dispatch) {
+       calc_reconvergence(so, true);
+ 
+       /* The calculated convergence points are wave convergence

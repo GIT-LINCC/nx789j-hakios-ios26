@@ -729,6 +729,8 @@ def build_remote_payload(
     nfcd_bridge_expected_sha: str | None = None,
     audiomxd_dylib_remote_path: str | None = None,
     audiomxd_dylib_expected_sha: str | None = None,
+    nativemetal_dylib_remote_path: str | None = None,
+    nativemetal_dylib_expected_sha: str | None = None,
     add_boot_args: list[str] | None = None,
     drop_boot_args: list[str] | None = None,
     reuse_remote_rootfs: bool = False,
@@ -742,6 +744,8 @@ def build_remote_payload(
     nfcd_sha_str = (nfcd_bridge_expected_sha or "").lower()
     audiomxd_remote_str = audiomxd_dylib_remote_path or ""
     audiomxd_sha_str = (audiomxd_dylib_expected_sha or "").lower()
+    nativemetal_remote_str = nativemetal_dylib_remote_path or ""
+    nativemetal_sha_str = (nativemetal_dylib_expected_sha or "").lower()
     eff_add_boot_args, eff_drop_boot_args = resolve_effective_boot_args(add_boot_args, drop_boot_args)
     add_args_json = json.dumps(eff_add_boot_args)
     drop_args_json = json.dumps(eff_drop_boot_args)
@@ -2506,6 +2510,15 @@ file "$METAL_SRC" | grep -q "arm64e (caps: PAC00)"
 "$CODESIGN" -v "$METAL_SRC"
 install -m 0755 "$TURNIP_SRC" "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"
 install -m 0755 "$METAL_SRC" "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
+if [ -n "{nativemetal_remote_str}" ]; then
+  NM_DYLIB_SRC="{nativemetal_remote_str}"
+  test "$(sha256sum "$NM_DYLIB_SRC" | awk '{{print $1}}')" = "{nativemetal_sha_str}"
+  file "$NM_DYLIB_SRC" | grep -q "arm64e (caps: PAC00)"
+  "$CODESIGN" -v "$NM_DYLIB_SRC"
+  install -m 0755 "$NM_DYLIB_SRC" "$STAGE/lib/RedwoodMetal.bundle/libNativeMetalA830.dylib"
+  "$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/libNativeMetalA830.dylib"
+  echo "  libNativeMetalA830.dylib installed into RedwoodMetal.bundle OK"
+fi
 test -L "$STAGE/share/gpu2/libvulkan_freedreno.dylib"
 VKTEST_W25="/root/hakios-nx789j-gpu/out/vktest_w25"
 VKTEST_W25_SHA="fc563075e096f2522cd028868896083c282282c52871b0a24db7764a80358bda"
@@ -2896,6 +2909,8 @@ meta = {{
     "turnip_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib").stat().st_size,
     "metal_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/RedwoodMetal"),
     "metal_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/RedwoodMetal").stat().st_size,
+    "nativemetal_dylib_sha": sha(stage / "lib/RedwoodMetal.bundle/libNativeMetalA830.dylib") if (stage / "lib/RedwoodMetal.bundle/libNativeMetalA830.dylib").is_file() else "",
+    "nativemetal_dylib_bytes": (stage / "lib/RedwoodMetal.bundle/libNativeMetalA830.dylib").stat().st_size if (stage / "lib/RedwoodMetal.bundle/libNativeMetalA830.dylib").is_file() else 0,
     "ramdisk_sha": sha(pack / "root-t155-fp.apfs"),
     "ramdisk_bytes": (pack / "root-t155-fp.apfs").stat().st_size,
     "payload_sha": sha(pack / "nx789j-stage2-dsu-payload.bin"),
@@ -2979,6 +2994,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Expected SHA-256 of prebuilt libredwood26_audiomxd.dylib",
     )
     ap.add_argument(
+        "--nativemetal-dylib-remote-path",
+        default=None,
+        help="Optional verified prebuilt arm64e libNativeMetalA830.dylib path on xiaoxin",
+    )
+    ap.add_argument(
+        "--nativemetal-dylib-sha",
+        default=None,
+        help="Expected SHA-256 of prebuilt libNativeMetalA830.dylib",
+    )
+    ap.add_argument(
         "--add-boot-arg",
         action="append",
         default=[],
@@ -3020,6 +3045,8 @@ def main(argv: list[str] | None = None) -> int:
         nfcd_bridge_expected_sha=args.nfcd_bridge_sha,
         audiomxd_dylib_remote_path=args.audiomxd_dylib_remote_path,
         audiomxd_dylib_expected_sha=args.audiomxd_dylib_sha,
+        nativemetal_dylib_remote_path=args.nativemetal_dylib_remote_path,
+        nativemetal_dylib_expected_sha=args.nativemetal_dylib_sha,
         add_boot_args=args.add_boot_arg,
         drop_boot_args=args.drop_boot_arg,
         reuse_remote_rootfs=args.reuse_remote_rootfs,
@@ -3181,6 +3208,8 @@ def main(argv: list[str] | None = None) -> int:
         "turnip_gpu4_bytes": rmeta["turnip_gpu4_bytes"],
         "metal_gpu4_sha": rmeta["metal_gpu4_sha"],
         "metal_gpu4_bytes": rmeta["metal_gpu4_bytes"],
+        "nativemetal_dylib_sha": rmeta.get("nativemetal_dylib_sha", ""),
+        "nativemetal_dylib_bytes": rmeta.get("nativemetal_dylib_bytes", 0),
         "ramdisk_sha": rmeta["ramdisk_sha"],
         "ramdisk_bytes": rmeta["ramdisk_bytes"],
         "payload_sha": rmeta["payload_sha"],
