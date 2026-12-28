@@ -195,7 +195,10 @@ def gate1_static_and_lf() -> None:
     assert "AKStrongDeviceIdentitySigner" in mtxt and "_shouldExcludeBAAForProcessName:requestHostName:completion:" in mtxt
     assert "AKAppleIDSession" in mtxt and "hook_ak_sess_appleid_hdrs_sync" in mtxt and "hook_ak_sess_appleid_hdrs_async" in mtxt
     assert "LakituRequest" in mtxt and "hook_lakitu_url_req" in mtxt and 'g_is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);' in mtxt
-    assert "AAFollowUpController" in mtxt and "hook_aa_fu_post_comp" in mtxt and "hook_aa_fu_post_err" in mtxt
+    assert "AAFollowUpController" in mtxt and "hook_aa_fu_post_comp" in mtxt and "hook_aa_fu_post_err" in mtxt and "hook_aa_fu_post_acct_comp" in mtxt
+    assert "postFollowUpWithIdentifier:forAccount:userInfo:completion:" in mtxt
+    assert "rw_url_is_icloud_dav_host" in mtxt and "rw_url_is_icloud_host_for_proc" in mtxt
+    assert 'X-Apple-Client-Info' in mtxt
     assert "ACDAccountStore" in mtxt and "renewCredentialsForAccount:options:completion:" in mtxt and "hook_acd_renew_creds" in mtxt
     assert "CDPDFollowUpController" in mtxt and "postFollowUpItemForContext:error:" in mtxt and "hook_cdpd_fu_post_item" in mtxt
     assert "rw_icloud_align_register_add_image_if_needed" in mtxt
@@ -1935,6 +1938,7 @@ int main(void) {
         assert(rw_proc_wants_icloud_identity_align("ProtectedCloudKeySyncing") == true);
         assert(rw_proc_wants_icloud_identity_align("cdpd") == true);
         assert(rw_proc_wants_icloud_identity_align("icloudmailagent") == true);
+        assert(rw_proc_wants_icloud_identity_align("mstreamd") == true);
         assert(rw_proc_wants_baa_hooks("com.apple.sbd") == true);
         assert(rw_proc_wants_baa_hooks("bird") == true);
         assert(rw_proc_wants_baa_hooks("cloudphotod") == true);
@@ -1944,7 +1948,12 @@ int main(void) {
         assert(rw_proc_wants_baa_hooks("ProtectedCloudKeySyncing") == true);
         assert(rw_proc_wants_baa_hooks("cdpd") == true);
         assert(rw_proc_wants_baa_hooks("icloudmailagent") == true);
+        assert(rw_proc_wants_baa_hooks("mstreamd") == true);
         assert(rw_proc_is_icloud_kc_only("icloudmailagent") == true);
+        assert(rw_proc_is_icloud_kc_only("mstreamd") == true);
+        assert(rw_proc_is_dav_daemon("dataaccessd") == true);
+        assert(rw_proc_is_dav_daemon("calaccessd") == true);
+        assert(rw_proc_is_dav_daemon("accountsd") == false);
         assert(rw_proc_wants_icloud_identity_align("appstored") == false);
         assert(rw_proc_wants_icloud_identity_align("itunesstored") == false);
         assert(rw_proc_wants_icloud_identity_align("amsaccountsd") == false);
@@ -1963,6 +1972,27 @@ int main(void) {
         assert(rw_url_is_icloud_host("https://user@setup.icloud.com/x") == false);
         assert(rw_url_is_icloud_host("https://a..icloud.com/x") == false);
         assert(rw_url_is_icloud_host(NULL) == false);
+
+        /* CoreDAV userinfo@ URLs (CDVURLWithUser:) strictly scoped to DAV daemons */
+        assert(rw_url_is_icloud_dav_host("https://user%40example.com@p158-contacts.icloud.com:443/12345678/carddavhome/card/") == true);
+        assert(rw_url_is_icloud_dav_host("https://user@p158-contacts.icloud.com/.well-known/carddav") == true);
+        assert(rw_url_is_icloud_dav_host("https://p158-contacts.icloud.com:443/12345678/principal/") == true);
+        assert(rw_url_is_icloud_dav_host("https://setup.icloud.com@evil.com/x") == false);
+        assert(rw_url_is_icloud_dav_host("https://user:secret@p158-contacts.icloud.com/x") == false);
+        assert(rw_url_is_icloud_dav_host("https://a@b@p158-contacts.icloud.com/x") == false);
+        assert(rw_url_is_icloud_dav_host("https://@p158-contacts.icloud.com/x") == false);
+        assert(rw_url_is_icloud_dav_host("http://user@p158-contacts.icloud.com/x") == false);
+        assert(rw_url_is_icloud_dav_host("https://user@p158-contacts.icloud.com:8443/x") == false);
+        assert(rw_url_is_icloud_host_for_proc("dataaccessd", "https://user%40example.com@p158-contacts.icloud.com:443/12345678/carddavhome/") == true);
+        assert(rw_url_is_icloud_host_for_proc("calaccessd", "https://user%40example.com@p158-caldav.icloud.com:443/12345678/principal/") == true);
+        assert(rw_url_is_icloud_host_for_proc("accountsd", "https://user%40example.com@p158-contacts.icloud.com:443/12345678/carddavhome/") == false);
+        {
+            char safe_dav[104];
+            rw_gsa_format_safe_path("https://secretuser%40example.com@p158-contacts.icloud.com:443/12345678/carddavhome/card/", safe_dav, sizeof(safe_dav));
+            assert(strstr(safe_dav, "secretuser") == NULL);
+            assert(strchr(safe_dav, '@') == NULL);
+            assert(strstr(safe_dav, "p158-contacts.icloud.com:443/*/carddavhome/") != NULL);
+        }
     }
 
     assert(rw_gsa_prov_headers_valid(
