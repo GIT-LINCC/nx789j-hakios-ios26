@@ -204,6 +204,38 @@ rw_hm_setup_allow(bool guard_enabled, bool service_available, uint64_t now_ns, r
 }
 /* ---- End pure v27 HearingModeService anti-storm guard helpers ---- */
 
+/* ---- Pure v79 SpringBoard carrier OTA provisioning alert guard (host-testable) ---- */
+static inline bool
+rw_sb_prov_guard_env_enabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return true;
+	}
+	if (strcmp(env_val, "0") == 0 ||
+	    strcmp(env_val, "off") == 0 || strcmp(env_val, "OFF") == 0 ||
+	    strcmp(env_val, "false") == 0 || strcmp(env_val, "FALSE") == 0) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Suppress legacy CoreTelephony carrier OTA activation alerts in
+ * -[SBTelephonyManager _provisioningUpdateWithStatus:slot:] (23G90 0x22445e300):
+ *   status 0 -> WAITING_FOR_ACTIVATION_TITLE ("正在等待激活")
+ *   status 1 -> PHONE_ACTIVATED ("iPhone已被激活")
+ *   status 2 -> SBActivationFailedAlertItem / ACTIVATION_FAILED_TITLE ("iPhone尚未激活")
+ * That method solely constructs and presents activation alert items via
+ * _setCurrentActivationAlertItem:; suppressing it leaves SIM PIN/PUK, cellular
+ * registration, 5G/LTE data, VoLTE, calls, SMS, and SBLockdownManager 100% untouched.
+ */
+static inline bool
+rw_sb_prov_should_suppress(bool guard_enabled, int status)
+{
+	return guard_enabled && (status == 0 || status == 1 || status == 2);
+}
+/* ---- End pure v79 SpringBoard carrier OTA provisioning alert guard ---- */
+
 /* ---- Wave 21: unified dyld add_image filter, Mach-O bounds, console noise & zero-IPC probe gate ---- */
 #define RW_T112_MH_MAGIC_64         0xfeedfacfu
 #define RW_T112_MAX_NCMDS           4096u
@@ -1326,11 +1358,72 @@ rw_sb_hearing_mode_fixes(const char *name)
 	rw_sb_hearing_mode_apply_hooks();
 }
 
+/* ---- v79: Suppress carrier OTA "iPhone尚未激活" (SBActivationFailedAlertItem) popup ---- */
+static bool g_rw_prov_guard_enabled = true;
+static volatile int g_rw_prov_hooked = 0;
+static volatile int g_rw_prov_log_cnt = 0;
+static void (*orig_sb_tel_prov_update)(id, SEL, int, long);
+
+static void
+rw_sb_tel_prov_update(id self, SEL _cmd, int status, long slot)
+{
+	void (*orig_fn)(id, SEL, int, long);
+
+	if (rw_sb_prov_should_suppress(g_rw_prov_guard_enabled, status)) {
+		int n = __sync_add_and_fetch(&g_rw_prov_log_cnt, 1);
+		if (n <= 4) {
+			say("[redwood26] telephony-prov: suppressed _provisioningUpdateWithStatus:(%d) slot=%ld (#%d)\n",
+			    status, slot, n);
+		}
+		return;
+	}
+	orig_fn = __atomic_load_n(&orig_sb_tel_prov_update, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, status, slot);
+	}
+}
+
+static bool
+rw_sb_prov_guard_done(void)
+{
+	return __atomic_load_n(&g_rw_prov_hooked, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void
+rw_sb_prov_apply_hooks(void)
+{
+	if (!g_rw_prov_guard_enabled || rw_sb_prov_guard_done()) {
+		return;
+	}
+	Class tel = objc_getClass("SBTelephonyManager");
+	if (tel != Nil && __sync_bool_compare_and_swap(&g_rw_prov_hooked, 0, 1)) {
+		int ok = rw_hook_class_method_inst(tel, "_provisioningUpdateWithStatus:slot:",
+		    (IMP)rw_sb_tel_prov_update, (IMP *)&orig_sb_tel_prov_update);
+		if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+			say("[redwood26] hook SBTelephonyManager _provisioningUpdateWithStatus:slot: -> %d\n", ok);
+		}
+	}
+}
+
+static void
+rw_sb_prov_fixes(const char *name)
+{
+	if (name == NULL || strcmp(name, "SpringBoard") != 0) {
+		return;
+	}
+	g_rw_prov_guard_enabled = rw_sb_prov_guard_env_enabled(getenv("RW_SB_PROV_GUARD"));
+	if (!g_rw_prov_guard_enabled) {
+		say("[redwood26] telephony-prov: guard disabled via RW_SB_PROV_GUARD\n");
+		return;
+	}
+	rw_sb_prov_apply_hooks();
+}
+
 static bool
 rw_t112_hooks_complete_now(void)
 {
 	return rw_t112_all_hooks_done(
-	    g_rw_sd_enabled != 0, rw_sb_fast_shutdown_done(),
+	    g_rw_sd_enabled != 0, rw_sb_fast_shutdown_done() && (!g_rw_prov_guard_enabled || rw_sb_prov_guard_done()),
 	    g_rw_corner_override, rw_sb_corner_hook_done() != 0,
 	    g_rw_hm_guard_enabled, rw_sb_hearing_mode_done());
 }
@@ -1350,7 +1443,8 @@ rw_t112_image_added(const struct mach_header *mh, intptr_t slide)
 	if (__atomic_load_n(&g_rw_t112_in_add_image_register, __ATOMIC_ACQUIRE) != 0) {
 		return;
 	}
-	sd_need = (g_rw_sd_enabled != 0) && !rw_sb_fast_shutdown_done();
+	sd_need = ((g_rw_sd_enabled != 0) && !rw_sb_fast_shutdown_done()) ||
+	          (g_rw_prov_guard_enabled && !rw_sb_prov_guard_done());
 	cr_need = g_rw_corner_override && (rw_sb_corner_hook_done() == 0);
 	hm_need = g_rw_hm_guard_enabled && !rw_sb_hearing_mode_done();
 	if (!sd_need && !cr_need && !hm_need) {
@@ -1394,6 +1488,7 @@ rw_t112_image_added(const struct mach_header *mh, intptr_t slide)
 	act = rw_t112_image_action(false, sd_need, cr_need, hm_need, hdr64->filetype, base != NULL, base);
 	if ((act & RW_T112_IMG_SHUTDOWN) != 0u) {
 		rw_sb_fast_shutdown_apply_hooks();
+		rw_sb_prov_apply_hooks();
 	}
 	if ((act & RW_T112_IMG_CORNER) != 0u) {
 		rw_sb_corner_apply_hooks();
@@ -1415,6 +1510,7 @@ redwood26_t112_init(void)
 			say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown + B1-v2 full-screen 6pt corners + v27 HearingMode guard)\n");
 		}
 		rw_sb_fast_shutdown_fixes(name);
+		rw_sb_prov_fixes(name);
 		rw_sb_display_corner_fixes(name);
 		rw_sb_hearing_mode_fixes(name);
 		if (!rw_t112_hooks_complete_now()) {
@@ -1423,6 +1519,7 @@ redwood26_t112_init(void)
 			__atomic_store_n(&g_rw_t112_in_add_image_register, 0, __ATOMIC_RELEASE);
 			if (!rw_t112_hooks_complete_now()) {
 				rw_sb_fast_shutdown_apply_hooks();
+				rw_sb_prov_apply_hooks();
 				rw_sb_corner_apply_hooks();
 				rw_sb_hearing_mode_apply_hooks();
 			}
@@ -1534,6 +1631,9 @@ def main() -> int:
         "setupHearingModeService",
         "com.apple.HearingModeService",
         "RW_HEARING_MODE_GUARD",
+        "SBTelephonyManager",
+        "_provisioningUpdateWithStatus:slot:",
+        "RW_SB_PROV_GUARD",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
     for forbidden in ("_displayCornerRadius", "SBAppSwitcherPageView", "SBFluidSwitcherItemContainer"):

@@ -15370,11 +15370,13 @@ hook_c2_session_cfg_name(id self, SEL _cmd, NSString *name)
 
 /* Hook 7: -[C2RequestOptions copyAndDecorateRequest:] (23G90 C2 0x2490d42e8) */
 static uint64_t g_ck_out_tok_last = UINT64_MAX;
-static id (*orig_c2_copy_decorate_req)(id, SEL, id);
+typedef id (*rw_c2_copy_decorate_fn_t)(id, SEL, id) __attribute__((ns_returns_retained));
+static rw_c2_copy_decorate_fn_t orig_c2_copy_decorate_req = NULL;
+__attribute__((ns_returns_retained))
 static id
 hook_c2_copy_decorate_req(id self, SEL _cmd, id req)
 {
-	id (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_c2_copy_decorate_req, __ATOMIC_ACQUIRE);
+	rw_c2_copy_decorate_fn_t orig_fn = __atomic_load_n(&orig_c2_copy_decorate_req, __ATOMIC_ACQUIRE);
 	id decorated = orig_fn != NULL ? orig_fn(self, _cmd, req) : nil;
 	if (g_is_cloudd && decorated != nil) {
 		if ([decorated isKindOfClass:[NSURLRequest class]]) {

@@ -102,6 +102,11 @@ def gate1_static_audit(t112_c: str) -> None:
         "O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC",
         "RW_T112_VERBOSE",
         "RW_HEARING_MODE_FORCE_PROBE",
+        "RW_SB_PROV_GUARD",
+        "rw_sb_prov_guard_env_enabled",
+        "rw_sb_prov_should_suppress",
+        "SBTelephonyManager",
+        "_provisioningUpdateWithStatus:slot:",
         "dark_poll=400ms",
     ):
         assert tok in t112_c, f"Missing expected Wave 21 token in t112 C source: {tok}"
@@ -109,7 +114,7 @@ def gate1_static_audit(t112_c: str) -> None:
     assert "rw_sb_corner_image_added" not in t112_c
     assert "rw_sb_hearing_mode_image_added" not in t112_c
 
-    # Verify all 12 orig_* invocations in t112 use atomic acquire loads
+    # Verify all 13 orig_* invocations in t112 use atomic acquire loads
     for orig_sym in (
         "orig_sb_slider_complete",
         "orig_sb_vc_req_pd",
@@ -123,6 +128,7 @@ def gate1_static_audit(t112_c: str) -> None:
         "orig_rw_fs_center_down_cr",
         "orig_rw_dosido_cr",
         "orig_rw_grid_to_active_cr",
+        "orig_sb_tel_prov_update",
     ):
         assert f"__atomic_load_n(&{orig_sym}, __ATOMIC_ACQUIRE)" in t112_c, (
             f"Missing atomic acquire load for {orig_sym} in t112"
@@ -167,16 +173,37 @@ def gate1_static_audit(t112_c: str) -> None:
             init_hooks.append((cls, sel, imp))
     assert len(init_hooks) >= 5, f"Expected >= 5 init-family hooks (incl. SSVFairPlaySAPContext + NSXPCConnection), got {init_hooks}"
     for cls, sel, imp in init_hooks:
-        sig_pat = re.compile(
-            r"__attribute__\(\(ns_returns_retained\)\)\s*static\s+id\s+"
-            + re.escape(imp)
-            + r"\s*\(\s*__attribute__\(\(ns_consumed\)\)\s+id\s+self",
-            re.MULTILINE,
-        )
-        assert sig_pat.search(mtxt), (
-            f"ARC ABI violation in inject_store26.m: {cls} -{sel} -> {imp}"
-        )
-    assert mtxt.count("CFDictionaryCreateMutableCopy") == mtxt.count("CFRelease(")
+        is_init_family = re.match(r"^_*init($|[A-Z:])", sel) is not None
+        if is_init_family:
+            sig_pat = re.compile(
+                r"__attribute__\(\(ns_returns_retained\)\)\s*static\s+id\s+"
+                + re.escape(imp)
+                + r"\s*\(\s*__attribute__\(\(ns_consumed\)\)\s+id\s+self",
+                re.MULTILINE,
+            )
+            assert sig_pat.search(mtxt), (
+                f"ARC ABI violation in inject_store26.m: {cls} -{sel} -> {imp}"
+            )
+        else:
+            # copy/mutableCopy/new/alloc families returning retainable object pointers return +1 retained without consuming self;
+            # void/non-object methods (e.g. -_copyClientIdentityFromKeychain:(SecIdentityRef *)) are not ARC object-returning families.
+            void_pat = re.compile(
+                r"static\s+void\s+" + re.escape(imp) + r"\s*\(\s*id\s+self",
+                re.MULTILINE,
+            )
+            if void_pat.search(mtxt):
+                continue
+            sig_pat = re.compile(
+                r"__attribute__\(\(ns_returns_retained\)\)\s*static\s+id\s+"
+                + re.escape(imp)
+                + r"\s*\(\s*id\s+self",
+                re.MULTILINE,
+            )
+            assert sig_pat.search(mtxt), (
+                f"ARC ABI violation in inject_store26.m: {cls} -{sel} -> {imp}"
+            )
+    assert mtxt.count("CFDictionaryCreateMutableCopy") == mtxt.count("CFRelease(adj)")
+    assert mtxt.count("CFRelease(") >= mtxt.count("CFDictionaryCreateMutableCopy")
 
     # 1C. inject_poster26.c Wave 21 invariants
     ptxt = POSTER_C.read_text(encoding="utf-8")
@@ -338,6 +365,26 @@ static void test_t112_wave21(void) {
     }
     assert(quiet_lines == 1u);
     assert(verbose_lines == 10u);
+
+    /* 8. v79 SpringBoard carrier OTA "iPhone尚未激活" (SBActivationFailedAlertItem) guard */
+    assert(rw_sb_prov_guard_env_enabled(NULL));
+    assert(rw_sb_prov_guard_env_enabled(""));
+    assert(rw_sb_prov_guard_env_enabled("1"));
+    assert(rw_sb_prov_guard_env_enabled("on"));
+    assert(!rw_sb_prov_guard_env_enabled("0"));
+    assert(!rw_sb_prov_guard_env_enabled("off"));
+    assert(!rw_sb_prov_guard_env_enabled("OFF"));
+    assert(!rw_sb_prov_guard_env_enabled("false"));
+    assert(!rw_sb_prov_guard_env_enabled("FALSE"));
+
+    assert(rw_sb_prov_should_suppress(true, 0));   /* WAITING_FOR_ACTIVATION_TITLE */
+    assert(rw_sb_prov_should_suppress(true, 1));   /* PHONE_ACTIVATED */
+    assert(rw_sb_prov_should_suppress(true, 2));   /* SBActivationFailedAlertItem */
+    assert(!rw_sb_prov_should_suppress(true, -1));
+    assert(!rw_sb_prov_should_suppress(true, 3));
+    assert(!rw_sb_prov_should_suppress(false, 0));
+    assert(!rw_sb_prov_should_suppress(false, 1));
+    assert(!rw_sb_prov_should_suppress(false, 2));
 }
 
 static void test_store26_wave21(void) {
@@ -767,7 +814,7 @@ def gate4_cross_compile(require_cross: bool) -> None:
                 deps = [ln.strip().split()[0] for ln in otool_l.splitlines()[2:] if ln.strip()]
                 assert len(deps) == 3, f"poster deps != 3: {deps}"
             if name == "libredwood26_t112.dylib":
-                for tok in ("dark_poll=400ms", "RW_T112_VERBOSE", "RW_HEARING_MODE_FORCE_PROBE"):
+                for tok in ("dark_poll=400ms", "RW_T112_VERBOSE", "RW_HEARING_MODE_FORCE_PROBE", "SBTelephonyManager", "_provisioningUpdateWithStatus:slot:", "RW_SB_PROV_GUARD"):
                     assert tok in s_out, f"{name} missing {tok}"
             if name == "libredwood26_store.dylib":
                 for tok in ("RW_FAIRPLAYD_FORCE_PROBE", "com.apple.fairplayd.xpc", "fairplayContextWithError:", "itunescloudd"):

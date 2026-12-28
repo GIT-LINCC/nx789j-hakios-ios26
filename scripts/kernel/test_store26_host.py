@@ -328,6 +328,8 @@ def gate1_static_and_lf() -> None:
     assert ani_plist.is_file() and b"\r\n" not in ani_plist.read_bytes()
     amtxt = ani_mm.read_text(encoding="utf-8")
     assert "INADDR_LOOPBACK" in amtxt and "midFinishProvisioning" in amtxt and "apple_auth::ProfilePlatform::mac" in amtxt
+    assert "apple_auth::ProfilePlatform::iphone" in amtxt and "RW_ANI_PLATFORM_PATH" in amtxt
+    assert "X-Redwood-ADI-Platform" in amtxt and "X-Apple-I-Locale" in amtxt and "X-Apple-I-SRL-NO" in amtxt
     assert "apple_auth::ProfileKind::store" in amtxt and "X-Apple-AMD-M" in amtxt and "/store" in amtxt
     assert "apple_auth::generate_kbsync" in amtxt and "/kbsync" in amtxt
     assert "RW_V55_ANISETTE_HTTP_LOGIC" in amtxt and "recv_http_request" in amtxt
@@ -1960,6 +1962,9 @@ int main(void) {
     assert(rw_gsa_prov_headers_valid(
         "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
         "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == true);
+    assert(rw_gsa_prov_headers_valid(
+        "<iPhone18,2> <iPhone OS;26.6.2;23G90> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == true);
     assert(rw_gsa_prov_headers_valid("<MacBookPro13,3> <macOS;15.6;24G84>", "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == false);
     assert(rw_gsa_prov_headers_valid("<MacBookPro13,3> <Mac OS X;26.6;25F84>", "BAD SPACE DID") == false);
     assert(rw_gsa_prov_headers_valid("<MacBookPro13,3>\r\nInject: 1", "3DDC22BF-2F2D-4FED-BE9A-E044EA4444D1") == false);
@@ -2629,6 +2634,27 @@ int main(void) {
     assert(rw_fp_enroll_decide_gate(0u, false, false, true) == RW_FP_ENROLL_SKIP_BACKOFF);
     assert(rw_fp_enroll_decide_gate(0u, false, false, false) == RW_FP_ENROLL_RUN);
     assert(rw_fp_enroll_decide_gate(1u, true, true, true) == RW_FP_ENROLL_RUN);
+
+    /* v79: apple-auth v0.1.6 native iOS ADI platform flag, client info & synthetic serial checks */
+    assert(rw_ani_parse_platform_flag(NULL, 0u) == RW_ANI_PLAT_IPHONE);
+    assert(rw_ani_parse_platform_flag("", 0u) == RW_ANI_PLAT_IPHONE);
+    assert(rw_ani_parse_platform_flag("# comment\n", 10u) == RW_ANI_PLAT_IPHONE);
+    assert(rw_ani_parse_platform_flag("iphone\n", 7u) == RW_ANI_PLAT_IPHONE);
+    assert(rw_ani_parse_platform_flag("  IOS \r\n", 8u) == RW_ANI_PLAT_IPHONE);
+    assert(rw_ani_parse_platform_flag("mac\n", 4u) == RW_ANI_PLAT_MAC);
+    assert(rw_ani_parse_platform_flag("  macOS \r\n", 10u) == RW_ANI_PLAT_MAC);
+    assert(rw_ani_parse_platform_flag("unknown\n", 8u) == RW_ANI_PLAT_IPHONE);
+
+    assert(strcmp(rw_ani_platform_name(RW_ANI_PLAT_IPHONE), "iphone") == 0);
+    assert(strcmp(rw_ani_platform_name(RW_ANI_PLAT_MAC), "mac") == 0);
+    assert(strstr(rw_ani_client_info_for_platform(RW_ANI_PLAT_IPHONE), "<iPhone18,2> <iPhone OS;26.6.2;23G90>") != NULL);
+    assert(strstr(rw_ani_client_info_for_platform(RW_ANI_PLAT_MAC), "<MacBookPro13,3> <Mac OS X;26.6;25F84>") != NULL);
+
+    assert(rw_ani_serial_is_valid("C2F4H7J9KM", 10u) == true);
+    assert(rw_ani_serial_is_valid("AB-12345678", 11u) == true);
+    assert(rw_ani_serial_is_valid("SHORT77", 7u) == false);
+    assert(rw_ani_serial_is_valid("BAD SERIAL!", 11u) == false);
+    assert(rw_ani_serial_is_valid(NULL, 10u) == false);
 
     puts("ASAN_ANISETTED_HTTP_OK");
     return 0;

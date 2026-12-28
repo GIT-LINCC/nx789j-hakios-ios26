@@ -1516,7 +1516,7 @@ echo "  [10g3/20] libredwood26_audiomxd.dylib (arm64e PAC00 endpointmanager.xpc 
 # 2.10h arm64e redwood_anisetted (v47: clean-room MIT apple-auth + MbedTLS loopback 127.0.0.1:6969 Anisette daemon)
 ANI_DEPS="${{ANI_DEPS:-$SYSOPT/deps}}"
 if [ ! -s "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a" ] || [ ! -s "$ANI_DEPS/arm64e/libmbedcrypto_arm64e.a" ]; then
-  echo "MISSING_ANI_DEPS: expected $ANI_DEPS/arm64e/{{libapple_auth_adi_arm64e.a,libmbedcrypto_arm64e.a}} (build from https://github.com/apple-auth/apple-auth v0.1.3 + https://github.com/Mbed-TLS/mbedtls v3.6.2; see docs/fairplay_appstore_guide.md)" >&2
+  echo "MISSING_ANI_DEPS: expected $ANI_DEPS/arm64e/{{libapple_auth_adi_arm64e.a,libmbedcrypto_arm64e.a}} (build from https://github.com/apple-auth/apple-auth v0.1.6 + https://github.com/Mbed-TLS/mbedtls v3.6.2; see docs/fairplay_appstore_guide.md)" >&2
   exit 1
 fi
 xnu-clang++ -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
