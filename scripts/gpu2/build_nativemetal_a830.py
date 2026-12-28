@@ -368,23 +368,22 @@ EOHCOMPAT
   '$CODESIGN' -s - -f --identifier com.nx789j.NativeMetalA830 \"\$DYLIB\"
   '$CODESIGN' -v \"\$DYLIB\"
   cp \"\$DYLIB\" '{remote_out}'
-
-  OTOOL_OUT=\$('$OTOOL' -L '{remote_out}')
-  echo \"\$OTOOL_OUT\"
-  for bad in {' '.join(FORBIDDEN_LINK_TOKENS)}; do
-    if echo \"\$OTOOL_OUT\" | grep -qi \"\$bad\"; then
-      echo \"ERROR: forbidden linkage token \$bad found in libNativeMetalA830.dylib\" >&2
-      exit 1
-    fi
-  done
-  if ! '$NM_BIN' -gU '{remote_out}' | grep -q _nm_v2_create_device_for_port; then
-    echo ERROR_missing_exported_symbol_nm_v2_create_device_for_port >&2
+"
+OTOOL_OUT=$("$OTOOL" -L '{remote_out}')
+printf '%s\n' "$OTOOL_OUT"
+for bad in {' '.join(FORBIDDEN_LINK_TOKENS)}; do
+  if printf '%s\n' "$OTOOL_OUT" | grep -qi "$bad"; then
+    printf 'ERROR: forbidden linkage token %s found\n' "$bad" >&2
     exit 1
   fi
-  SHA=\$(sha256sum '{remote_out}' | awk '{{print \$1}}')
-  BYTES=\$(stat -c %s '{remote_out}')
-  echo \"NM_BUILD_JSON={{\\\"path\\\":\\\"{remote_out}\\\",\\\"bytes\\\":\$BYTES,\\\"sha256\\\":\\\"\$SHA\\\"}}\"
-"
+done
+if ! "$NM_BIN" -gU '{remote_out}' | grep -q _nm_v2_create_device_for_port; then
+  echo ERROR_missing_exported_symbol_nm_v2_create_device_for_port >&2
+  exit 1
+fi
+SHA=$(sha256sum '{remote_out}' | cut -d' ' -f1)
+BYTES=$(stat -c %s '{remote_out}')
+printf 'NM_BUILD_JSON={{"path":"%s","bytes":%s,"sha256":"%s"}}\n' '{remote_out}' "$BYTES" "$SHA"
 """
     res = run_xiaoxin_bash(script)
     for line in res.stdout.splitlines():

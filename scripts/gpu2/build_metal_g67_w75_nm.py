@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Build RedwoodMetal_gpu67 (Wave-75: Fail-Closed Dual-Backend NativeMetal A830 Coexistence).
+"""Build RedwoodMetal_gpu67 (Wave-75 / P2-7i: NativeMetal A830 Default-ON Dual-Backend Dispatcher).
 
 Architecture:
-  - 100% preserves Wave-74c (`RedwoodMetal_gpu66`, Runtime ID `g63-b7f25b7df24e`, Turnip `gpu42`)
-    as the default zero-regression backend.
-  - Adds a compact (~65-line) fail-closed dispatcher in `g1-RedwoodMetalPlugin.mm` that
-    dynamically loads `libNativeMetalA830.dylib` (`nm_v2_create_device_for_port`) ONLY when
-    explicitly enabled for the current process via:
-      1. Env `NX_GPU_BACKEND=m2v|native` (highest priority)
+  - Defaults all processes to `libNativeMetalA830.dylib` (`nm_v2_create_device_for_port`)
+    with fail-closed automatic fallback to Wave-74c (`RedwoodMetal_gpu66`, Runtime ID
+    `g63-b7f25b7df24e`, Turnip `gpu42`) on ANY dlopen / dlsym / device-open failure.
+  - Preserves complete zero-reflash escape hatches back to Turnip/m2v:
+      1. Env `NX_GPU_BACKEND=m2v|turnip|0` or `native|nativemetal|1` (highest priority)
       2. Boot-arg `nativemetal=0` (global kill-switch -> Turnip)
-      3. Runtime config file (`/var/jb/usr/lib/nx_nativemetal.conf`,
-         `/var/jb/etc/nx_nativemetal.conf`, or `/private/var/redwood-hot/nx_nativemetal.conf`)
-         with per-process `ProcName`, `!ProcName` exclusion, or `*` wildcard
-      4. Boot-arg `nativemetal=2` (all processes) or `nativemetal=1` (system UI/compositor)
+      3. Runtime config file (`/private/var/mobile/Library/Caches/RedwoodMetal/nx_nativemetal.conf`,
+         `/var/jb/usr/lib/nx_nativemetal.conf`, `/var/jb/etc/nx_nativemetal.conf`,
+         `/private/var/redwood-hot/nx_nativemetal.conf`, or bundled)
+         with per-process `ProcName`, `!ProcName` exclusion, or `*` / `!*` wildcard
+      4. Boot-arg `nativemetal=1` (restrict to system UI/compositor only) or `nativemetal=2` (all)
+      5. Default fallback: `true` (NativeMetal A830)
   - Library search order:
       1. `/private/var/redwood-hot/libNativeMetalA830.dylib` (zero-reflash dev override)
       2. `/var/jb/usr/lib/libNativeMetalA830.dylib` (sandbox-readable dev override)
@@ -129,7 +130,7 @@ static bool shouldUseNativeMetal(const char *progname, const char *envBackend, c
     if (confVerdict > 0) return true;
     if (bootVal && !strcmp(bootVal, "2")) return true;
     if (bootVal && !strcmp(bootVal, "1")) return isSystemUiProcessForNativeMetal(progname);
-    return false;
+    return true;
 }
 
 static bool nativeMetalLibraryPath(char *path, size_t size) {
@@ -280,30 +281,38 @@ static bool shouldUseNativeMetal(const char *progname, const char *envBackend, c
     if (confVerdict > 0) return true;
     if (bootVal && !strcmp(bootVal, "2")) return true;
     if (bootVal && !strcmp(bootVal, "1")) return isSystemUiProcessForNativeMetal(progname);
-    return false;
+    return true;
 }
 
 int main() {
-    // 1. Default OFF (zero-regression)
-    assert(!shouldUseNativeMetal("backboardd", nullptr, nullptr, 0));
-    assert(!shouldUseNativeMetal("Client-IOS-Shipping", nullptr, nullptr, 0));
-    // 2. Kill-switch nativemetal=0 beats conf and boot-arg
+    // 1. Default ON (P2-7i: NativeMetal A830 is the default backend for all processes)
+    assert(shouldUseNativeMetal("backboardd", nullptr, nullptr, 0));
+    assert(shouldUseNativeMetal("Client-IOS-Shipping", nullptr, nullptr, 0));
+    assert(shouldUseNativeMetal("Resident Evil 4", nullptr, nullptr, 0));
+    // 2. Kill-switch nativemetal=0 beats conf and default-ON
     assert(!shouldUseNativeMetal("Preferences", nullptr, "0", 1));
-    // 3. Explicit env beats kill-switch
+    assert(!shouldUseNativeMetal("backboardd", nullptr, "0", 0));
+    // 3. Explicit env beats kill-switch and default-ON
     assert(shouldUseNativeMetal("Preferences", "native", "0", -1));
     assert(!shouldUseNativeMetal("Preferences", "m2v", "2", 1));
-    // 4. Config parsing: wildcard + exact exclusion + comments + whitespace
+    assert(!shouldUseNativeMetal("backboardd", "turnip", nullptr, 0));
+    assert(!shouldUseNativeMetal("backboardd", "0", nullptr, 0));
+    // 4. Config parsing: wildcard + exact exclusion + !* global exclusion + comments + whitespace
     const char *cfg = "# test\n  *  \n!backboardd\n  Client-IOS-Shipping  \n";
     assert(parseNativeMetalConfigText(cfg, "backboardd") == -1);
     assert(parseNativeMetalConfigText(cfg, "Client-IOS-Shipping") == 1);
     assert(parseNativeMetalConfigText(cfg, "Preferences") == 1);
     assert(!shouldUseNativeMetal("backboardd", nullptr, "2", parseNativeMetalConfigText(cfg, "backboardd")));
-    // 5. Boot-arg nativemetal=1 selects system UI only, nativemetal=2 selects all
+    assert(!shouldUseNativeMetal("backboardd", nullptr, nullptr, parseNativeMetalConfigText(cfg, "backboardd")));
+    const char *cfgAllOff = "!*\nPreferences\n";
+    assert(!shouldUseNativeMetal("backboardd", nullptr, nullptr, parseNativeMetalConfigText(cfgAllOff, "backboardd")));
+    assert(shouldUseNativeMetal("Preferences", nullptr, nullptr, parseNativeMetalConfigText(cfgAllOff, "Preferences")));
+    // 5. Boot-arg nativemetal=1 restricts to system UI only, nativemetal=2 selects all
     assert(shouldUseNativeMetal("backboardd", nullptr, "1", 0));
     assert(shouldUseNativeMetal("Preferences", nullptr, "1", 0));
     assert(!shouldUseNativeMetal("Client-IOS-Shipping", nullptr, "1", 0));
     assert(shouldUseNativeMetal("Client-IOS-Shipping", nullptr, "2", 0));
-    std::printf("[PASS] g67_w75_dispatch_unit_test: all 14 assertions passed\n");
+    std::printf("[PASS] g67_w75_dispatch_unit_test: all 21 assertions passed\n");
     return 0;
 }
 """
