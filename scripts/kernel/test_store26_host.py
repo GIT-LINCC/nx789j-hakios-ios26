@@ -82,6 +82,8 @@ def gate1_static_and_lf() -> None:
     assert "updateFromAnisetteData:" in mtxt and "setClientOrHostExcludesBAA:" in mtxt
     assert "attestationDataForDevice:withRequest:completion:" in mtxt and "legacyAnisetteDataForDSID:device:completion:" in mtxt
     assert "RW_AUTH_NATIVE_MODE_PATH" in mtxt and "rw_rewrite_accountsd_auth_request" in mtxt
+    assert "RW_AUTH_NATIVE_MAC_FAST" in mtxt and "RW_AUTH_NATIVE_MAC_UA_STR" in mtxt
+    assert "hook_ams_logout_task_logout" in mtxt and "AMSLogoutTask" in mtxt
     assert "hook_fp_devtype_accountsd" in mtxt and "/auth/v1/native/fast" in mtxt
     assert 'out[@"X-Apple-AMD-RINFO"]' not in mtxt
     assert "AKAppleIDPushHelperService" in mtxt and "_publicAPSToken" in mtxt
@@ -194,6 +196,8 @@ def gate1_static_and_lf() -> None:
     assert "AKDevice" in mtxt and "isStrongDeviceIdentitySupported" in mtxt and "hook_ak_device_strong_id" in mtxt
     assert "AKStrongDeviceIdentitySigner" in mtxt and "_shouldExcludeBAAForProcessName:requestHostName:completion:" in mtxt
     assert "AKAppleIDSession" in mtxt and "hook_ak_sess_appleid_hdrs_sync" in mtxt and "hook_ak_sess_appleid_hdrs_async" in mtxt
+    assert "URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:" in mtxt and "hook_ak_sess_appleid_req_or_hdrs_async" in mtxt
+    assert "AKAppleIDServerResourceLoadDelegate" in mtxt and "hook_ak_rui_process_resp" in mtxt
     assert "LakituRequest" in mtxt and "hook_lakitu_url_req" in mtxt and 'g_is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);' in mtxt
     assert "AAFollowUpController" in mtxt and "hook_aa_fu_post_comp" in mtxt and "hook_aa_fu_post_err" in mtxt and "hook_aa_fu_post_acct_comp" in mtxt
     assert "postFollowUpWithIdentifier:forAccount:userInfo:completion:" in mtxt
@@ -369,8 +373,19 @@ def gate1_static_and_lf() -> None:
     aptxt = ani_plist.read_text(encoding="utf-8")
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
     assert "<key>EnablePressuredExit</key>\n\t<false/>" in aptxt
-    assert "<key>RunAtLoad</key>\n\t<false/>" in aptxt
+    assert "<key>RunAtLoad</key>\n\t<true/>" in aptxt
     assert "<key>ThrottleInterval</key>\n\t<integer>1</integer>" in aptxt
+    assert "listen(lfd, 64)" in amtxt and "g_async_workers" in amtxt and "rw_try_acquire_async_worker" in amtxt
+    assert 'access("/private/var/hakios_sapd/anisette_url.txt", F_OK) != 0' in amtxt
+    assert "rw_anisette_parse_loopback_url" in mtxt and "rw_http1_parse_response" in mtxt
+    assert "rw_posix_loopback_http" in mtxt and "rw_anisette_http_request" in mtxt
+    assert "rw_anisette_should_retry_connect_ex" in mtxt and "rw_anisette_should_fallback_to_orig" in mtxt
+    assert "_attestationDataForRequestData:completion:" in mtxt and "hook_svc_iatt_req" in mtxt
+    assert "_fetchAnisetteDataAndProvisionIfNecessary:device:completion:" in mtxt and "hook_svc_ifetch_dev" in mtxt
+    assert "anisetteDataForDevice:provisionIfNecessary:" in mtxt and "hook_svc_sync_dev_data" in mtxt
+    assert "_tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:" in mtxt and "hook_nat_tq_last_dsid" in mtxt
+    assert "_tq_anisetteDataForDSID:withError:" in mtxt and "hook_nat_tq_for_dsid" in mtxt
+    assert "hook_nat_reset_id" in mtxt and "rw_anisette_unavailable_error" in mtxt
     cm_plist = REPO / "userland/com.redwood.clashmgr.plist"
     assert cm_plist.is_file() and b"\r\n" not in cm_plist.read_bytes()
     cmtxt = cm_plist.read_text(encoding="utf-8")
@@ -536,7 +551,9 @@ int main(void) {
     const char *kb_short = "{\"kbsync\":\"short\",\"bytes\":212}";
     assert(rw_anisette_check_kbsync_json_body(kb_short, strlen(kb_short), &hkb, &kbytes) == false && !hkb);
 
-    /* v54 accountsd /auth/v1/native compat mode parser & request matcher */
+    /* v54/w84 accountsd /auth/v1/native compat mode parser & request matcher */
+    assert(rw_auth_native_parse_mode("mac-fast\n", 9) == RW_AUTH_NATIVE_MAC_FAST);
+    assert(rw_auth_native_parse_mode("  MAC-FAST \r\n", 13) == RW_AUTH_NATIVE_MAC_FAST);
     assert(rw_auth_native_parse_mode("fast\n", 5) == RW_AUTH_NATIVE_FAST);
     assert(rw_auth_native_parse_mode("  FAST \r\n", 9) == RW_AUTH_NATIVE_FAST);
     assert(rw_auth_native_parse_mode("itunes-ua\n", 10) == RW_AUTH_NATIVE_ITUNES_UA);
@@ -548,15 +565,17 @@ int main(void) {
     assert(rw_auth_native_parse_mode("garbage_mode", 12) == RW_AUTH_NATIVE_OFF);
     assert(rw_auth_native_parse_mode("aaaaaaaaaaaaaaaaaaaaaaaaaaaa", 28) == RW_AUTH_NATIVE_OFF);
 
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_MAC_FAST,
+        "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_MAC_FAST);
     assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
         "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_FAST);
     assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_ITUNES_UA,
         "post", "AUTH.ITUNES.APPLE.COM", "/auth/v1/native") == RW_AUTH_NATIVE_ITUNES_UA);
     assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_OFF,
         "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
-    assert(rw_auth_native_should_rewrite(false, true, RW_AUTH_NATIVE_FAST,
+    assert(rw_auth_native_should_rewrite(false, true, RW_AUTH_NATIVE_MAC_FAST,
         "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
-    assert(rw_auth_native_should_rewrite(true, false, RW_AUTH_NATIVE_FAST,
+    assert(rw_auth_native_should_rewrite(true, false, RW_AUTH_NATIVE_MAC_FAST,
         "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
     assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
         "GET", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
@@ -568,6 +587,45 @@ int main(void) {
         "POST", "auth.itunes.apple.com", "/auth/v1/native/fast") == RW_AUTH_NATIVE_OFF);
     assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
         "POST", "auth.itunes.apple.com", "/auth/v1/native/") == RW_AUTH_NATIVE_OFF);
+
+    /* 429/503 fast/mac-fast -> /auth/v1/native bounded 1-shot fallback + anti-storm guard + cluster classifier */
+    assert(rw_auth_native_should_fallback_on_429(RW_AUTH_NATIVE_MAC_FAST, 429L, false) == true);
+    assert(rw_auth_native_should_fallback_on_429(RW_AUTH_NATIVE_MAC_FAST, 429L, true) == false);
+    assert(rw_auth_native_should_fallback_on_429(RW_AUTH_NATIVE_FAST, 429L, false) == true);
+    assert(rw_auth_native_should_fallback_on_429(RW_AUTH_NATIVE_FAST, 429L, true) == false);
+    assert(rw_auth_native_should_fallback_on_429(RW_AUTH_NATIVE_FAST, 200L, false) == false);
+    assert(rw_auth_native_should_fallback_on_429(RW_AUTH_NATIVE_FAST, 400L, false) == false);
+    assert(rw_auth_native_should_fallback_on_429(RW_AUTH_NATIVE_ITUNES_UA, 429L, false) == false);
+    assert(rw_auth_native_should_fallback_on_429(RW_AUTH_NATIVE_OFF, 429L, false) == false);
+    assert(rw_auth_native_should_fallback_on_status(RW_AUTH_NATIVE_MAC_FAST, 503L, false, 0L) == true);
+    assert(rw_auth_native_should_fallback_on_status(RW_AUTH_NATIVE_MAC_FAST, 429L, false, 0L) == true);
+    assert(rw_auth_native_should_fallback_on_status(RW_AUTH_NATIVE_MAC_FAST, 429L, false, 120L) == false);
+    assert(rw_auth_native_should_fallback_on_status(RW_AUTH_NATIVE_FAST, 503L, false, 0L) == false);
+    {
+        rw_auth_native_guard_t g = { 0LL, 0LL, 0u, 0LL };
+        assert(rw_auth_native_guard_allow(&g, 1000LL) == true);
+        assert(rw_auth_native_guard_allow(&g, 2000LL) == true);
+        assert(rw_auth_native_guard_allow(&g, 3000LL) == true);
+        /* 4th rapid request within 30s triggers 30s cooldown */
+        assert(rw_auth_native_guard_allow(&g, 4000LL) == false);
+        assert(rw_auth_native_guard_allow(&g, 33999LL) == false);
+        assert(rw_auth_native_guard_allow(&g, 34001LL) == true);
+        /* Server Retry-After on empty 200 clamps to 15..180s */
+        rw_auth_native_guard_record(&g, 40000LL, 200L, 0UL, 1420L, false);
+        assert(rw_auth_native_guard_allow(&g, 40000LL + 179999LL) == false);
+        assert(rw_auth_native_guard_allow(&g, 40000LL + 180001LL) == true);
+    }
+    {
+        char ctag[16];
+        rw_auth_native_cluster_tag("daiquiri:111:mr46:7987:daiquiri-amp-commerce-sketchy-int-001", ctag, sizeof(ctag));
+        assert(strcmp(ctag, "sketchy") == 0);
+        rw_auth_native_cluster_tag("daiquiri:117:mr47:7987:daiquiri-amp-commerce-l7services-int-003", ctag, sizeof(ctag));
+        assert(strcmp(ctag, "l7services") == 0);
+        rw_auth_native_cluster_tag("daiquiri:123:other-pool", ctag, sizeof(ctag));
+        assert(strcmp(ctag, "other") == 0);
+        rw_auth_native_cluster_tag(NULL, ctag, sizeof(ctag));
+        assert(strcmp(ctag, "none") == 0);
+    }
 
 #ifndef _WIN32
     /* C1 fstat validator + real FS tests for auth_native_mode.txt */
@@ -582,8 +640,9 @@ int main(void) {
     assert(mkdtemp(adir) != NULL);
     uid_t auid = geteuid();
     uid_t awrong = (auid == 0) ? (uid_t)501 : (uid_t)0;
-    char p_miss[256], p_fast[256], p_ua[256], p_off[256], p_grp[256], p_big[256], p_sym[256], p_fifo[256];
+    char p_miss[256], p_mfast[256], p_fast[256], p_ua[256], p_off[256], p_grp[256], p_big[256], p_sym[256], p_fifo[256];
     snprintf(p_miss, sizeof(p_miss), "%s/missing.txt", adir);
+    snprintf(p_mfast, sizeof(p_mfast), "%s/mfast.txt", adir);
     snprintf(p_fast, sizeof(p_fast), "%s/fast.txt", adir);
     snprintf(p_ua, sizeof(p_ua), "%s/ua.txt", adir);
     snprintf(p_off, sizeof(p_off), "%s/off.txt", adir);
@@ -594,6 +653,7 @@ int main(void) {
 
     {
         int fd;
+        fd = open(p_mfast, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, "mac-fast\n", 9) == 9 && fchmod(fd, 0644) == 0); close(fd);
         fd = open(p_fast, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, "fast\n", 5) == 5 && fchmod(fd, 0644) == 0); close(fd);
         fd = open(p_ua, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, "itunes-ua\n", 10) == 10 && fchmod(fd, 0644) == 0); close(fd);
         fd = open(p_off, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, "off\n", 4) == 4 && fchmod(fd, 0644) == 0); close(fd);
@@ -604,7 +664,8 @@ int main(void) {
         assert(mkfifo(p_fifo, 0644) == 0);
     }
 
-    assert(rw_auth_native_read_mode_uid(p_miss, auid) == RW_AUTH_NATIVE_FAST);      /* missing -> default fast */
+    assert(rw_auth_native_read_mode_uid(p_miss, auid) == RW_AUTH_NATIVE_MAC_FAST);  /* missing -> default mac-fast */
+    assert(rw_auth_native_read_mode_uid(p_mfast, auid) == RW_AUTH_NATIVE_MAC_FAST);
     assert(rw_auth_native_read_mode_uid(p_fast, auid) == RW_AUTH_NATIVE_FAST);
     assert(rw_auth_native_read_mode_uid(p_ua, auid) == RW_AUTH_NATIVE_ITUNES_UA);
     assert(rw_auth_native_read_mode_uid(p_off, auid) == RW_AUTH_NATIVE_OFF);
@@ -615,7 +676,7 @@ int main(void) {
     assert(rw_auth_native_read_mode_uid(p_fifo, auid) == RW_AUTH_NATIVE_OFF);       /* FIFO rejected */
     assert(rw_auth_native_read_mode_uid(adir, auid) == RW_AUTH_NATIVE_OFF);         /* dir rejected */
 
-    unlink(p_fast); unlink(p_ua); unlink(p_off); unlink(p_grp); unlink(p_big);
+    unlink(p_mfast); unlink(p_fast); unlink(p_ua); unlink(p_off); unlink(p_grp); unlink(p_big);
     unlink(p_sym); unlink(p_fifo); rmdir(adir);
 #endif
     puts("ASAN_TOKEN_EXTRACTOR_OK");
@@ -1428,6 +1489,7 @@ int main(void) {
 
     /* Stage 1 non-SEP iCloud auth: BAA scoping/headers, APNs token hex validator & NAC conf parser */
     assert(rw_proc_wants_baa_hooks("akd") == true);
+    assert(rw_proc_wants_baa_hooks("AppStore") == true);
     assert(rw_proc_wants_baa_hooks("Preferences") == true);
     assert(rw_proc_wants_baa_hooks("appleaccountd") == true);
     assert(rw_proc_wants_baa_hooks("accountsd") == true);
@@ -3671,6 +3733,58 @@ int main(void) {
     assert(!rw_ani_skip_dns_name(dns_oob, sizeof(dns_oob), 0u, &nxt));
 
     /* 5. FairPlay kqueue dual-window debounce + anti-starvation + cooldown + overflow immunity */
+    {
+        /* 4b. v7 POSIX loopback URL parser, HTTP/1.1 response parser, retry/backoff & no-orig-fallback */
+        uint16_t lport = 0u;
+        char lpath[128];
+        assert(rw_anisette_parse_loopback_url("http://127.0.0.1:6969", &lport, lpath, sizeof(lpath)) && lport == 6969u && strcmp(lpath, "/") == 0);
+        assert(rw_anisette_parse_loopback_url("HTTP://LocalHost:6969/store?x=1", &lport, lpath, sizeof(lpath)) && lport == 6969u && strcmp(lpath, "/store?x=1") == 0);
+        assert(!rw_anisette_parse_loopback_url("https://127.0.0.1:6969/", &lport, lpath, sizeof(lpath)));
+        assert(!rw_anisette_parse_loopback_url("http://192.168.1.2:6969/", &lport, lpath, sizeof(lpath)));
+        assert(!rw_anisette_parse_loopback_url("http://127.0.0.1:0/", &lport, lpath, sizeof(lpath)));
+        assert(!rw_anisette_parse_loopback_url("http://127.0.0.1:65536/", &lport, lpath, sizeof(lpath)));
+        assert(!rw_anisette_parse_loopback_url("http://127.0.0.1:6969/a\r\nX: y", &lport, lpath, sizeof(lpath)));
+        assert(!rw_anisette_parse_loopback_url("http://127.0.0.1:6969/a b", &lport, lpath, sizeof(lpath)));
+        assert(!rw_anisette_parse_loopback_url("http://127.0.0.1:6969/foo", &lport, lpath, 3u));
+
+        long rcode = 0L;
+        size_t boff = 0u, blen = 0u;
+        const char *r_ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}";
+        assert(rw_http1_parse_response((const uint8_t *)r_ok, strlen(r_ok), &rcode, &boff, &blen));
+        assert(rcode == 200L && blen == 15u && memcmp(r_ok + boff, "{\"status\":\"ok\"}", 15u) == 0);
+        const char *r_eof = "HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n\r\n{}";
+        assert(rw_http1_parse_response((const uint8_t *)r_eof, strlen(r_eof), &rcode, &boff, &blen));
+        assert(rcode == 503L && blen == 2u && memcmp(r_eof + boff, "{}", 2u) == 0);
+        const char *r_trunc = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort";
+        assert(!rw_http1_parse_response((const uint8_t *)r_trunc, strlen(r_trunc), &rcode, &boff, &blen));
+        const char *r_te = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert(!rw_http1_parse_response((const uint8_t *)r_te, strlen(r_te), &rcode, &boff, &blen));
+        const char *r_bad = "HTTP/2.0 200 OK\r\n\r\n{}";
+        assert(!rw_http1_parse_response((const uint8_t *)r_bad, strlen(r_bad), &rcode, &boff, &blen));
+
+        assert(rw_anisette_should_retry_connect_ex(true, 0L, 0, false));
+        assert(rw_anisette_should_retry_connect_ex(true, 0L, 24, false));
+        assert(!rw_anisette_should_retry_connect_ex(true, 0L, 25, false));
+        assert(rw_anisette_should_retry_connect_ex(true, 0L, 2, true));
+        assert(!rw_anisette_should_retry_connect_ex(true, 0L, 3, true));
+        assert(!rw_anisette_should_retry_connect_ex(true, 503L, 0, false));
+        assert(!rw_anisette_should_retry_connect_ex(false, 0L, 0, false));
+
+        int64_t b0 = 0, b1 = 0;
+        rw_anisette_backoff_bounds(true, &b0, &b1);
+        assert(b0 == 500LL && b1 == 2000LL);
+        rw_anisette_backoff_bounds(false, &b0, &b1);
+        assert(b0 == 2000LL && b1 == 16000LL);
+
+        assert(!rw_anisette_should_fallback_to_orig(true));
+        assert(rw_anisette_should_fallback_to_orig(false));
+
+        assert(rw_anisette_fallback_cache_usable(1000LL, 25999LL, 25000LL));
+        assert(!rw_anisette_fallback_cache_usable(1000LL, 26000LL, 25000LL));
+        assert(!rw_anisette_fallback_cache_usable(0LL, 5000LL, 25000LL));
+        assert(!rw_anisette_fallback_cache_usable(5000LL, 4000LL, 25000LL));
+    }
+
     rw_fpdec_debounce_t deb;
     rw_fpdec_debounce_init(&deb);
     assert(rw_fpdec_debounce_next_timeout_ms(&deb, 1000LL) == -1LL);

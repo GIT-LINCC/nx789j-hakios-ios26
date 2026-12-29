@@ -1077,6 +1077,37 @@ rw_fp_enroll_decide_gate(size_t existing_creds, bool force, bool limit_reached, 
 	if (in_backoff && !force) return RW_FP_ENROLL_SKIP_BACKOFF;
 	return RW_FP_ENROLL_RUN;
 }
+
+static inline __attribute__((unused)) uint32_t
+rw_fp_enroll_user_id_from_dsid(uint64_t dsid)
+{
+	return (uint32_t)(dsid & 0xffffffffULL);
+}
+
+static inline __attribute__((unused)) bool
+rw_fp_enroll_selector_matches_user(const char *selector, uint32_t user_id)
+{
+	if (selector == NULL || user_id == 0u) return false;
+	char pfx[9];
+	snprintf(pfx, sizeof(pfx), "%08x", user_id);
+	for (size_t i = 0u; i < 8u; i++) {
+		unsigned char a = (unsigned char)selector[i];
+		unsigned char b = (unsigned char)pfx[i];
+		if (a == '\0') return false;
+		if (a >= 'A' && a <= 'F') a = (unsigned char)(a - 'A' + 'a');
+		if (a != b) return false;
+	}
+	return selector[8] == ':' || selector[8] == '_';
+}
+
+static inline __attribute__((unused)) rw_fp_enroll_gate_t
+rw_fp_enroll_decide_gate_for_dsid(bool dsid_has_cred, bool force, bool limit_reached, bool in_backoff)
+{
+	if (limit_reached && !force) return RW_FP_ENROLL_SKIP_LIMIT;
+	if (dsid_has_cred && !force) return RW_FP_ENROLL_SKIP_EXISTS;
+	if (in_backoff && !force) return RW_FP_ENROLL_SKIP_BACKOFF;
+	return RW_FP_ENROLL_RUN;
+}
 /* END RW_V59_FP_ENROLL_LOGIC */
 
 static volatile sig_atomic_t g_stop = 0;
@@ -3233,16 +3264,47 @@ static FairPlayAutoDecrypt g_fpdec;
 struct FairPlayAutoEnroll {
 	pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 	std::vector<uint64_t> limit_reached_dsids;
+	std::unordered_map<uint64_t, uint32_t> enrolled_dsids;
 	uint64_t last_dsid = 0ULL;
 	uint32_t last_user_id = 0u;
 	size_t last_keys_written = 0u;
 	int64_t last_attempt_ts = 0LL;
+	uint64_t backoff_dsid = 0ULL;
 	int64_t backoff_until_ms = 0LL;
 	std::string last_status = "idle";
 	std::string last_error;
 
 	std::string state_path(void) const {
 		return g_state.state_dir + "/fp_enroll_state.json";
+	}
+
+	bool dsid_has_existing_cred_locked(uint64_t dsid, const std::vector<std::string> &existing_sels) const {
+		if (dsid == 0ULL || existing_sels.empty()) return false;
+		uint32_t low_uid = rw_fp_enroll_user_id_from_dsid(dsid);
+		uint32_t mapped_uid = 0u;
+		auto it = enrolled_dsids.find(dsid);
+		if (it != enrolled_dsids.end()) {
+			mapped_uid = it->second;
+		} else if (last_dsid == dsid && last_user_id != 0u) {
+			mapped_uid = last_user_id;
+		}
+		for (const auto &sel : existing_sels) {
+			if (mapped_uid != 0u && rw_fp_enroll_selector_matches_user(sel.c_str(), mapped_uid)) {
+				return true;
+			}
+			if (low_uid != 0u && rw_fp_enroll_selector_matches_user(sel.c_str(), low_uid)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void record_enrolled_dsid_locked(uint64_t dsid, uint32_t uid) {
+		if (dsid == 0ULL || uid == 0u) return;
+		if (enrolled_dsids.size() >= 32u && enrolled_dsids.find(dsid) == enrolled_dsids.end()) {
+			enrolled_dsids.erase(enrolled_dsids.begin());
+		}
+		enrolled_dsids[dsid] = uid;
 	}
 
 	bool is_limit_reached_locked(uint64_t dsid) const {
@@ -3299,6 +3361,27 @@ struct FairPlayAutoEnroll {
 				if ([d[@"last_error"] isKindOfClass:[NSString class]]) {
 					last_error = [(NSString *)d[@"last_error"] UTF8String];
 				}
+				id eds = d[@"enrolled_dsids"];
+				if ([eds isKindOfClass:[NSDictionary class]]) {
+					enrolled_dsids.clear();
+					NSDictionary *ed = (NSDictionary *)eds;
+					for (id k in ed) {
+						if (![k isKindOfClass:[NSString class]]) continue;
+						uint64_t dv = 0ULL;
+						NSString *ks = (NSString *)k;
+						if (!rw_ani_parse_positive_dsid(ks.UTF8String, strlen(ks.UTF8String), &dv)) continue;
+						id uv = ed[k];
+						uint32_t uid = 0u;
+						if ([uv isKindOfClass:[NSNumber class]]) {
+							uid = [(NSNumber *)uv unsignedIntValue];
+						} else if ([uv isKindOfClass:[NSString class]]) {
+							uid = (uint32_t)strtoul([(NSString *)uv UTF8String], NULL, 16);
+						}
+						if (dv > 0ULL && uid != 0u) {
+							record_enrolled_dsid_locked(dv, uid);
+						}
+					}
+				}
 			}
 		}
 		pthread_mutex_unlock(&mu);
@@ -3309,8 +3392,14 @@ struct FairPlayAutoEnroll {
 		for (uint64_t d : limit_reached_dsids) {
 			[lds addObject:[NSString stringWithFormat:@"%llu", (unsigned long long)d]];
 		}
+		NSMutableDictionary *eds = [NSMutableDictionary dictionaryWithCapacity:enrolled_dsids.size()];
+		for (const auto &kv : enrolled_dsids) {
+			NSString *dk = [NSString stringWithFormat:@"%llu", (unsigned long long)kv.first];
+			eds[dk] = [NSString stringWithFormat:@"%08x", kv.second];
+		}
 		NSDictionary *obj = @{
 			@"limit_reached_dsids": lds,
+			@"enrolled_dsids": eds,
 			@"last_dsid": @(last_dsid),
 			@"last_user_id": @(last_user_id),
 			@"last_keys_written": @((unsigned long long)last_keys_written),
@@ -3419,10 +3508,11 @@ struct FairPlayAutoEnroll {
 		pthread_mutex_lock(&mu);
 		std::vector<std::string> existing_sels;
 		size_t existing_cnt = g_fpdec.list_credentials(existing_sels);
+		bool dsid_has_cred = dsid_has_existing_cred_locked(dsid, existing_sels);
 		bool lim = is_limit_reached_locked(dsid);
 		int64_t now_ms = rw_ani_monotonic_ms();
-		bool in_bo = (now_ms < backoff_until_ms);
-		rw_fp_enroll_gate_t gate = rw_fp_enroll_decide_gate(existing_cnt, force, lim, in_bo);
+		bool in_bo = (backoff_dsid == dsid && now_ms < backoff_until_ms);
+		rw_fp_enroll_gate_t gate = rw_fp_enroll_decide_gate_for_dsid(dsid_has_cred, force, lim, in_bo);
 		if (gate == RW_FP_ENROLL_SKIP_LIMIT) {
 			pthread_mutex_unlock(&mu);
 			out_json = "{\"status\":\"limit_reached\",\"error\":\"max_5_computers\"}";
@@ -3495,6 +3585,7 @@ struct FairPlayAutoEnroll {
 		if (guid_upper.size() != 12u || !hex_to_bytes(guid_upper.c_str(), hw6, 6u)) {
 			last_status = "error";
 			last_error = "invalid_store_guid";
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3529,6 +3620,7 @@ struct FairPlayAutoEnroll {
 			rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
 			last_status = "error";
 			last_error = kberr.empty() ? "kbsync_derive_failed" : kberr;
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3557,6 +3649,7 @@ struct FairPlayAutoEnroll {
 			rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
 			last_status = "error";
 			last_error = "plist_encode_failed";
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3604,6 +3697,7 @@ struct FairPlayAutoEnroll {
 			rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
 			last_status = "network_error";
 			last_error = "apple_connect_failed";
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3656,6 +3750,7 @@ struct FairPlayAutoEnroll {
 			rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
 			last_status = "session_expired";
 			last_error = ft_str.empty() ? ("http_" + std::to_string(http_st)) : ("failureType_" + ft_str);
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3675,6 +3770,7 @@ struct FairPlayAutoEnroll {
 			    http_st, ft_str.empty() ? "none" : ft_str.c_str(), (unsigned long)kbData.length);
 			last_status = "rejected";
 			last_error = ebuf;
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3700,6 +3796,7 @@ struct FairPlayAutoEnroll {
 			eres.clear();
 			last_status = "unwrap_failed";
 			last_error = uerr.empty() ? "keybag_unwrap_failed" : uerr;
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3735,6 +3832,10 @@ struct FairPlayAutoEnroll {
 		last_keys_written = written;
 		last_status = (written > 0u) ? "enrolled" : "write_failed";
 		last_error = (written > 0u) ? "" : "cred_write_failed";
+		if (written > 0u) {
+			record_enrolled_dsid_locked(dsid, uid_done);
+		}
+		backoff_dsid = 0ULL;
 		backoff_until_ms = 0LL;
 		save_state_locked();
 		pthread_mutex_unlock(&mu);
@@ -3961,11 +4062,33 @@ path_is_endpoint(const char *path, const char *ep)
 	return strncmp(path, ep, n) == 0 && (path[n] == '\0' || path[n] == '?');
 }
 
+static volatile int32_t g_async_workers = 0;
+#define RW_ANI_MAX_ASYNC_WORKERS 8
+
+static bool
+rw_try_acquire_async_worker(void)
+{
+	int32_t cur = __atomic_load_n(&g_async_workers, __ATOMIC_ACQUIRE);
+	while (cur < RW_ANI_MAX_ASYNC_WORKERS) {
+		if (__atomic_compare_exchange_n(&g_async_workers, &cur, cur + 1,
+		        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+rw_release_async_worker(void)
+{
+	__atomic_sub_fetch(&g_async_workers, 1, __ATOMIC_ACQ_REL);
+}
+
 static void
 handle_client(int cfd)
 {
 	@autoreleasepool {
-		struct timeval tv = { 3, 0 };
+		struct timeval tv = { 2, 0 };
 		(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -4029,6 +4152,11 @@ handle_client(int cfd)
 				close(cfd);
 				return;
 			}
+			if (!rw_try_acquire_async_worker()) {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+				close(cfd);
+				return;
+			}
 			struct FpEnrollJob {
 				int fd;
 				std::vector<uint8_t> body;
@@ -4050,25 +4178,16 @@ handle_client(int cfd)
 						close(j->fd);
 						delete j;
 					}
+					rw_release_async_worker();
 					return NULL;
 				}, job) == 0) {
 					pthread_detach(th);
 					return;
 				}
-				/* Fallback synchronous execution if thread creation failed */
-				struct timeval etv = { 30, 0 };
-				(void)setsockopt(job->fd, SOL_SOCKET, SO_SNDTIMEO, &etv, sizeof(etv));
-				std::string resp;
-				int st = g_fpenroll.enroll_sync(job->body, resp);
-				if (!job->body.empty()) {
-					rw_fp_enroll::secure_zero(job->body.data(), job->body.size());
-				}
-				send_http_json(job->fd, st, http_reason(st), resp);
-				close(job->fd);
 				delete job;
-				return;
 			}
-			send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"oom\"}");
+			rw_release_async_worker();
+			send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
 			close(cfd);
 			return;
 		}
@@ -4078,7 +4197,36 @@ handle_client(int cfd)
 				close(cfd);
 				return;
 			}
-			send_http_json(cfd, 200, "OK", g_fpdec.run_scan_sync("http"));
+			if (!rw_try_acquire_async_worker()) {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+				close(cfd);
+				return;
+			}
+			struct FpScanJob {
+				int fd;
+			};
+			FpScanJob *job = new (std::nothrow) FpScanJob{ cfd };
+			if (job != NULL) {
+				pthread_t th;
+				if (pthread_create(&th, NULL, [](void *arg) -> void * {
+					@autoreleasepool {
+						FpScanJob *j = (FpScanJob *)arg;
+						struct timeval stv = { 15, 0 };
+						(void)setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+						send_http_json(j->fd, 200, "OK", g_fpdec.run_scan_sync("http"));
+						close(j->fd);
+						delete j;
+					}
+					rw_release_async_worker();
+					return NULL;
+				}, job) == 0) {
+					pthread_detach(th);
+					return;
+				}
+				delete job;
+			}
+			rw_release_async_worker();
+			send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
 			close(cfd);
 			return;
 		}
@@ -4095,9 +4243,37 @@ handle_client(int cfd)
 				close(cfd);
 				return;
 			}
-			struct timeval stv = { 10, 0 };
-			(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-			send_http_json(cfd, 200, "OK", g_fpdec.run_bundle_sync("installd_http", std::string(norm)));
+			if (!rw_try_acquire_async_worker()) {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+				close(cfd);
+				return;
+			}
+			struct FpDecryptJob {
+				int fd;
+				std::string bundle;
+			};
+			FpDecryptJob *job = new (std::nothrow) FpDecryptJob{ cfd, std::string(norm) };
+			if (job != NULL) {
+				pthread_t th;
+				if (pthread_create(&th, NULL, [](void *arg) -> void * {
+					@autoreleasepool {
+						FpDecryptJob *j = (FpDecryptJob *)arg;
+						struct timeval stv = { 15, 0 };
+						(void)setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+						send_http_json(j->fd, 200, "OK", g_fpdec.run_bundle_sync("installd_http", j->bundle));
+						close(j->fd);
+						delete j;
+					}
+					rw_release_async_worker();
+					return NULL;
+				}, job) == 0) {
+					pthread_detach(th);
+					return;
+				}
+				delete job;
+			}
+			rw_release_async_worker();
+			send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
 			close(cfd);
 			return;
 		}
@@ -4262,7 +4438,47 @@ handle_client(int cfd)
 			return;
 		}
 		if (strcmp(path, "/") == 0 || strcmp(path, "/v1/headers") == 0 || reprov) {
-			std::string body = g_state.build_headers_json(reprov, plat_override);
+			if (reprov) {
+				if (!rw_try_acquire_async_worker()) {
+					send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+					close(cfd);
+					return;
+				}
+				struct ReprovJob {
+					int fd;
+					int plat_override;
+				};
+				ReprovJob *job = new (std::nothrow) ReprovJob{ cfd, plat_override };
+				if (job != NULL) {
+					pthread_t th;
+					if (pthread_create(&th, NULL, [](void *arg) -> void * {
+						@autoreleasepool {
+							ReprovJob *j = (ReprovJob *)arg;
+							struct timeval rtv = { 20, 0 };
+							(void)setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+							std::string body = g_state.build_headers_json(true, j->plat_override);
+							if (!body.empty()) {
+								send_http_json(j->fd, 200, "OK", body);
+							} else {
+								send_http_json(j->fd, 503, "Service Unavailable", "{\"error\":\"provision_failed\"}");
+							}
+							close(j->fd);
+							delete j;
+						}
+						rw_release_async_worker();
+						return NULL;
+					}, job) == 0) {
+						pthread_detach(th);
+						return;
+					}
+					delete job;
+				}
+				rw_release_async_worker();
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
+				close(cfd);
+				return;
+			}
+			std::string body = g_state.build_headers_json(false, plat_override);
 			if (!body.empty()) {
 				send_http_json(cfd, 200, "OK", body);
 			} else {
@@ -4291,13 +4507,21 @@ main(int argc, char **argv)
 	(void)sigaction(SIGINT, &sa_term, NULL);
 
 	uint16_t port = RW_ANI_DEFAULT_PORT;
+	bool custom_args = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
 			unsigned long p = strtoul(argv[++i], NULL, 10);
 			if (p > 0 && p <= 65535) port = (uint16_t)p;
+			custom_args = true;
 		} else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
 			g_state.state_dir = argv[++i];
+			custom_args = true;
 		}
+	}
+
+	/* Preserve default-OFF opt-in even with RunAtLoad=true: exit cleanly when anisette_url.txt is absent. */
+	if (!custom_args && access("/private/var/hakios_sapd/anisette_url.txt", F_OK) != 0) {
+		return 0;
 	}
 
 	@autoreleasepool {
@@ -4326,7 +4550,7 @@ main(int argc, char **argv)
 		close(lfd);
 		return 2;
 	}
-	if (listen(lfd, 16) != 0) {
+	if (listen(lfd, 64) != 0) {
 		perror("listen");
 		close(lfd);
 		return 3;
@@ -4361,6 +4585,10 @@ main(int argc, char **argv)
 
 	g_fpdec.stop();
 	close(lfd);
+	for (int drain = 0; drain < 125 && __atomic_load_n(&g_async_workers, __ATOMIC_ACQUIRE) > 0; drain++) {
+		struct timespec nap = { 0, 20000000L };
+		(void)nanosleep(&nap, NULL);
+	}
 	fprintf(stderr, "[redwood_anisetted] clean shutdown\n");
 	return 0;
 }

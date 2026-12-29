@@ -1004,6 +1004,15 @@ for req in \
   "$SYNC/userland/redwood_nacd.mm" \
   "$SYNC/userland/rw_apns_crypto.h" \
   "$SYNC/userland/com.redwood.nacd.plist" \
+  "$SYNC/userland/store_switch/rw_store_switch_logic.h" \
+  "$SYNC/userland/store_switch/rw_store_switch_engine.h" \
+  "$SYNC/userland/store_switch/rw_store_switch_engine.m" \
+  "$SYNC/userland/store_switch/redwood_store_switch_cli.m" \
+  "$SYNC/userland/store_switch/redwood_store_switch_app.m" \
+  "$SYNC/userland/store_switch/entitlements_cli.plist" \
+  "$SYNC/userland/store_switch/entitlements_app.plist" \
+  "$SYNC/userland/store_switch/Info.plist" \
+  "$SYNC/userland/store_switch/gen_store_switch_icons.py" \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
   "$SYNC/scripts/userland/gen_vision_mrc_model.py" \
   "$SYNC/scripts/userland/build_inject26_t112.py" \
@@ -1578,6 +1587,37 @@ grep -qa -- "--mint-apns" "$BIN_OUT/redwood_nacd"
 ! grep -qia "annibale" "$BIN_OUT/redwood_nacd"
 echo "  [10h2/20] redwood_nacd (arm64 non-PAC Unicorn W^X zero-VM NAC + APNs daemon, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_nacd") B)"
 
+# 2.10h3 arm64e redwood_store_switch CLI + RedwoodStoreSwitch.app (App Store multi-region hot switcher)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -fobjc-arc -fblocks -Wall -Wextra -Werror \
+  -I"$USR/store_switch" \
+  "$USR/store_switch/rw_store_switch_engine.m" \
+  "$USR/store_switch/redwood_store_switch_cli.m" \
+  -framework Foundation -framework Security -lobjc \
+  -o "$BIN_OUT/redwood_store_switch"
+"$CODESIGN" -f -s - --entitlements "$USR/store_switch/entitlements_cli.plist" "$BIN_OUT/redwood_store_switch"
+"$CODESIGN" -v "$BIN_OUT/redwood_store_switch"
+file "$BIN_OUT/redwood_store_switch" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BIN_OUT/redwood_store_switch" | grep -q "PrivateFrameworks"
+mkdir -p "$BIN_OUT/RedwoodStoreSwitch.app"
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -fobjc-arc -fblocks -Wall -Wextra -Werror \
+  -I"$USR/store_switch" \
+  "$USR/store_switch/rw_store_switch_engine.m" \
+  "$USR/store_switch/redwood_store_switch_app.m" \
+  -framework Foundation -framework Security -framework UIKit -framework CoreGraphics -lobjc \
+  -o "$BIN_OUT/RedwoodStoreSwitch.app/RedwoodStoreSwitch"
+cp "$USR/store_switch/Info.plist" "$BIN_OUT/RedwoodStoreSwitch.app/Info.plist"
+printf 'APPL????' > "$BIN_OUT/RedwoodStoreSwitch.app/PkgInfo"
+PYTHONDONTWRITEBYTECODE=1 python3 "$USR/store_switch/gen_store_switch_icons.py" "$BIN_OUT/RedwoodStoreSwitch.app"
+test -s "$BIN_OUT/RedwoodStoreSwitch.app/AppIcon60x60@2x.png"
+test -s "$BIN_OUT/RedwoodStoreSwitch.app/AppIcon60x60@3x.png"
+"$CODESIGN" -f -s - --identifier com.redwood.storeswitch --entitlements "$USR/store_switch/entitlements_app.plist" "$BIN_OUT/RedwoodStoreSwitch.app/RedwoodStoreSwitch"
+"$CODESIGN" -v "$BIN_OUT/RedwoodStoreSwitch.app/RedwoodStoreSwitch"
+file "$BIN_OUT/RedwoodStoreSwitch.app/RedwoodStoreSwitch" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BIN_OUT/RedwoodStoreSwitch.app/RedwoodStoreSwitch" | grep -q "PrivateFrameworks"
+echo "  [10h3/21] redwood_store_switch ($(stat -c%s "$BIN_OUT/redwood_store_switch") B) + RedwoodStoreSwitch.app ($(stat -c%s "$BIN_OUT/RedwoodStoreSwitch.app/RedwoodStoreSwitch") B) OK"
+
 # 2.10i arm64e redwood_fpdec (v58-wave14: pure-C FairPlay cryptid=1 offline decryptor, CommonCrypto/libSystem only, 0 PrivateFrameworks)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -Wall -Wextra -Werror \
@@ -1806,6 +1846,12 @@ install -m 0755 "$BIN_OUT/libredwood26_ne.dylib" "$STAGE/lib/libredwood26_ne.dyl
 install -m 0755 "$BIN_OUT/redwood_anisetted" "$STAGE/bin/redwood_anisetted"
 install -m 0755 "$BIN_OUT/redwood_nacd" "$STAGE/bin/redwood_nacd"
 "$CODESIGN" -v "$STAGE/bin/redwood_nacd"
+install -m 0755 "$BIN_OUT/redwood_store_switch" "$STAGE/bin/redwood_store_switch"
+"$CODESIGN" -v "$STAGE/bin/redwood_store_switch"
+rm -rf "$STAGE/apps/RedwoodStoreSwitch.app"
+mkdir -p "$STAGE/apps"
+cp -a "$BIN_OUT/RedwoodStoreSwitch.app" "$STAGE/apps/RedwoodStoreSwitch.app"
+"$CODESIGN" -v "$STAGE/apps/RedwoodStoreSwitch.app/RedwoodStoreSwitch"
 install -m 0755 "$BIN_OUT/redwood_fpdec" "$STAGE/bin/redwood_fpdec"
 "$CODESIGN" -v "$STAGE/bin/redwood_fpdec"
 install -m 0755 "$BIN_OUT/pandora_sink" "$STAGE/bin/pandora_sink"
@@ -2556,6 +2602,8 @@ test -L "$STAGE/videoencoders/HEVCH9.videoencoder"
 "$CODESIGN" -v "$STAGE/bin/redwood_bio_ctl"
 "$CODESIGN" -v "$STAGE/bin/redwood_anisetted"
 "$CODESIGN" -v "$STAGE/bin/redwood_nacd"
+"$CODESIGN" -v "$STAGE/bin/redwood_store_switch"
+"$CODESIGN" -v "$STAGE/apps/RedwoodStoreSwitch.app/RedwoodStoreSwitch"
 test -s "$STAGE/LaunchDaemons/com.redwood.nacd.plist"
 "$CODESIGN" -v "$STAGE/bin/redwood_mtpd"
 test -s "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
@@ -2597,7 +2645,7 @@ assert sapd_pl["RunAtLoad"] is True
 assert sapd_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/sapd-ios"] is True
 ani_pl = plistlib.loads(Path(sys.argv[7]).read_bytes())
 assert ani_pl["Label"] == "com.redwood.anisetted"
-assert ani_pl["RunAtLoad"] is False and ani_pl["EnablePressuredExit"] is False
+assert ani_pl["RunAtLoad"] is True and ani_pl["EnablePressuredExit"] is False
 assert ani_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
 nac_pl = plistlib.loads(Path(sys.argv[11]).read_bytes())
 assert nac_pl["Label"] == "com.redwood.nacd"
@@ -2885,6 +2933,10 @@ meta = {{
     "anisetted_bytes": (stage / "bin/redwood_anisetted").stat().st_size,
     "nacd_sha": sha(stage / "bin/redwood_nacd"),
     "nacd_bytes": (stage / "bin/redwood_nacd").stat().st_size,
+    "store_switch_cli_sha": sha(stage / "bin/redwood_store_switch"),
+    "store_switch_cli_bytes": (stage / "bin/redwood_store_switch").stat().st_size,
+    "store_switch_app_sha": sha(stage / "apps/RedwoodStoreSwitch.app/RedwoodStoreSwitch"),
+    "store_switch_app_bytes": (stage / "apps/RedwoodStoreSwitch.app/RedwoodStoreSwitch").stat().st_size,
     "fpdec_sha": sha(stage / "bin/redwood_fpdec"),
     "fpdec_bytes": (stage / "bin/redwood_fpdec").stat().st_size,
     "ne_dylib_sha": sha(stage / "lib/libredwood26_ne.dylib"),
