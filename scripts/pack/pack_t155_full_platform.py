@@ -1369,6 +1369,8 @@ strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "PAHMSManager"
 strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "setupHearingModeService"
 strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "_ensureXPCStarted"
 strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "com.apple.HearingModeService"
+strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "SBIconImageView"
+strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "RW_SPOTLIGHT_ICON_FIX"
 ! strings "$BIN_OUT/libredwood26_t112.dylib" | grep -qi "annibale"
 echo "  [10c/14] libredwood26_t112.dylib (arm64e PAC00 + dark_poll=400ms + v27 HearingMode guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_t112.dylib") B)"
 
@@ -2280,6 +2282,13 @@ bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
 amx_entry = "/redwood/lib/libredwood26_audiomxd.dylib audiomxd"
 old_settings_entry = "/redwood/lib/libredwood26_settings.dylib Preferences"
 settings_entry_v29 = "/redwood/lib/libredwood26_settings.dylib Preferences Passwords"
+old_t112_entry = "/redwood/lib/libredwood26_t112.dylib SpringBoard"
+t112_entry_sp = "/redwood/lib/libredwood26_t112.dylib SpringBoard Spotlight"
+if t112_entry_sp not in ic_txt:
+    if old_t112_entry in ic_txt:
+        ic_txt = ic_txt.replace(old_t112_entry, t112_entry_sp, 1)
+    else:
+        ic_txt = ic_txt + " ; " + t112_entry_sp
 if settings_entry_v29 not in ic_txt:
     if old_settings_entry in ic_txt:
         ic_txt = ic_txt.replace(old_settings_entry, settings_entry_v29, 1)
@@ -2363,6 +2372,8 @@ if bio_entry not in ic_txt:
 if ne_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + ne_entry
 assert settings_entry_v29 in ic_txt
+assert t112_entry_sp in ic_txt
+assert ic_txt.count("/redwood/lib/libredwood26_t112.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_settings.dylib") == 1
 assert fp_entry in ic_txt
 assert bb_entry in ic_txt

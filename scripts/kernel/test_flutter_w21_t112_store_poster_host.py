@@ -355,7 +355,29 @@ static void test_t112_wave21(void) {
         assert(rw_t112_all_hooks_done(se, sd, ce, cd, he, hd) == expect);
     }
 
-    /* 7. Quantitative v58-wave23e SpringBoard t112 console noise reduction: 10 -> 1 (-90.0%) */
+    /* 7. Spotlight Siri Suggestions flat-icon helpers */
+    assert(rw_sp_icon_fix_env_enabled(NULL));
+    assert(rw_sp_icon_fix_env_enabled(""));
+    assert(rw_sp_icon_fix_env_enabled("1"));
+    assert(!rw_sp_icon_fix_env_enabled("0"));
+    assert(!rw_sp_icon_fix_env_enabled("off"));
+    assert(!rw_sp_icon_fix_env_enabled("OFF"));
+    assert(!rw_sp_icon_fix_env_enabled("false"));
+    assert(!rw_sp_icon_fix_env_enabled("FALSE"));
+    assert(rw_sp_icon_should_apply_for_proc("Spotlight"));
+    assert(!rw_sp_icon_should_apply_for_proc("SpringBoard"));
+    assert(!rw_sp_icon_should_apply_for_proc("Preferences"));
+    assert(!rw_sp_icon_should_apply_for_proc(NULL));
+    assert(rw_sp_icon_image_matches(6u, true, "SpringBoardHome"));
+    assert(rw_sp_icon_image_matches(6u, true, "SearchUI"));
+    assert(rw_sp_icon_image_matches(6u, true, "SpotlightUIInternal"));
+    assert(!rw_sp_icon_image_matches(6u, true, "Foundation"));
+    assert(!rw_sp_icon_image_matches(6u, true, NULL));
+    assert(rw_sp_icon_image_matches(RW_T112_MH_EXECUTE, false, NULL));
+    assert(rw_sp_icon_image_matches(RW_T112_MH_BUNDLE, false, NULL));
+    assert(!rw_sp_icon_image_matches(6u, false, NULL));
+
+    /* 8. Quantitative v58-wave23e SpringBoard t112 console noise reduction: 10 -> 1 (-90.0%) */
     /* Baseline v58-wave23e emitted: 1 banner + 5 shutdown hooks + 2 HM hooks + 1 corner + 1 slider ready = 10 */
     uint32_t quiet_lines = 1u; /* single compact t112 ready line (contains dark_poll=400ms + hook counts) */
     uint32_t verbose_lines = 1u;

@@ -236,6 +236,42 @@ rw_sb_prov_should_suppress(bool guard_enabled, int status)
 }
 /* ---- End pure v79 SpringBoard carrier OTA provisioning alert guard ---- */
 
+/* ---- Pure Spotlight Siri Suggestions flat-icon helpers (host-testable) ---- */
+static inline bool
+rw_sp_icon_fix_env_enabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return true;
+	}
+	if (strcmp(env_val, "0") == 0 ||
+	    strcmp(env_val, "off") == 0 || strcmp(env_val, "OFF") == 0 ||
+	    strcmp(env_val, "false") == 0 || strcmp(env_val, "FALSE") == 0) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_sp_icon_should_apply_for_proc(const char *proc_name)
+{
+	return proc_name != NULL && strcmp(proc_name, "Spotlight") == 0;
+}
+
+static inline bool
+rw_sp_icon_image_matches(uint32_t filetype, bool has_dylib_id, const char *base_name)
+{
+	if (!has_dylib_id) {
+		return filetype == 2u || filetype == 8u; /* MH_EXECUTE || MH_BUNDLE */
+	}
+	if (base_name == NULL || base_name[0] == '\0') {
+		return false;
+	}
+	return strcmp(base_name, "SpringBoardHome") == 0 ||
+	       strcmp(base_name, "SearchUI") == 0 ||
+	       strcmp(base_name, "SpotlightUIInternal") == 0;
+}
+/* ---- End pure Spotlight Siri Suggestions flat-icon helpers ---- */
+
 /* ---- Wave 21: unified dyld add_image filter, Mach-O bounds, console noise & zero-IPC probe gate ---- */
 #define RW_T112_MH_MAGIC_64         0xfeedfacfu
 #define RW_T112_MAX_NCMDS           4096u
@@ -1419,6 +1455,78 @@ rw_sb_prov_fixes(const char *name)
 	rw_sb_prov_apply_hooks();
 }
 
+static bool g_rw_sp_icon_enabled;
+static volatile int g_rw_sp_icon_hooked;
+
+static BOOL
+rw_sp_icon_ret_no(id self, SEL sel)
+{
+	(void)self;
+	(void)sel;
+	return NO;
+}
+
+static BOOL
+rw_sp_icon_ret_yes(id self, SEL sel)
+{
+	(void)self;
+	(void)sel;
+	return YES;
+}
+
+static bool
+rw_sp_icon_done(void)
+{
+	return __atomic_load_n(&g_rw_sp_icon_hooked, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int
+rw_sp_swizzle_inst(Class cls, const char *sel_name, IMP repl)
+{
+	Method m = class_getInstanceMethod(cls, sel_registerName(sel_name));
+	if (m == NULL) {
+		return 0;
+	}
+	method_setImplementation(m, repl);
+	return 1;
+}
+
+static int
+rw_sp_swizzle_cls(Class cls, const char *sel_name, IMP repl)
+{
+	Method m = class_getClassMethod(cls, sel_registerName(sel_name));
+	if (m == NULL) {
+		return 0;
+	}
+	method_setImplementation(m, repl);
+	return 1;
+}
+
+static void
+rw_sp_icon_apply_hooks(void)
+{
+	Class cls;
+	int cnt = 0;
+
+	if (!g_rw_sp_icon_enabled || rw_sp_icon_done()) {
+		return;
+	}
+	cls = objc_getClass("SBIconImageView");
+	if (cls == Nil) {
+		return;
+	}
+	if (__sync_lock_test_and_set(&g_rw_sp_icon_hooked, 1) != 0) {
+		return;
+	}
+	cnt += rw_sp_swizzle_inst(cls, "shouldDisplayImageLayer", (IMP)rw_sp_icon_ret_no);
+	cnt += rw_sp_swizzle_inst(cls, "prefersFlatImageLayers", (IMP)rw_sp_icon_ret_yes);
+	cnt += rw_sp_swizzle_inst(cls, "shouldForceBitmapImages", (IMP)rw_sp_icon_ret_yes);
+	cnt += rw_sp_swizzle_cls(cls, "allowsImageLayer", (IMP)rw_sp_icon_ret_no);
+	if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+		say("[redwood26] Spotlight flat SBIconImageView hooks installed: %d/4\n", cnt);
+	}
+}
+
 static bool
 rw_t112_hooks_complete_now(void)
 {
@@ -1436,7 +1544,7 @@ rw_t112_image_added(const struct mach_header *mh, intptr_t slide)
 	uint32_t cmds_size, off = 0u, i;
 	const char *name = NULL;
 	const char *base = NULL;
-	bool sd_need, cr_need, hm_need;
+	bool sd_need, cr_need, hm_need, sp_need;
 	unsigned act;
 
 	(void)slide;
@@ -1447,7 +1555,8 @@ rw_t112_image_added(const struct mach_header *mh, intptr_t slide)
 	          (g_rw_prov_guard_enabled && !rw_sb_prov_guard_done());
 	cr_need = g_rw_corner_override && (rw_sb_corner_hook_done() == 0);
 	hm_need = g_rw_hm_guard_enabled && !rw_sb_hearing_mode_done();
-	if (!sd_need && !cr_need && !hm_need) {
+	sp_need = g_rw_sp_icon_enabled && !rw_sp_icon_done();
+	if (!sd_need && !cr_need && !hm_need && !sp_need) {
 		return;
 	}
 	if (mh == NULL || mh->magic != MH_MAGIC_64) {
@@ -1485,6 +1594,9 @@ rw_t112_image_added(const struct mach_header *mh, intptr_t slide)
 		base = strrchr(name, '/');
 		base = base != NULL ? base + 1 : name;
 	}
+	if (sp_need && rw_sp_icon_image_matches(hdr64->filetype, base != NULL, base)) {
+		rw_sp_icon_apply_hooks();
+	}
 	act = rw_t112_image_action(false, sd_need, cr_need, hm_need, hdr64->filetype, base != NULL, base);
 	if ((act & RW_T112_IMG_SHUTDOWN) != 0u) {
 		rw_sb_fast_shutdown_apply_hooks();
@@ -1496,6 +1608,14 @@ rw_t112_image_added(const struct mach_header *mh, intptr_t slide)
 	if ((act & RW_T112_IMG_HEARING) != 0u) {
 		rw_sb_hearing_mode_apply_hooks();
 	}
+}
+
+static void
+rw_t112_register_add_image_once(void)
+{
+	__atomic_store_n(&g_rw_t112_in_add_image_register, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(rw_t112_image_added);
+	__atomic_store_n(&g_rw_t112_in_add_image_register, 0, __ATOMIC_RELEASE);
 }
 
 __attribute__((constructor))
@@ -1514,9 +1634,7 @@ redwood26_t112_init(void)
 		rw_sb_display_corner_fixes(name);
 		rw_sb_hearing_mode_fixes(name);
 		if (!rw_t112_hooks_complete_now()) {
-			__atomic_store_n(&g_rw_t112_in_add_image_register, 1, __ATOMIC_RELEASE);
-			_dyld_register_func_for_add_image(rw_t112_image_added);
-			__atomic_store_n(&g_rw_t112_in_add_image_register, 0, __ATOMIC_RELEASE);
+			rw_t112_register_add_image_once();
 			if (!rw_t112_hooks_complete_now()) {
 				rw_sb_fast_shutdown_apply_hooks();
 				rw_sb_prov_apply_hooks();
@@ -1525,6 +1643,19 @@ redwood26_t112_init(void)
 			}
 		}
 		rw_sb_slider_ringer_fixes(name);
+	} else if (rw_sp_icon_should_apply_for_proc(name)) {
+		g_rw_t112_verbose = rw_t112_verbose_enabled(getenv("RW_T112_VERBOSE"));
+		g_rw_sp_icon_enabled = rw_sp_icon_fix_env_enabled(getenv("RW_SPOTLIGHT_ICON_FIX"));
+		if (g_rw_sp_icon_enabled) {
+			setenv("FORCE_SOFTWARE_RENDERER", "1", 1);
+			rw_sp_icon_apply_hooks();
+			if (!rw_sp_icon_done()) {
+				rw_t112_register_add_image_once();
+				if (!rw_sp_icon_done()) {
+					rw_sp_icon_apply_hooks();
+				}
+			}
+		}
 	}
 }
 
@@ -1634,6 +1765,13 @@ def main() -> int:
         "SBTelephonyManager",
         "_provisioningUpdateWithStatus:slot:",
         "RW_SB_PROV_GUARD",
+        "SBIconImageView",
+        "shouldDisplayImageLayer",
+        "prefersFlatImageLayers",
+        "shouldForceBitmapImages",
+        "allowsImageLayer",
+        "RW_SPOTLIGHT_ICON_FIX",
+        "FORCE_SOFTWARE_RENDERER",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
     for forbidden in ("_displayCornerRadius", "SBAppSwitcherPageView", "SBFluidSwitcherItemContainer"):
