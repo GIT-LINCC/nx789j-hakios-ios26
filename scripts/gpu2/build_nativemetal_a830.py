@@ -25,6 +25,8 @@ import tarfile
 DEFAULT_NM_SRC = Path(r"H:\unixnu-work\NativeMetal")
 DEFAULT_REMOTE_NM = "/root/hakios-nx789j-nm/NativeMetal"
 DEFAULT_REMOTE_OUT = "/root/hakios-nx789j-gpu/out/libNativeMetalA830.dylib"
+DEFAULT_REMOTE_MESA_SRC = "/root/hakios-nx789j-nm/mesa-nm"
+DEFAULT_REMOTE_MESA_BLD = "/root/hakios-nx789j-nm/build-mesa-nm"
 
 SYNC_INCLUDE_PATHS = (
     "Cargo.toml",
@@ -198,11 +200,12 @@ def sync_sources_to_xiaoxin(local_src: Path, remote_nm: str) -> None:
         raise RuntimeError(f"Source sync failed ({res.returncode}): {res.stderr.decode('utf-8', 'replace')}")
 
 
-def build_remote(remote_nm: str, remote_out: str, *, skip_tests: bool, fast: bool) -> dict:
+def build_remote(remote_nm: str, remote_out: str, *, mesa_src: str, mesa_bld: str, skip_tests: bool, fast: bool) -> dict:
     slot_cmd = "xiaoxin-slot light --timeout 300" if fast else "xiaoxin-slot heavy --timeout 600"
     test_block = "" if skip_tests else f"""
-echo '=== [1/4] Host Rust (backend-xnu-adreno) & C++ (pm4_a740_test A8XX) unit tests ==='
+echo '=== [1/4] Host Rust (backend-xnu-adreno + metal-plan) & C++ (pm4_a740_test A8XX) unit tests ==='
 RUSTFLAGS='' cargo test --offline --manifest-path '{remote_nm}/Cargo.toml' -p backend-xnu-adreno
+RUSTFLAGS='' cargo test --offline --manifest-path '{remote_nm}/Cargo.toml' -p metal-plan --lib
 mkdir -p /tmp/nm_pm4_host_test
 g++ -O2 -std=c++20 -DNM_PM4_ENABLE_A8XX=1 \\
   -I'{remote_nm}/schema/include' \\
@@ -235,8 +238,8 @@ OTOOL=/opt/unixnu-linux/CommandLineTools/usr/bin/otool
 NM_BIN=/opt/unixnu-linux/CommandLineTools/usr/bin/nm
 PAUTH_JSON=/root/hakios-nx789j/gpu2-t117/arm64e-apple-ios-pauth.json
 IOS_CLANG=/root/hakios-nx789j/gpu2-work/bin/ios-clang
-MESA_SRC=/root/hakios-nx789j/mesa-t135
-MESA_BLD=/root/hakios-nx789j/build-turnip-t135
+MESA_SRC='{mesa_src}'
+MESA_BLD='{mesa_bld}'
 RUST_FFI_A=/root/hakios-nx789j-nm/target-ios/arm64e-apple-ios-pauth/release/libnative_metal_v2_ffi.a
 
 cat <<'EOHCOMPAT' > "$OUT_DIR/nm_ios26_sdk_compat.h"
@@ -397,6 +400,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--nm-src", type=Path, default=DEFAULT_NM_SRC, help="Local NativeMetal repo path")
     ap.add_argument("--remote-nm", default=DEFAULT_REMOTE_NM, help="Remote NativeMetal staging path on xiaoxin")
     ap.add_argument("--remote-out", default=DEFAULT_REMOTE_OUT, help="Remote output dylib path on xiaoxin")
+    ap.add_argument("--mesa-src", default=DEFAULT_REMOTE_MESA_SRC, help="Remote Mesa source dir on xiaoxin")
+    ap.add_argument("--mesa-bld", default=DEFAULT_REMOTE_MESA_BLD, help="Remote Mesa build dir on xiaoxin")
     ap.add_argument("--sync", action="store_true", help="Sync local NativeMetal sources to xiaoxin before building")
     ap.add_argument("--skip-tests", action="store_true", help="Skip host Rust unit tests")
     ap.add_argument("--fast", action="store_true", help="Use xiaoxin-slot light for incremental rebuilds")
@@ -404,7 +409,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.sync:
         sync_sources_to_xiaoxin(args.nm_src, args.remote_nm)
-    meta = build_remote(args.remote_nm, args.remote_out, skip_tests=args.skip_tests, fast=args.fast)
+    meta = build_remote(
+        args.remote_nm,
+        args.remote_out,
+        mesa_src=args.mesa_src,
+        mesa_bld=args.mesa_bld,
+        skip_tests=args.skip_tests,
+        fast=args.fast,
+    )
     print("\n=== libNativeMetalA830.dylib BUILD & HYGIENE PASS ===")
     print(f"  --nativemetal-dylib-remote-path {meta['path']}")
     print(f"  --nativemetal-dylib-sha         {meta['sha256']}")

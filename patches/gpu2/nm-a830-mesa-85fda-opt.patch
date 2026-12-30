@@ -1,0 +1,4651 @@
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3.c	2026-12-02 02:19:55.072345825 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.c	2026-12-30 14:03:57.596386482 +0800
+@@ -250,12 +250,34 @@
+ /* Get the maximum number of waves that could be used even if this shader
+  * didn't use any registers.
+  */
++static inline unsigned
++ir3_effective_max_waves(const struct ir3_compiler *compiler)
++{
++   static int ov = -1;
++   if (unlikely(ov < 0)) {
++      const char *e = getenv("NM_IR3_A830_MAX_WAVES");
++      if (!e || !*e) e = getenv("TU_IR3_A830_MAX_WAVES");
++      if (e && *e) {
++         ov = atoi(e);
++      } else {
++         /* Upstream Mesa ae269c12: A8XX (Adreno 830/840) keeps up to 32 waves
++          * of 64 fibers resident per RF (fibers_per_sp = 64 * 2 * 32), while
++          * workgroup API limits stay at info->max_waves (16).
++          */
++         ov = 32;
++      }
++   }
++   if (compiler->gen >= 8 && ov > 0 && ov <= 32)
++      return (unsigned)ov;
++   return compiler->info->max_waves;
++}
++
+ unsigned
+ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
+                                   bool double_threadsize)
+ {
+    const struct ir3_compiler *compiler = v->compiler;
+-   unsigned max_waves = compiler->info->max_waves;
++   unsigned max_waves = ir3_effective_max_waves(compiler);
+ 
+    /* Compute the limit based on branchstack */
+    if (v->branchstack > 0) {
+@@ -318,15 +340,25 @@
+ }
+ 
+ /* Get the maximum number of waves that could be launched limited by reg size.
++ * Upstream Mesa 4a8bf17d: on A8XX with WAVE_PAIR_MODE=0, FS waves allocate
++ * registers two pairs (4 waves) at a time unless only one pair fits. Compute
++ * is not limited this way.
+  */
+ unsigned
+ ir3_get_reg_dependent_max_waves(const struct ir3_compiler *compiler,
++                                mesa_shader_stage stage,
+                                 unsigned reg_count, bool double_threadsize)
+ {
+-   return reg_count ? (compiler->reg_size_vec4 /
+-                       (reg_count * (double_threadsize ? 2 : 1)) *
+-                       compiler->info->wave_granularity)
+-                    : compiler->info->max_waves;
++   if (!reg_count)
++      return ir3_effective_max_waves(compiler);
++
++   unsigned pairs = compiler->reg_size_vec4 /
++                    (reg_count * (double_threadsize ? 2 : 1));
++
++   if (stage == MESA_SHADER_FRAGMENT && compiler->gen >= 8 && pairs > 1)
++      pairs = ROUND_DOWN_TO(pairs, 2);
++
++   return pairs * compiler->info->wave_granularity;
+ }
+ 
+ /* Get the minimum number of registers a shader must declare, even if it doesn't
+@@ -603,9 +635,9 @@
+    unsigned reg_independent_max_waves =
+       ir3_get_reg_independent_max_waves(v, info->double_threadsize);
+    unsigned reg_dependent_max_waves = ir3_get_reg_dependent_max_waves(
+-      compiler, regs_count, info->double_threadsize);
++      compiler, v->type, regs_count, info->double_threadsize);
+    info->max_waves = MIN2(reg_independent_max_waves, reg_dependent_max_waves);
+-   assert(info->max_waves <= v->compiler->info->max_waves);
++   assert(info->max_waves <= ir3_effective_max_waves(v->compiler));
+ 
+    ralloc_free(mem_ctx);
+ }
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3.h /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.h
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3.h	2026-12-02 02:19:55.072345825 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.h	2026-12-30 14:03:57.587126634 +0800
+@@ -879,6 +879,7 @@
+ void *ir3_alloc(struct ir3 *shader, int sz);
+ 
+ unsigned ir3_get_reg_dependent_max_waves(const struct ir3_compiler *compiler,
++                                         mesa_shader_stage stage,
+                                          unsigned reg_count,
+                                          bool double_threadsize);
+ 
+@@ -2116,15 +2117,26 @@
+ static inline bool
+ is_ss_producer(struct ir3_instruction *instr)
+ {
+-   foreach_dst (dst, instr) {
+-      if (dst->flags & (IR3_REG_SHARED | IR3_REG_UNIFORM))
+-         return true;
++   /* Non-ALU instructions (e.g., ldc.u) may write to shared registers without
++    * needing (ss). (Upstream Mesa 5d986098 + 923686d1 + 046f0aea / T16-3)
++    */
++   if (is_alu(instr)) {
++      foreach_dst (dst, instr) {
++         if (dst->flags & (IR3_REG_SHARED | IR3_REG_UNIFORM))
++            return true;
++      }
+    }
+ 
+    if (instr->block->in_early_preamble && writes_addr1(instr))
+       return true;
+ 
+-   return is_sfu(instr) || is_local_mem_load(instr) || instr->opc == OPC_SHFL;
++   if ((instr->opc == OPC_RESINFO || instr->opc == OPC_RESBASE) &&
++       !has_dummy_dst(instr)) {
++      return true;
++   }
++
++   return is_sfu(instr) || is_local_mem_load(instr) ||
++          is_local_atomic(instr->opc) || instr->opc == OPC_SHFL;
+ }
+ 
+ static inline bool
+@@ -2174,7 +2186,7 @@
+ {
+    return is_tex_or_prefetch(instr) ||
+       (is_load(instr) && !is_local_mem_load(instr)) ||
+-      is_atomic(instr->opc);
++      (is_atomic(instr->opc) && !is_local_atomic(instr->opc));
+ }
+ 
+ static inline bool
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_a6xx.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_a6xx.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_a6xx.c	2026-12-02 02:19:55.072345825 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_a6xx.c	2026-12-30 14:03:57.589589425 +0800
+@@ -513,19 +513,19 @@
+ 
+    struct ldg_stg_offset offset = {};
+    nir_src *offset_src = nir_get_io_offset_src(intr);
+-   int32_t base = nir_intrinsic_base(intr);
++   uint32_t base = nir_intrinsic_base(intr);
+    unsigned offset_shift = nir_intrinsic_offset_shift(intr);
+    struct ir3_builder *b = &ctx->build;
+ 
+    if (nir_src_is_const(*offset_src)) {
+-      int32_t full_imm_offset = base + nir_src_as_int(*offset_src);
+-      int32_t full_imm_offset_bytes = full_imm_offset << offset_shift;
++      uint32_t full_imm_offset = base + nir_src_as_uint(*offset_src);
++      uint32_t full_imm_offset_bytes = full_imm_offset << offset_shift;
+ 
+-      /* ldg/stg offset immediate is 13 bits. Note that ldg/stg use byte offsets
+-       * even on a6xx.
++      /* ldg/stg offset immediate is 13 bits signed but we only get unsigned
++       * offsets out of NIR so we can only use 12 of those bits. Note that
++       * ldg/stg use byte offsets even on a6xx. (Upstream Mesa 16f569e2.)
+        */
+-      if (full_imm_offset_bytes < (1 << 12) &&
+-          full_imm_offset_bytes >= -(1 << 12)) {
++      if (full_imm_offset_bytes < (1 << 12)) {
+          offset.imm = create_immed(b, full_imm_offset_bytes);
+       } else {
+          /* The immediate offset does not fit. Generate ldg/stg.a with the
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_compiler_nir.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_compiler_nir.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-30 14:03:57.581867279 +0800
+@@ -562,6 +562,83 @@
+    return true;
+ }
+ 
++static bool
++ir3_cf_list_early_preamble_ok(struct exec_list *cf_list)
++{
++   foreach_list_typed (nir_cf_node, node, node, cf_list) {
++      switch (node->type) {
++      case nir_cf_node_block: {
++         nir_block *blk = nir_cf_node_as_block(node);
++         nir_foreach_instr (instr, blk) {
++            if (instr->type == nir_instr_type_tex)
++               return false;
++            if (instr->type == nir_instr_type_intrinsic) {
++               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               switch (intr->intrinsic) {
++               case nir_intrinsic_load_ssbo:
++               case nir_intrinsic_load_ssbo_ir3:
++               case nir_intrinsic_store_ssbo:
++               case nir_intrinsic_store_ssbo_ir3:
++               case nir_intrinsic_ssbo_atomic:
++               case nir_intrinsic_ssbo_atomic_swap:
++               case nir_intrinsic_get_ssbo_size:
++               case nir_intrinsic_image_load:
++               case nir_intrinsic_image_store:
++               case nir_intrinsic_image_atomic:
++               case nir_intrinsic_image_atomic_swap:
++               case nir_intrinsic_image_size:
++               case nir_intrinsic_bindless_image_load:
++               case nir_intrinsic_bindless_image_store:
++               case nir_intrinsic_bindless_image_atomic:
++               case nir_intrinsic_bindless_image_atomic_swap:
++               case nir_intrinsic_bindless_image_size:
++               case nir_intrinsic_load_global:
++               case nir_intrinsic_load_global_ir3:
++               case nir_intrinsic_load_global_constant:
++               case nir_intrinsic_store_global:
++               case nir_intrinsic_store_global_ir3:
++               case nir_intrinsic_load_shared:
++               case nir_intrinsic_store_shared:
++               case nir_intrinsic_load_input:
++               case nir_intrinsic_load_interpolated_input:
++               case nir_intrinsic_store_output:
++               case nir_intrinsic_load_scratch:
++               case nir_intrinsic_store_scratch:
++                  return false;
++               default:
++                  break;
++               }
++            }
++         }
++         break;
++      }
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (!ir3_cf_list_early_preamble_ok(&nif->then_list) ||
++             !ir3_cf_list_early_preamble_ok(&nif->else_list))
++            return false;
++         break;
++      }
++      case nir_cf_node_loop: {
++         nir_loop *nloop = nir_cf_node_as_loop(node);
++         if (!ir3_cf_list_early_preamble_ok(&nloop->body) ||
++             !ir3_cf_list_early_preamble_ok(&nloop->continue_list))
++            return false;
++         break;
++      }
++      default:
++         return false;
++      }
++   }
++   return true;
++}
++
++static inline bool
++ir3_use_salu(const struct ir3_context *ctx)
++{
++   return ctx->compiler->info->props.has_scalar_alu && ctx->in_preamble;
++}
++
+ static void
+ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+ {
+@@ -577,7 +654,7 @@
+    assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
+ 
+    bool use_shared = !alu->def.divergent &&
+-      ctx->compiler->info->props.has_scalar_alu &&
++      ir3_use_salu(ctx) &&
+       /* it probably isn't worth emulating these with scalar-only ops */
+       alu->op != nir_op_udot_4x8_uadd &&
+       alu->op != nir_op_udot_4x8_uadd_sat &&
+@@ -1181,7 +1258,7 @@
+    assert(nir_intrinsic_base(intr) == 0);
+ 
+    unsigned ncomp = intr->num_components;
+-   bool use_shared = !intr->def.divergent && ctx->compiler->info->props.has_scalar_alu;
++   bool use_shared = !intr->def.divergent && ir3_use_salu(ctx);
+    struct ir3_instruction *offset =
+       ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
+    struct ir3_instruction *idx =
+@@ -1216,7 +1293,7 @@
+ 
+    struct ir3_instruction *addr1 = ir3_create_addr1(&ctx->build, base);
+ 
+-   bool use_shared = ctx->compiler->info->props.has_scalar_alu;
++   bool use_shared = ir3_use_salu(ctx);
+    struct ir3_instruction *offset =
+       ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
+    struct ir3_instruction *idx =
+@@ -2712,7 +2789,7 @@
+    struct ir3_builder *b = &ctx->build;
+    unsigned dest_components = nir_intrinsic_dest_components(conv);
+    bool use_shared = !conv->def.divergent &&
+-      ctx->compiler->info->props.has_scalar_alu;
++      ir3_use_salu(ctx);
+    struct ir3_instruction *const *input_src =
+       ir3_get_src_shared(ctx, &conv->src[0], use_shared);
+ 
+@@ -2838,7 +2915,7 @@
+          }
+          create_rpt = true;
+       } else {
+-         src = ctx->compiler->info->props.has_scalar_alu ?
++         src = ir3_use_salu(ctx) ?
+             ir3_get_src_maybe_shared(ctx, &intr->src[0]) :
+             ir3_get_src(ctx, &intr->src[0]);
+          for (int i = 0; i < dest_components; i++) {
+@@ -2850,7 +2927,7 @@
+              * registers, manually make it shared. Optimizations can undo this if
+              * the user can't use shared regs.
+              */
+-            if (ctx->compiler->info->props.has_scalar_alu && !intr->def.divergent)
++            if (ir3_use_salu(ctx) && !intr->def.divergent)
+                dst[i]->dsts[0]->flags |= IR3_REG_SHARED;
+          }
+       }
+@@ -3452,7 +3529,7 @@
+ 
+       struct ir3_instruction *src =
+          ir3_create_collect(b, ir3_get_src_shared(ctx, &intr->src[0],
+-                                                  ctx->compiler->info->props.has_scalar_alu),
++                                                  ir3_use_salu(ctx)),
+                             components);
+       ir3_store_const(ctx->so, b, src, dst);
+       break;
+@@ -4291,7 +4368,7 @@
+       phi->phi.nphi = nphi;
+       phi->phi.comp = i;
+ 
+-      if (ctx->compiler->info->props.has_scalar_alu && !nphi->def.divergent)
++      if (ir3_use_salu(ctx) && !nphi->def.divergent)
+          phi->dsts[0]->flags |= IR3_REG_SHARED;
+ 
+       dst[i] = phi;
+@@ -4792,6 +4869,13 @@
+        * be ok.
+        */
+       ir3_SHPS(&ctx->build);
++      ctx->block->divergent_condition = nir_src_is_divergent(&nif->condition);
++      bool prev_in_preamble = ctx->in_preamble;
++      ctx->in_preamble = ir3_cf_list_early_preamble_ok(&nif->then_list);
++      emit_cf_list(ctx, &nif->then_list);
++      ctx->in_preamble = prev_in_preamble;
++      emit_cf_list(ctx, &nif->else_list);
++      return;
+    } else {
+       emit_conditional_branch(ctx, nif);
+    }
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_context.h /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_context.h
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_context.h	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_context.h	2026-12-30 14:03:57.582829167 +0800
+@@ -52,6 +52,7 @@
+    struct ir3_block *in_block; /* block created for shader inputs */
+ 
+    nir_function_impl *impl;
++   bool in_preamble;
+ 
+    /* For fragment shaders, varyings are not actual shader inputs,
+     * instead the hw passes a ij coord which is used with
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_legalize.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_legalize.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_legalize.c	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_legalize.c	2026-12-30 14:03:57.590050959 +0800
+@@ -1190,6 +1190,18 @@
+             continue;
+          struct ir3_block *tblock = jumps[i]->cat0.target;
+          if (&tblock->node == block->node.next) {
++            /* Move the jump's (ss)/(sy) to the other branch, or to a nop if
++             * there is none.
++             */
++            unsigned sync = jumps[i]->flags & (IR3_INSTR_SS | IR3_INSTR_SY);
++            struct ir3_instruction *other = jumps[1 - i];
++            if (other) {
++               other->flags |= sync;
++            } else if (sync) {
++               struct ir3_builder build =
++                  ir3_builder_at(ir3_before_instr(jumps[i]));
++               ir3_NOP(&build)->flags |= sync;
++            }
+             list_delinit(&jumps[i]->node);
+             progress = true;
+             break;
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir.c	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.c	2026-12-30 14:03:57.606951969 +0800
+@@ -286,6 +286,960 @@
+       this_progress;                                                           \
+    })
+ 
++
++static bool
++icache_loop_estimate_cost(struct exec_list *cf_list, unsigned *cost, bool *has_indirect)
++{
++   foreach_list_typed (nir_cf_node, node, node, cf_list) {
++      switch (node->type) {
++      case nir_cf_node_block: {
++         nir_block *blk = nir_cf_node_as_block(node);
++         nir_foreach_instr (instr, blk) {
++            switch (instr->type) {
++            case nir_instr_type_deref: {
++               nir_deref_instr *d = nir_instr_as_deref(instr);
++               if (d->deref_type == nir_deref_type_array &&
++                   !nir_src_is_const(d->arr.index)) {
++                  *has_indirect = true;
++               }
++               break;
++            }
++            case nir_instr_type_alu: {
++               nir_alu_instr *alu = nir_instr_as_alu(instr);
++               unsigned c = alu->def.num_components;
++               switch (alu->op) {
++               case nir_op_fsin:
++               case nir_op_fcos:
++               case nir_op_frcp:
++               case nir_op_frsq:
++               case nir_op_fsqrt:
++               case nir_op_flog2:
++               case nir_op_fexp2:
++               case nir_op_fpow:
++               case nir_op_fdiv:
++               case nir_op_idiv:
++               case nir_op_udiv:
++               case nir_op_imod:
++               case nir_op_umod:
++               case nir_op_irem:
++                  *cost += 4u * c;
++                  break;
++               case nir_op_mov:
++               case nir_op_vec2:
++               case nir_op_vec3:
++               case nir_op_vec4:
++                  break;
++               default:
++                  *cost += c;
++                  break;
++               }
++               break;
++            }
++            case nir_instr_type_tex: {
++               nir_tex_instr *tex = nir_instr_as_tex(instr);
++               for (unsigned i = 0; i < tex->num_srcs; i++) {
++                  if ((tex->src[i].src_type == nir_tex_src_texture_offset ||
++                       tex->src[i].src_type == nir_tex_src_sampler_offset ||
++                       tex->src[i].src_type == nir_tex_src_texture_handle ||
++                       tex->src[i].src_type == nir_tex_src_sampler_handle) &&
++                      !nir_src_is_const(tex->src[i].src)) {
++                     *has_indirect = true;
++                  }
++               }
++               *cost += 4u;
++               break;
++            }
++            case nir_instr_type_intrinsic: {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               switch (intr->intrinsic) {
++               case nir_intrinsic_load_ubo:
++               case nir_intrinsic_load_ssbo:
++               case nir_intrinsic_load_shared:
++               case nir_intrinsic_load_global:
++               case nir_intrinsic_load_global_constant:
++               case nir_intrinsic_load_scratch:
++                  if (intr->num_components >= 1)
++                     *cost += 2u;
++                  break;
++               case nir_intrinsic_store_ssbo:
++               case nir_intrinsic_store_shared:
++               case nir_intrinsic_store_global:
++               case nir_intrinsic_store_scratch:
++                  *cost += 2u;
++                  break;
++               case nir_intrinsic_load_deref:
++               case nir_intrinsic_store_deref:
++                  *cost += 1u;
++                  break;
++               default:
++                  break;
++               }
++               break;
++            }
++            default:
++               break;
++            }
++         }
++         break;
++      }
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (!icache_loop_estimate_cost(&nif->then_list, cost, has_indirect) ||
++             !icache_loop_estimate_cost(&nif->else_list, cost, has_indirect))
++            return false;
++         break;
++      }
++      case nir_cf_node_loop:
++         /* Don't suppress outer loops containing inner loops; let inner loops decide. */
++         return false;
++      default:
++         break;
++      }
++   }
++   return true;
++}
++
++static bool
++icache_cap_cf_list(struct exec_list *cf_list, unsigned cap, unsigned min_trip)
++{
++   bool progress = false;
++   foreach_list_typed (nir_cf_node, node, node, cf_list) {
++      if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         progress |= icache_cap_cf_list(&nif->then_list, cap, min_trip);
++         progress |= icache_cap_cf_list(&nif->else_list, cap, min_trip);
++      } else if (node->type == nir_cf_node_loop) {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         progress |= icache_cap_cf_list(&loop->body, cap, min_trip);
++         if (loop->control != nir_loop_control_none || !loop->info)
++            continue;
++         if (loop->info->force_unroll)
++            continue;
++         unsigned trips = loop->info->max_trip_count;
++         if (!loop->info->exact_trip_count_known || trips < min_trip)
++            continue;
++         unsigned body_cost = 0;
++         bool has_indirect = false;
++         if (!icache_loop_estimate_cost(&loop->body, &body_cost, &has_indirect))
++            continue;
++         if (has_indirect)
++            continue;
++         if ((uint64_t)body_cost * (uint64_t)trips > (uint64_t)cap) {
++            loop->control = nir_loop_control_dont_unroll;
++            progress = true;
++         }
++      }
++   }
++   return progress;
++}
++
++bool
++ir3_nir_cap_icache_loop_unroll(nir_shader *nir)
++{
++   if (!nir)
++      return false;
++   const char *env = getenv("NM_AIR_ICACHE_UNROLL_CAP");
++   int cap_val = (env && env[0] != '\0') ? atoi(env) : 280;
++   if (cap_val < 0)
++      return false;
++   unsigned cap = (cap_val > 0) ? (unsigned)cap_val : 280u;
++   unsigned min_trip = 8u;
++
++   bool progress = false;
++   nir_foreach_function_impl (impl, nir) {
++      /* Quick scan: skip loop analysis if function has no loops at all. */
++      bool has_loop = false;
++      foreach_list_typed (nir_cf_node, n, node, &impl->body) {
++         if (n->type == nir_cf_node_loop || n->type == nir_cf_node_if) {
++            has_loop = true;
++            break;
++         }
++      }
++      if (!has_loop)
++         continue;
++      nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_all);
++      bool impl_progress = icache_cap_cf_list(&impl->body, cap, min_trip);
++      nir_progress(impl_progress, impl, nir_metadata_all);
++      progress |= impl_progress;
++   }
++   return progress;
++}
++
++/* G36a/v80: Reassociate >4 KiB compute shared-memory offsets into a single
++ * 4 KiB-aligned anchor `iadd(v, chunk)` placed right after `v` plus an in-range
++ * 12-bit immediate `base = rem` so CSE collapses all sibling tile accesses.
++ * Kill-switch: TU_SHARED_ANCHOR=0 disables for A/B testing. */
++/* G41a: Provably non-wrapping narrow-integer loop IV unmasking (default 1;
++ * kill-switch TU_OPT_MASKED_IV=0). Lets nir_loop_analyze/nir_opt_loop_unroll see
++ * constant trip counts on legalized u8/u16/s8/s16 loop counters (`iand(..., 0xff/0xffff)`
++ * or `ishr(ishl(iadd(iv, step), 16), 16)` / `ishr(iadd(ishl(iv, 16), step<<16), 16)`). */
++static bool
++ir3_opt_masked_iv_enabled(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("TU_OPT_MASKED_IV");
++      v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
++static bool
++ir3_cf_list_has_loop_continue(struct exec_list *cf_list)
++{
++   foreach_list_typed (nir_cf_node, cf_node, node, cf_list) {
++      switch (cf_node->type) {
++      case nir_cf_node_block: {
++         nir_block *blk = nir_cf_node_as_block(cf_node);
++         nir_instr *last = nir_block_last_instr(blk);
++         if (last && last->type == nir_instr_type_jump &&
++             nir_instr_as_jump(last)->type == nir_jump_continue)
++            return true;
++         break;
++      }
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(cf_node);
++         if (ir3_cf_list_has_loop_continue(&nif->then_list) ||
++             ir3_cf_list_has_loop_continue(&nif->else_list))
++            return true;
++         break;
++      }
++      case nir_cf_node_loop:
++         /* Nested loop continues target the nested loop, not this outer loop. */
++         break;
++      default:
++         break;
++      }
++   }
++   return false;
++}
++
++static bool
++ir3_cf_list_is_empty_block(struct exec_list *cf_list)
++{
++   if (exec_list_is_empty(cf_list) ||
++       exec_list_get_head(cf_list) != exec_list_get_tail(cf_list))
++      return false;
++   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(cf_list), node);
++   return node->type == nir_cf_node_block &&
++          exec_list_is_empty(&nir_cf_node_as_block(node)->instr_list);
++}
++
++static bool
++ir3_cf_list_is_single_break_block(struct exec_list *cf_list)
++{
++   if (exec_list_is_empty(cf_list) ||
++       exec_list_get_head(cf_list) != exec_list_get_tail(cf_list))
++      return false;
++   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(cf_list), node);
++   if (node->type != nir_cf_node_block)
++      return false;
++   nir_block *blk = nir_cf_node_as_block(node);
++   nir_instr *last = nir_block_last_instr(blk);
++   return last && last->type == nir_instr_type_jump &&
++          nir_instr_as_jump(last)->type == nir_jump_break;
++}
++
++static bool
++ir3_alu_scalar_iadd_const(nir_def *def, nir_def *expected_lhs, uint32_t *out_imm)
++{
++   if (!def || def->num_components != 1 || def->bit_size != 32)
++      return false;
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_iadd)
++      return false;
++   for (unsigned i = 0; i < 2; i++) {
++      if (alu->src[i].src.ssa == expected_lhs &&
++          nir_src_is_const(alu->src[1 - i].src)) {
++         *out_imm = nir_src_as_uint(alu->src[1 - i].src);
++         return true;
++      }
++   }
++   return false;
++}
++
++/* Normalize a loop-exit `if (cond)` break guard comparing `target` against a 32-bit
++ * constant into "breaks when `target OP limit`". Returns false if not a simple compare. */
++static bool
++ir3_match_break_cmp(nir_if *nif, nir_def *target, nir_op *out_op, uint32_t *out_lim)
++{
++   bool breaks_on_true;
++   if (ir3_cf_list_is_single_break_block(&nif->then_list) &&
++       ir3_cf_list_is_empty_block(&nif->else_list)) {
++      breaks_on_true = true;
++   } else if (ir3_cf_list_is_single_break_block(&nif->else_list) &&
++              ir3_cf_list_is_empty_block(&nif->then_list)) {
++      breaks_on_true = false;
++   } else {
++      return false;
++   }
++
++   nir_def *cond = nif->condition.ssa;
++   if (!cond || cond->num_components != 1 || cond->bit_size != 1)
++      return false;
++   nir_instr *cinstr = nir_def_instr(cond);
++   if (cinstr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *calu = nir_instr_as_alu(cinstr);
++   if (calu->op == nir_op_inot) {
++      breaks_on_true = !breaks_on_true;
++      cond = calu->src[0].src.ssa;
++      if (!cond || cond->num_components != 1 || cond->bit_size != 1)
++         return false;
++      cinstr = nir_def_instr(cond);
++      if (cinstr->type != nir_instr_type_alu)
++         return false;
++      calu = nir_instr_as_alu(cinstr);
++   }
++
++   nir_op op = calu->op;
++   switch (op) {
++   case nir_op_uge:
++   case nir_op_ult:
++   case nir_op_ige:
++   case nir_op_ilt:
++   case nir_op_ieq:
++   case nir_op_ine:
++      break;
++   default:
++      return false;
++   }
++
++   bool target_on_lhs;
++   uint32_t lim;
++   if (calu->src[0].src.ssa == target && nir_src_is_const(calu->src[1].src)) {
++      target_on_lhs = true;
++      lim = nir_src_as_uint(calu->src[1].src);
++   } else if (calu->src[1].src.ssa == target && nir_src_is_const(calu->src[0].src)) {
++      target_on_lhs = false;
++      lim = nir_src_as_uint(calu->src[0].src);
++   } else {
++      return false;
++   }
++
++   /* Convert `lim OP target` to `target OP' lim` where possible using +/-1-free ops.
++    * Note: NIR only has ult, uge, ilt, ige, ieq, ine (no ugt/ule/igt/ile). */
++   if (!target_on_lhs) {
++      /* lim ult target  <=> target > lim  <=> target >= lim + 1 (if lim < UINT32_MAX) */
++      /* lim uge target  <=> target <= lim <=> target <  lim + 1 (if lim < UINT32_MAX) */
++      if (op == nir_op_ult) {
++         if (lim == UINT32_MAX) return false;
++         op = nir_op_uge;
++         lim = lim + 1u;
++      } else if (op == nir_op_uge) {
++         if (lim == UINT32_MAX) return false;
++         op = nir_op_ult;
++         lim = lim + 1u;
++      } else if (op == nir_op_ilt) {
++         if ((int32_t)lim == INT32_MAX) return false;
++         op = nir_op_ige;
++         lim = (uint32_t)((int32_t)lim + 1);
++      } else if (op == nir_op_ige) {
++         if ((int32_t)lim == INT32_MAX) return false;
++         op = nir_op_ilt;
++         lim = (uint32_t)((int32_t)lim + 1);
++      }
++   }
++
++   if (!breaks_on_true) {
++      switch (op) {
++      case nir_op_ult: op = nir_op_uge; break;
++      case nir_op_uge: op = nir_op_ult; break;
++      case nir_op_ilt: op = nir_op_ige; break;
++      case nir_op_ige: op = nir_op_ilt; break;
++      case nir_op_ieq: op = nir_op_ine; break;
++      case nir_op_ine: op = nir_op_ieq; break;
++      default: return false;
++      }
++   }
++
++   *out_op = op;
++   *out_lim = lim;
++   return true;
++}
++
++static bool
++ir3_opt_masked_iv_loop(nir_loop *loop, nir_builder *b)
++{
++   if (ir3_cf_list_has_loop_continue(&loop->body))
++      return false;
++
++   nir_block *header = nir_loop_first_block(loop);
++   nir_block *latch = nir_loop_last_block(loop);
++   bool progress = false;
++
++   nir_foreach_phi_safe (phi, header) {
++      if (phi->def.num_components != 1 || phi->def.bit_size != 32)
++         continue;
++
++      unsigned nsrc = 0;
++      bool has_init = false, has_latch = false;
++      uint32_t init_u32 = 0;
++      nir_def *latch_def = NULL;
++
++      nir_foreach_phi_src (psrc, phi) {
++         nsrc++;
++         if (psrc->pred == latch) {
++            has_latch = true;
++            latch_def = psrc->src.ssa;
++         } else if (nir_src_is_const(psrc->src)) {
++            has_init = true;
++            init_u32 = nir_src_as_uint(psrc->src);
++         }
++      }
++      if (nsrc != 2 || !has_init || !has_latch || !latch_def ||
++          latch_def->num_components != 1 || latch_def->bit_size != 32)
++         continue;
++
++      nir_instr *linstr = nir_def_instr(latch_def);
++      if (linstr->type != nir_instr_type_alu)
++         continue;
++      nir_alu_instr *lalu = nir_instr_as_alu(linstr);
++
++      /* Pattern 1: Unsigned narrow mask `iand(iadd(phi, step), mask)` */
++      if (lalu->op == nir_op_iand) {
++         nir_def *add_def = NULL;
++         uint32_t mask = 0;
++         for (unsigned i = 0; i < 2; i++) {
++            if (nir_src_is_const(lalu->src[1 - i].src)) {
++               add_def = lalu->src[i].src.ssa;
++               mask = nir_src_as_uint(lalu->src[1 - i].src);
++               break;
++            }
++         }
++         uint32_t step = 0;
++         if (!add_def || mask == 0 || mask == UINT32_MAX ||
++             ((mask & (mask + 1u)) != 0) || init_u32 > mask ||
++             !ir3_alu_scalar_iadd_const(add_def, &phi->def, &step) ||
++             step == 0 || step > mask)
++            continue;
++
++         bool safe = false;
++         foreach_list_typed (nir_cf_node, cf_node, node, &loop->body) {
++            if (cf_node->type != nir_cf_node_if)
++               continue;
++            nir_op bop;
++            uint32_t lim;
++            if (!ir3_match_break_cmp(nir_cf_node_as_if(cf_node), latch_def, &bop, &lim))
++               continue;
++            if (bop == nir_op_uge && init_u32 < lim &&
++                (uint64_t)(lim - 1u) + (uint64_t)step <= (uint64_t)mask) {
++               safe = true;
++               break;
++            }
++            if (bop == nir_op_ieq && init_u32 < lim && lim <= mask &&
++                ((lim - init_u32) % step) == 0) {
++               safe = true;
++               break;
++            }
++         }
++         if (safe) {
++            nir_def_rewrite_uses(latch_def, add_def);
++            progress = true;
++         }
++         continue;
++      }
++
++      /* Pattern 2: Signed narrow sext `ishr(ishl(iadd(phi, step), S), S)` or
++       * `ishr(iadd(ishl(phi, S), step << S), S)` for S in {16, 24}. */
++      if (lalu->op == nir_op_ishr && nir_src_is_const(lalu->src[1].src)) {
++         uint32_t shift = nir_src_as_uint(lalu->src[1].src);
++         if (shift != 16 && shift != 24)
++            continue;
++         nir_def *inner = lalu->src[0].src.ssa;
++         if (!inner || inner->num_components != 1 || inner->bit_size != 32)
++            continue;
++         nir_instr *iinstr = nir_def_instr(inner);
++         if (iinstr->type != nir_instr_type_alu)
++            continue;
++         nir_alu_instr *ialu = nir_instr_as_alu(iinstr);
++
++         nir_def *existing_add = NULL;
++         int32_t step_i32 = 0;
++
++         if (ialu->op == nir_op_ishl && nir_src_is_const(ialu->src[1].src) &&
++             nir_src_as_uint(ialu->src[1].src) == shift) {
++            uint32_t step_u = 0;
++            if (ir3_alu_scalar_iadd_const(ialu->src[0].src.ssa, &phi->def, &step_u)) {
++               existing_add = ialu->src[0].src.ssa;
++               step_i32 = (int32_t)step_u;
++            }
++         } else if (ialu->op == nir_op_iadd) {
++            for (unsigned i = 0; i < 2; i++) {
++               nir_def *shl_def = ialu->src[i].src.ssa;
++               if (!nir_src_is_const(ialu->src[1 - i].src) || !shl_def)
++                  continue;
++               nir_instr *si = nir_def_instr(shl_def);
++               if (si->type != nir_instr_type_alu)
++                  continue;
++               nir_alu_instr *salu = nir_instr_as_alu(si);
++               if (salu->op == nir_op_ishl && salu->src[0].src.ssa == &phi->def &&
++                   nir_src_is_const(salu->src[1].src) &&
++                   nir_src_as_uint(salu->src[1].src) == shift) {
++                  uint32_t c_shifted = nir_src_as_uint(ialu->src[1 - i].src);
++                  if ((c_shifted & ((1u << shift) - 1u)) == 0) {
++                     step_i32 = ((int32_t)c_shifted) >> shift;
++                  }
++               }
++            }
++         }
++
++         int64_t min_s = -(1LL << (31 - shift));
++         int64_t max_s = (1LL << (31 - shift)) - 1;
++         int64_t init_i = (int64_t)(int32_t)init_u32;
++         if (step_i32 <= 0 || step_i32 > max_s || init_i < min_s || init_i > max_s)
++            continue;
++
++         bool safe = false;
++         foreach_list_typed (nir_cf_node, cf_node, node, &loop->body) {
++            if (cf_node->type != nir_cf_node_if)
++               continue;
++            nir_op bop;
++            uint32_t lim_u;
++            if (!ir3_match_break_cmp(nir_cf_node_as_if(cf_node), latch_def, &bop, &lim_u))
++               continue;
++            int64_t lim_i = (int64_t)(int32_t)lim_u;
++            if (bop == nir_op_ige && init_i < lim_i &&
++                (lim_i - 1) + (int64_t)step_i32 <= max_s) {
++               safe = true;
++               break;
++            }
++            if (bop == nir_op_ieq && init_i < lim_i && lim_i <= max_s &&
++                ((lim_i - init_i) % (int64_t)step_i32) == 0) {
++               safe = true;
++               break;
++            }
++         }
++         if (safe) {
++            if (existing_add) {
++               nir_def_rewrite_uses(latch_def, existing_add);
++            } else {
++               b->cursor = nir_before_instr(linstr);
++               nir_def *new_add = nir_iadd_imm(b, &phi->def, (uint32_t)step_i32);
++               nir_def_rewrite_uses(latch_def, new_add);
++            }
++            progress = true;
++         }
++      }
++   }
++   return progress;
++}
++
++static bool
++ir3_opt_masked_iv_cf_list(struct exec_list *cf_list, nir_builder *b)
++{
++   bool progress = false;
++   foreach_list_typed (nir_cf_node, cf_node, node, cf_list) {
++      switch (cf_node->type) {
++      case nir_cf_node_loop: {
++         nir_loop *loop = nir_cf_node_as_loop(cf_node);
++         progress |= ir3_opt_masked_iv_cf_list(&loop->body, b);
++         progress |= ir3_opt_masked_iv_loop(loop, b);
++         break;
++      }
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(cf_node);
++         progress |= ir3_opt_masked_iv_cf_list(&nif->then_list, b);
++         progress |= ir3_opt_masked_iv_cf_list(&nif->else_list, b);
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return progress;
++}
++
++static bool
++ir3_nir_opt_masked_iv(nir_shader *s)
++{
++   bool progress = false;
++   nir_foreach_function_impl (impl, s) {
++      nir_builder b = nir_builder_create(impl);
++      if (ir3_opt_masked_iv_cf_list(&impl->body, &b)) {
++         nir_progress(true, impl, nir_metadata_control_flow);
++         progress = true;
++      }
++   }
++   return progress;
++}
++
++/* G39b: Reuse quotient across paired 32-bit scalar `(idiv, irem)`, `(udiv, umod)`,
++ * and signed-magnitude `(idiv(a, b), umod(|a|, |b|))` emitted by frontends that
++ * avoid Vulkan `OpSRem` (e.g. metal2vulkan `signed_remainder`) before `nir_lower_idiv`.
++ *   - Direct: `rem = a - q * b`
++ *   - Signed-magnitude: `umod(|a|, |b|) = |a| - iabs(q) * |b|` (bit-exact for all
++ *     32-bit signed `(a, b)` with `b != 0`, including `INT32_MIN`).
++ * Kill-switch: TU_OPT_DIV_REM=0. */
++static bool
++ir3_opt_div_rem_enabled(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("TU_OPT_DIV_REM");
++      v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
++static bool
++ir3_alu_src_eq(const nir_alu_src *a, const nir_alu_src *b)
++{
++   return a->src.ssa == b->src.ssa && a->swizzle[0] == b->swizzle[0];
++}
++
++static bool
++ir3_div_rem_same_operands(const nir_alu_instr *a, const nir_alu_instr *b)
++{
++   return ir3_alu_src_eq(&a->src[0], &b->src[0]) &&
++          ir3_alu_src_eq(&a->src[1], &b->src[1]);
++}
++
++static bool
++ir3_is_const_i32(const nir_alu_src *s, int32_t want)
++{
++   if (!nir_src_is_const(s->src))
++      return false;
++   return nir_src_comp_as_int(s->src, s->swizzle[0]) == want;
++}
++
++static bool
++ir3_is_ineg_of(const nir_alu_src *neg_src, const nir_alu_src *x)
++{
++   nir_instr *inst = nir_def_instr(neg_src->src.ssa);
++   if (inst->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(inst);
++   if (alu->op == nir_op_ineg) {
++      nir_alu_src inner = alu->src[0];
++      inner.swizzle[0] = alu->src[0].swizzle[neg_src->swizzle[0]];
++      return ir3_alu_src_eq(&inner, x);
++   }
++   if (alu->op == nir_op_isub) {
++      nir_alu_src s0 = alu->src[0];
++      nir_alu_src s1 = alu->src[1];
++      s0.swizzle[0] = alu->src[0].swizzle[neg_src->swizzle[0]];
++      s1.swizzle[0] = alu->src[1].swizzle[neg_src->swizzle[0]];
++      return ir3_is_const_i32(&s0, 0) && ir3_alu_src_eq(&s1, x);
++   }
++   return false;
++}
++
++/* Recognize `iabs(x)` or `bcsel(x < 0, -x, x)` / `bcsel(0 >= x, -x, x)` /
++ * `bcsel(x >= 0, x, -x)` / `bcsel(0 < x, x, -x)` for 32-bit scalar `x`. */
++static bool
++ir3_unwrap_iabs(const nir_alu_src *src, nir_alu_src *out_x)
++{
++   nir_instr *inst = nir_def_instr(src->src.ssa);
++   if (inst->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(inst);
++   uint8_t lane = src->swizzle[0];
++
++   if (alu->op == nir_op_iabs) {
++      *out_x = alu->src[0];
++      out_x->swizzle[0] = alu->src[0].swizzle[lane];
++      return true;
++   }
++
++   if (alu->op != nir_op_bcsel)
++      return false;
++
++   nir_alu_src cond_src = alu->src[0];
++   cond_src.swizzle[0] = alu->src[0].swizzle[lane];
++   nir_instr *cinst = nir_def_instr(cond_src.src.ssa);
++   if (cinst->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *calu = nir_instr_as_alu(cinst);
++   if (calu->src[0].src.ssa->bit_size != 32 || calu->src[1].src.ssa->bit_size != 32)
++      return false;
++   uint8_t clane = cond_src.swizzle[0];
++
++   nir_alu_src t_src = alu->src[1];
++   t_src.swizzle[0] = alu->src[1].swizzle[lane];
++   nir_alu_src f_src = alu->src[2];
++   f_src.swizzle[0] = alu->src[2].swizzle[lane];
++
++   nir_alu_src c0 = calu->src[0];
++   c0.swizzle[0] = calu->src[0].swizzle[clane];
++   nir_alu_src c1 = calu->src[1];
++   c1.swizzle[0] = calu->src[1].swizzle[clane];
++
++   bool neg_on_true = false;
++   nir_alu_src cand = { 0 };
++
++   if (calu->op == nir_op_ilt && ir3_is_const_i32(&c1, 0)) {
++      /* x < 0 ? -x : x */
++      neg_on_true = true;
++      cand = c0;
++   } else if (calu->op == nir_op_ige && ir3_is_const_i32(&c0, 0)) {
++      /* 0 >= x ? -x : x */
++      neg_on_true = true;
++      cand = c1;
++   } else if (calu->op == nir_op_ige && ir3_is_const_i32(&c1, 0)) {
++      /* x >= 0 ? x : -x */
++      neg_on_true = false;
++      cand = c0;
++   } else if (calu->op == nir_op_ilt && ir3_is_const_i32(&c0, 0)) {
++      /* 0 < x ? x : -x */
++      neg_on_true = false;
++      cand = c1;
++   } else {
++      return false;
++   }
++
++   if (neg_on_true) {
++      if (ir3_alu_src_eq(&f_src, &cand) && ir3_is_ineg_of(&t_src, &cand)) {
++         *out_x = cand;
++         return true;
++      }
++   } else {
++      if (ir3_alu_src_eq(&t_src, &cand) && ir3_is_ineg_of(&f_src, &cand)) {
++         *out_x = cand;
++         return true;
++      }
++   }
++
++   return false;
++}
++
++static bool
++ir3_nir_opt_div_rem_pair(nir_shader *s)
++{
++   if (!ir3_opt_div_rem_enabled())
++      return false;
++
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, s) {
++      nir_metadata_require(impl, nir_metadata_dominance);
++
++      enum { MAX_DIV_TRACK = 256 };
++      struct {
++         nir_alu_instr *alu;
++         nir_block *blk;
++         uint32_t order;
++      } divs[MAX_DIV_TRACK];
++      unsigned ndivs = 0;
++
++      nir_foreach_block(block, impl) {
++         uint32_t ord = 0;
++         nir_foreach_instr(instr, block) {
++            ord++;
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if ((alu->op != nir_op_idiv && alu->op != nir_op_udiv) ||
++                alu->def.bit_size != 32 || alu->def.num_components != 1 ||
++                nir_src_is_const(alu->src[1].src))
++               continue;
++            if (ndivs < MAX_DIV_TRACK) {
++               divs[ndivs].alu = alu;
++               divs[ndivs].blk = block;
++               divs[ndivs].order = ord;
++               ndivs++;
++            }
++         }
++      }
++
++      if (ndivs == 0)
++         continue;
++
++      bool fn_progress = false;
++
++      nir_foreach_block(block, impl) {
++         uint32_t ord = 0;
++         nir_foreach_instr_safe(instr, block) {
++            ord++;
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *rem = nir_instr_as_alu(instr);
++            if ((rem->op != nir_op_irem && rem->op != nir_op_umod) ||
++                rem->def.bit_size != 32 || rem->def.num_components != 1 ||
++                nir_src_is_const(rem->src[1].src))
++               continue;
++
++            nir_op want_div = (rem->op == nir_op_irem) ? nir_op_idiv : nir_op_udiv;
++            int dom_idx = -1;
++            int later_idx = -1;
++            bool signed_mag_pair = false;
++
++            /* 1) Direct match: (idiv, irem) or (udiv, umod) with identical operands */
++            for (unsigned i = 0; i < ndivs; i++) {
++               if (divs[i].alu->op != want_div)
++                  continue;
++               if (!ir3_div_rem_same_operands(divs[i].alu, rem))
++                  continue;
++               if ((divs[i].blk != block && nir_block_dominates(divs[i].blk, block)) ||
++                   (divs[i].blk == block && divs[i].order < ord)) {
++                  dom_idx = (int)i;
++                  break;
++               }
++               if (divs[i].blk == block && divs[i].order > ord && later_idx < 0) {
++                  later_idx = (int)i;
++               }
++            }
++
++            /* 2) Signed-magnitude match: umod(|a|, |b|) paired with idiv(a, b) */
++            nir_alu_src orig_a = { 0 }, orig_b = { 0 };
++            if (dom_idx < 0 && later_idx < 0 && rem->op == nir_op_umod &&
++                ir3_unwrap_iabs(&rem->src[0], &orig_a) &&
++                ir3_unwrap_iabs(&rem->src[1], &orig_b)) {
++               for (unsigned i = 0; i < ndivs; i++) {
++                  if (divs[i].alu->op != nir_op_idiv)
++                     continue;
++                  if (!ir3_alu_src_eq(&divs[i].alu->src[0], &orig_a) ||
++                      !ir3_alu_src_eq(&divs[i].alu->src[1], &orig_b))
++                     continue;
++                  if ((divs[i].blk != block && nir_block_dominates(divs[i].blk, block)) ||
++                      (divs[i].blk == block && divs[i].order < ord)) {
++                     dom_idx = (int)i;
++                     signed_mag_pair = true;
++                     break;
++                  }
++                  if (divs[i].blk == block && divs[i].order > ord && later_idx < 0) {
++                     later_idx = (int)i;
++                     signed_mag_pair = true;
++                  }
++               }
++            }
++
++            if (dom_idx >= 0) {
++               nir_builder b = nir_builder_at(nir_before_instr(&rem->instr));
++               nir_def *ra = nir_ssa_for_alu_src(&b, rem, 0);
++               nir_def *rd = nir_ssa_for_alu_src(&b, rem, 1);
++               nir_def *q = &divs[dom_idx].alu->def;
++               if (signed_mag_pair)
++                  q = nir_iabs(&b, q);
++               nir_def *new_rem = nir_isub(&b, ra, nir_imul(&b, q, rd));
++               nir_def_rewrite_uses(&rem->def, new_rem);
++               nir_instr_remove(&rem->instr);
++               fn_progress = true;
++            } else if (later_idx >= 0) {
++               nir_builder b = nir_builder_at(nir_before_instr(&rem->instr));
++               nir_def *ra = nir_ssa_for_alu_src(&b, rem, 0);
++               nir_def *rd = nir_ssa_for_alu_src(&b, rem, 1);
++               nir_def *q;
++               if (signed_mag_pair) {
++                  nir_def *a = nir_channel(&b, orig_a.src.ssa, orig_a.swizzle[0]);
++                  nir_def *d = nir_channel(&b, orig_b.src.ssa, orig_b.swizzle[0]);
++                  q = nir_idiv(&b, a, d);
++               } else {
++                  q = (want_div == nir_op_idiv)
++                         ? nir_idiv(&b, ra, rd)
++                         : nir_udiv(&b, ra, rd);
++               }
++               nir_def *q_for_rem = signed_mag_pair ? nir_iabs(&b, q) : q;
++               nir_def *new_rem = nir_isub(&b, ra, nir_imul(&b, q_for_rem, rd));
++               nir_def_rewrite_uses(&rem->def, new_rem);
++               nir_def_rewrite_uses(&divs[later_idx].alu->def, q);
++               divs[later_idx].alu = nir_instr_as_alu(nir_def_instr(q));
++               divs[later_idx].order = ord;
++               nir_instr_remove(&rem->instr);
++               fn_progress = true;
++            }
++         }
++      }
++
++      if (fn_progress) {
++         nir_progress(true, impl, nir_metadata_control_flow);
++         progress = true;
++      }
++   }
++
++   return progress;
++}
++
++static bool
++ir3_shared_anchor_enabled(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("TU_SHARED_ANCHOR");
++      v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
++static bool
++ir3_nir_reassociate_shared_offset_instr(nir_builder *b, nir_instr *instr,
++                                        void *cb_data)
++{
++   (void)cb_data;
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   unsigned addr_idx;
++   if (intr->intrinsic == nir_intrinsic_load_shared) {
++      addr_idx = 0;
++   } else if (intr->intrinsic == nir_intrinsic_store_shared) {
++      addr_idx = 1;
++   } else {
++      return false;
++   }
++
++   nir_def *addr = intr->src[addr_idx].ssa;
++   if (addr->bit_size != 32 || addr->num_components != 1)
++      return false;
++
++   nir_scalar s_addr = nir_scalar_resolved(addr, 0);
++   if (!nir_scalar_is_alu(s_addr) || nir_scalar_alu_op(s_addr) != nir_op_iadd)
++      return false;
++
++   nir_scalar s0 = nir_scalar_chase_alu_src(s_addr, 0);
++   nir_scalar s1 = nir_scalar_chase_alu_src(s_addr, 1);
++   nir_scalar v_sc;
++   uint32_t c;
++   if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1)) {
++      c = (uint32_t)nir_scalar_as_uint(s0);
++      v_sc = s1;
++   } else if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0)) {
++      c = (uint32_t)nir_scalar_as_uint(s1);
++      v_sc = s0;
++   } else {
++      return false;
++   }
++
++   uint32_t base = (uint32_t)nir_intrinsic_base(intr);
++   if (c >= 0x100000u || base >= 0x100000u)
++      return false;
++
++   uint32_t total = base + c;
++   if (total <= 0xfffu || total >= 0x100000u)
++      return false;
++
++   uint32_t chunk = total & ~0xfffu;
++   uint32_t rem = total & 0xfffu;
++   if (c == chunk && base == rem)
++      return false;
++
++   b->cursor = nir_after_def(v_sc.def);
++   nir_def *v_scalar = nir_channel(b, v_sc.def, v_sc.comp);
++   nir_def *anchor = nir_iadd_imm(b, v_scalar, chunk);
++   nir_src_rewrite(&intr->src[addr_idx], anchor);
++   nir_intrinsic_set_base(intr, (int)rem);
++   return true;
++}
++
++static bool
++ir3_nir_reassociate_shared_offsets(nir_shader *s)
++{
++   if (!ir3_shared_anchor_enabled())
++      return false;
++   return nir_shader_instructions_pass(s, ir3_nir_reassociate_shared_offset_instr,
++                                       nir_metadata_control_flow, NULL);
++}
++
+ bool
+ ir3_optimize_loop(struct ir3_compiler *compiler,
+                   struct ir3_optimize_options *options, nir_shader *s)
+@@ -354,6 +1308,11 @@
+       /* Remove unused components from IO loads. */
+       progress |= OPT(s, nir_opt_shrink_vectors, true);
+ 
++      if (mesa_shader_stage_is_compute(s->info.stage) &&
++          s->info.shared_size > ((1u << 12) - 1u)) {
++         progress |= OPT(s, ir3_nir_reassociate_shared_offsets);
++      }
++
+       const nir_opt_offsets_options offset_options = {
+          /* How large an offset we can encode in the instr's immediate field.
+           */
+@@ -391,6 +1350,14 @@
+          OPT(s, nir_opt_dce);
+       }
+       progress |= OPT(s, nir_opt_if, nir_opt_if_optimize_phi_true_false);
++      if (ir3_opt_masked_iv_enabled()) {
++         if (OPT(s, ir3_nir_opt_masked_iv)) {
++            progress |= true;
++            OPT(s, nir_opt_copy_prop);
++            OPT(s, nir_opt_dce);
++         }
++      }
++      OPT(s, ir3_nir_cap_icache_loop_unroll);
+       progress |= OPT(s, nir_opt_loop_unroll);
+       progress |= OPT(s, nir_opt_remove_phis);
+       progress |= OPT(s, nir_opt_undef);
+@@ -790,8 +1757,13 @@
+     */
+    nir_lower_idiv_options idiv_options = {
+       .allow_fp16 = true,
++      .fp32_udiv_correction = true,
+    };
+    bool idiv_progress = OPT(s, nir_opt_idiv_const, 8);
++   if (OPT(s, ir3_nir_opt_div_rem_pair)) {
++      OPT(s, nir_opt_dce);
++      idiv_progress = true;
++   }
+    idiv_progress |= OPT(s, nir_lower_idiv, &idiv_options);
+ 
+    /* Do load/store vectorization after the first opt loop to give us a chance
+@@ -1053,6 +2025,7 @@
+             .lower_rotate_to_shuffle = !compiler->has_shfl,
+             .lower_rotate_clustered_to_shuffle = true,
+             .lower_inverse_ballot = true,
++            .lower_quad_vote = true,
+             .lower_reduce = true,
+             .filter = ir3_nir_lower_subgroups_filter,
+             .filter_data = compiler,
+@@ -1096,6 +2069,7 @@
+ 
+    const nir_lower_idiv_options lower_idiv_options = {
+       .allow_fp16 = true,
++      .fp32_udiv_correction = true,
+    };
+    NIR_PASS(_, s, nir_lower_idiv,
+             &lower_idiv_options); /* idiv generated by cube lowering */
+@@ -1440,6 +2414,1992 @@
+    }
+ }
+ 
++/* G29/v66: Runtime 4x loop unrolling + safe nested-guard flattening for
++ * compute inner loops on Adreno 830.
++ *
++ * Kill-switch: TU_RUNTIME_UNROLL=0 disables this pass completely.
++ * Debug trace: TU_RUNTIME_UNROLL_DEBUG=1 logs loop match/unroll decisions.
++ */
++static bool
++ir3_runtime_unroll_enabled(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("NM_RUNTIME_UNROLL");
++      if (!env || !*env) env = getenv("TU_RUNTIME_UNROLL");
++      v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
++static bool
++ir3_runtime_unroll_debug(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("TU_RUNTIME_UNROLL_DEBUG");
++      v = (env && env[0] == '1') ? 1 : 0;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
++/* G33/v77: Flatten single-block read-only SSBO (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE)
++ * guards inside compute inner loops (e.g. `if (other != gid) { pos[other]... }`) into
++ * straight-line hardware bounds-checked `isam.v` + `bcsel` BEFORE 4x runtime unrolling.
++ * Eliminates 4x `predt..prede; (rpt6)nop` serialization and lets ir3_sched overlap all
++ * 8 isam.v loads + 4 rsq SFU ops across unrolled iterations.
++ * Kill-switch: TU_FLAT_RO_SSBO=0 disables this pass for instant live A/B.
++ */
++static bool
++ir3_flat_ro_ssbo_enabled(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("TU_FLAT_RO_SSBO");
++      v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
++/* G34/v78: Straight-line 3x unroll fast-path inside runtime-unroll else branch when
++ * exact trip count == 3 (e.g. 3x3 depthwise/spatial convolution, 3-channel RGB loops).
++ * Eliminates 3x serial (sy) memory stalls & constant-folds 0/1/2 * stride scalar imuls.
++ * Kill-switch: TU_RU_TRIP3=0 disables this fast-path for instant live A/B.
++ */
++static bool
++ir3_ru_trip3_enabled(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("TU_RU_TRIP3");
++      v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
++static bool
++ir3_ru_def_outside_loop(const nir_def *def, const nir_loop *loop)
++{
++   nir_cf_node *n = &nir_def_instr(def)->block->cf_node;
++   while (n) {
++      if (n == &loop->cf_node)
++         return false;
++      n = n->parent;
++   }
++   return true;
++}
++
++static bool
++ir3_ru_is_const_zero(const nir_def *def)
++{
++   if (nir_def_instr(def)->type != nir_instr_type_load_const)
++      return false;
++   const nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
++   for (unsigned c = 0; c < lc->def.num_components; c++) {
++      if (lc->value[c].u64 != 0)
++         return false;
++   }
++   return true;
++}
++
++static bool
++ir3_ru_is_bounded_zero_select(const nir_def *v)
++{
++   if (nir_def_instr(v)->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *sel = nir_instr_as_alu(nir_def_instr(v));
++   if (sel->op != nir_op_bcsel)
++      return false;
++   if (!ir3_ru_is_const_zero(sel->src[2].src.ssa))
++      return false;
++   const nir_def *cond = sel->src[0].src.ssa;
++   if (nir_def_instr(cond)->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *cmp = nir_instr_as_alu(nir_def_instr(cond));
++   return cmp->op == nir_op_ult;
++}
++
++static bool
++ir3_ru_is_bounded_zero_offset(const nir_def *off)
++{
++   if (ir3_ru_is_const_zero(off))
++      return true;
++   if (!ir3_ru_is_bounded_zero_select(off))
++      return false;
++   const nir_alu_instr *sel = nir_instr_as_alu(nir_def_instr(off));
++   const nir_alu_instr *cmp = nir_instr_as_alu(nir_def_instr(sel->src[0].src.ssa));
++   return cmp->src[0].src.ssa == sel->src[1].src.ssa;
++}
++
++static bool
++ir3_ru_same_const_base(const nir_def *a, const nir_def *b)
++{
++   if (a == b)
++      return true;
++   if (nir_def_instr(a)->type != nir_instr_type_intrinsic ||
++       nir_def_instr(b)->type != nir_instr_type_intrinsic)
++      return false;
++   const nir_intrinsic_instr *ia = nir_instr_as_intrinsic(nir_def_instr(a));
++   const nir_intrinsic_instr *ib = nir_instr_as_intrinsic(nir_def_instr(b));
++   if (ia->intrinsic != nir_intrinsic_load_const_ir3 ||
++       ib->intrinsic != nir_intrinsic_load_const_ir3)
++      return false;
++   if (nir_intrinsic_base(ia) != nir_intrinsic_base(ib))
++      return false;
++   return ir3_ru_is_const_zero(ia->src[0].ssa) && ir3_ru_is_const_zero(ib->src[0].ssa);
++}
++
++/* Extract the low 32-bit invariant base from pack_64_2x32_split(iadd(base_lo, ishl(bcsel(ult, x, 0), k)), ...) */
++static const nir_def *
++ir3_ru_packed_bounded_base_lo(const nir_def *addr)
++{
++   if (nir_def_instr(addr)->type != nir_instr_type_alu)
++      return NULL;
++   const nir_alu_instr *pack = nir_instr_as_alu(nir_def_instr(addr));
++   if (pack->op != nir_op_pack_64_2x32_split)
++      return NULL;
++   const nir_def *lo = pack->src[0].src.ssa;
++   if (nir_def_instr(lo)->type != nir_instr_type_alu)
++      return NULL;
++   const nir_alu_instr *add = nir_instr_as_alu(nir_def_instr(lo));
++   if (add->op != nir_op_iadd)
++      return NULL;
++   for (unsigned s = 0; s < 2; s++) {
++      const nir_def *cand_off = add->src[s].src.ssa;
++      const nir_def *cand_base = add->src[1 - s].src.ssa;
++      if (ir3_ru_is_bounded_zero_select(cand_off))
++         return cand_base;
++      if (nir_def_instr(cand_off)->type == nir_instr_type_alu) {
++         const nir_alu_instr *sh = nir_instr_as_alu(nir_def_instr(cand_off));
++         if (sh->op == nir_op_ishl && ir3_ru_is_bounded_zero_select(sh->src[0].src.ssa))
++            return cand_base;
++      }
++   }
++   return NULL;
++}
++
++/* Unwrap i2i64 / u2u64 / ishl / imul to reach the underlying 32-bit index expression */
++static const nir_def *
++ir3_ru_unwrap_index(const nir_def *v)
++{
++   for (unsigned depth = 0; depth < 4; depth++) {
++      if (nir_def_instr(v)->type != nir_instr_type_alu)
++         break;
++      const nir_alu_instr *a = nir_instr_as_alu(nir_def_instr(v));
++      if (a->op == nir_op_i2i64 || a->op == nir_op_u2u64 ||
++          a->op == nir_op_ishl || a->op == nir_op_mov) {
++         v = a->src[0].src.ssa;
++         continue;
++      }
++      break;
++   }
++   return v;
++}
++
++/* Split addr64 = iadd(base64, off64) where base64 is outside `loop` */
++static bool
++ir3_ru_split_global_addr(const nir_def *addr, const nir_loop *loop,
++                         const nir_def **out_base, const nir_def **out_off)
++{
++   if (nir_def_instr(addr)->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *add = nir_instr_as_alu(nir_def_instr(addr));
++   if (add->op != nir_op_iadd)
++      return false;
++   const nir_def *s0 = add->src[0].src.ssa;
++   const nir_def *s1 = add->src[1].src.ssa;
++   if (ir3_ru_def_outside_loop(s0, loop)) {
++      *out_base = s0;
++      *out_off = s1;
++      return true;
++   }
++   if (ir3_ru_def_outside_loop(s1, loop)) {
++      *out_base = s1;
++      *out_off = s0;
++      return true;
++   }
++   return false;
++}
++
++static bool
++ir3_ru_base_loaded_dominating(nir_function_impl *impl, nir_block *target_blk,
++                              const nir_def *base, bool packed_lo,
++                              const nir_def *also_match_idx)
++{
++   nir_foreach_block(blk, impl) {
++      if (!nir_block_dominates(blk, target_blk))
++         continue;
++      nir_foreach_instr(instr, blk) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic == nir_intrinsic_load_global_ir3) {
++            if (!packed_lo) {
++               if (ir3_ru_same_const_base(intr->src[0].ssa, base))
++                  return true;
++            } else {
++               const nir_def *dom_lo = ir3_ru_packed_bounded_base_lo(intr->src[0].ssa);
++               if (dom_lo && ir3_ru_same_const_base(dom_lo, base))
++                  return true;
++            }
++         } else if (!packed_lo &&
++                    (intr->intrinsic == nir_intrinsic_load_global ||
++                     intr->intrinsic == nir_intrinsic_load_global_constant)) {
++            const nir_def *daddr = intr->src[0].ssa;
++            if (ir3_ru_same_const_base(daddr, base)) {
++               if (!also_match_idx)
++                  return true;
++            }
++            if (nir_def_instr(daddr)->type == nir_instr_type_alu) {
++               const nir_alu_instr *da = nir_instr_as_alu(nir_def_instr(daddr));
++               if (da->op == nir_op_iadd) {
++                  for (unsigned s = 0; s < 2; s++) {
++                     const nir_def *db = da->src[s].src.ssa;
++                     const nir_def *doff = da->src[1 - s].src.ssa;
++                     if (ir3_ru_same_const_base(db, base)) {
++                        if (!also_match_idx)
++                           return true;
++                        if (ir3_ru_unwrap_index(doff) == also_match_idx)
++                           return true;
++                     }
++                  }
++               }
++            }
++         }
++      }
++   }
++   return false;
++}
++
++static bool
++ir3_ru_instr_safe_for_speculation(nir_function_impl *impl,
++                                  const nir_loop *loop,
++                                  nir_block *preheader_blk,
++                                  const nir_def *outer_cond,
++                                  const nir_instr *instr,
++                                  unsigned *load_count)
++{
++   switch (instr->type) {
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return true;
++   case nir_instr_type_alu: {
++      const nir_alu_instr *alu = nir_instr_as_alu(instr);
++      switch (alu->op) {
++      case nir_op_idiv:
++      case nir_op_udiv:
++      case nir_op_imod:
++      case nir_op_umod:
++      case nir_op_irem:
++         return false;
++      default:
++         return true;
++      }
++   }
++   case nir_instr_type_intrinsic: {
++      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_const_ir3:
++         return true;
++      case nir_intrinsic_load_ssbo:
++      case nir_intrinsic_load_ssbo_ir3:
++         if ((nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) != 0) {
++            (*load_count)++;
++            return true;
++         }
++         return false;
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_global_constant: {
++         const nir_def *base = NULL, *off = NULL;
++         if (ir3_ru_split_global_addr(intr->src[0].ssa, loop, &base, &off)) {
++            const nir_def *idx = ir3_ru_unwrap_index(off);
++            /* Case 1: bounded-zero bcsel(ult, x, 0) + dominating load from same base */
++            if (ir3_ru_is_bounded_zero_select(idx) &&
++                ir3_ru_base_loaded_dominating(impl, preheader_blk, base, false, NULL)) {
++               (*load_count)++;
++               return true;
++            }
++            /* Case 2: outer_if is `idx != dom_idx` where `base + scale(dom_idx)` was
++             * already loaded in a dominating block (so speculating `idx == dom_idx`
++             * reads the exact same already-proven-valid address!). */
++            if (outer_cond && nir_def_instr(outer_cond)->type == nir_instr_type_alu) {
++               const nir_alu_instr *ne = nir_instr_as_alu(nir_def_instr(outer_cond));
++               if (ne->op == nir_op_ine) {
++                  const nir_def *dom_idx = NULL;
++                  if (ne->src[0].src.ssa == idx)
++                     dom_idx = ne->src[1].src.ssa;
++                  else if (ne->src[1].src.ssa == idx)
++                     dom_idx = ne->src[0].src.ssa;
++                  if (dom_idx &&
++                      ir3_ru_base_loaded_dominating(impl, preheader_blk, base, false, dom_idx)) {
++                     (*load_count)++;
++                     return true;
++                  }
++               }
++            }
++         }
++         return false;
++      }
++      case nir_intrinsic_load_global_ir3:
++         if (ir3_ru_is_bounded_zero_offset(intr->src[1].ssa) &&
++             ir3_ru_base_loaded_dominating(impl, preheader_blk, intr->src[0].ssa, false, NULL)) {
++            (*load_count)++;
++            return true;
++         }
++         if (ir3_ru_is_const_zero(intr->src[1].ssa)) {
++            const nir_def *blo = ir3_ru_packed_bounded_base_lo(intr->src[0].ssa);
++            if (blo && ir3_ru_base_loaded_dominating(impl, preheader_blk, blo, true, NULL)) {
++               (*load_count)++;
++               return true;
++            }
++         }
++         return false;
++      default:
++         return false;
++      }
++   }
++   default:
++      return false;
++   }
++}
++
++static bool
++ir3_ru_instr_allowed_in_unroll_body(const nir_instr *instr,
++                                    unsigned *mem_load_count)
++{
++   switch (instr->type) {
++   case nir_instr_type_alu:
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++   case nir_instr_type_phi:
++      return true;
++   case nir_instr_type_tex:
++      (*mem_load_count)++;
++      return true;
++   case nir_instr_type_intrinsic: {
++      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_const_ir3:
++      case nir_intrinsic_load_ubo:
++      case nir_intrinsic_load_ubo_vec4:
++      case nir_intrinsic_load_push_constant:
++      case nir_intrinsic_load_shared:
++      case nir_intrinsic_load_local_invocation_id:
++      case nir_intrinsic_load_local_invocation_index:
++      case nir_intrinsic_load_workgroup_id:
++      case nir_intrinsic_load_num_workgroups:
++      case nir_intrinsic_load_workgroup_size:
++      case nir_intrinsic_load_global_invocation_id:
++      case nir_intrinsic_load_subgroup_invocation:
++      case nir_intrinsic_load_subgroup_size:
++      case nir_intrinsic_load_kernel_input:
++      case nir_intrinsic_bindless_resource_ir3:
++         return true;
++      case nir_intrinsic_load_global_ir3:
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_global_constant:
++      case nir_intrinsic_load_ssbo:
++      case nir_intrinsic_load_ssbo_ir3:
++      case nir_intrinsic_image_load:
++      case nir_intrinsic_bindless_image_load:
++         (*mem_load_count)++;
++         return true;
++      default:
++         /* Reject stores, atomics, barriers, demotes, calls, etc. */
++         return false;
++      }
++   }
++   default:
++      return false;
++   }
++}
++
++static bool
++ir3_ru_block_is_empty(const nir_block *blk)
++{
++   return exec_list_is_empty(&blk->instr_list);
++}
++
++static bool
++ir3_ru_is_single_block_list(struct exec_list *list, nir_block **out_blk)
++{
++   if (exec_list_is_empty(list))
++      return false;
++   nir_cf_node *first = exec_node_data(nir_cf_node, exec_list_get_head(list), node);
++   nir_cf_node *last = exec_node_data(nir_cf_node, exec_list_get_tail(list), node);
++   if (first != last || first->type != nir_cf_node_block)
++      return false;
++   *out_blk = nir_cf_node_as_block(first);
++   return true;
++}
++
++static bool
++ir3_ru_get_phi_pair(nir_phi_instr *phi, nir_block *b0, nir_block *b1,
++                    nir_def **v0, nir_def **v1)
++{
++   *v0 = NULL;
++   *v1 = NULL;
++   unsigned n = 0;
++   nir_foreach_phi_src(ps, phi) {
++      if (ps->pred == b0)
++         *v0 = ps->src.ssa;
++      else if (ps->pred == b1)
++         *v1 = ps->src.ssa;
++      else
++         return false;
++      n++;
++   }
++   return n == 2 && *v0 != NULL && *v1 != NULL;
++}
++
++/* Try to flatten one nested guard `outer_if` flanked by [host_blk, outer_if, outer_join] */
++static bool
++ir3_ru_try_flatten_one_if(nir_function_impl *impl, const nir_loop *loop,
++                          nir_block *preheader_blk,
++                          nir_block *host_blk, nir_if *outer_if, nir_block *outer_join)
++{
++   nir_block *outer_else = NULL;
++   if (!ir3_ru_is_single_block_list(&outer_if->else_list, &outer_else) ||
++       !ir3_ru_block_is_empty(outer_else))
++      return false;
++
++   /* outer_if->then_list must be exactly [prefix_blk, inner_if, inner_join] */
++   nir_cf_node *t0 = exec_node_data(nir_cf_node, exec_list_get_head(&outer_if->then_list), node);
++   if (!t0 || t0->type != nir_cf_node_block)
++      return false;
++   nir_block *prefix_blk = nir_cf_node_as_block(t0);
++
++   nir_cf_node *t1 = nir_cf_node_next(t0);
++   if (!t1 || t1->type != nir_cf_node_if)
++      return false;
++   nir_if *inner_if = nir_cf_node_as_if(t1);
++
++   nir_cf_node *t2 = nir_cf_node_next(t1);
++   if (!t2 || t2->type != nir_cf_node_block || nir_cf_node_next(t2) != NULL)
++      return false;
++   nir_block *inner_join = nir_cf_node_as_block(t2);
++
++   nir_block *inner_then = NULL;
++   nir_block *inner_else = NULL;
++   if (!ir3_ru_is_single_block_list(&inner_if->then_list, &inner_then) ||
++       !ir3_ru_is_single_block_list(&inner_if->else_list, &inner_else) ||
++       !ir3_ru_block_is_empty(inner_else))
++      return false;
++
++   /* Verify prefix_blk is small & 100% safe to speculate */
++   unsigned prefix_instrs = 0, prefix_loads = 0;
++   nir_foreach_instr(instr, prefix_blk) {
++      if (!ir3_ru_instr_safe_for_speculation(impl, loop, preheader_blk,
++                                             outer_if->condition.ssa, instr, &prefix_loads))
++         return false;
++      if (instr->type != nir_instr_type_load_const)
++         prefix_instrs++;
++   }
++   if (prefix_instrs == 0 || prefix_instrs > 36 || prefix_loads > 2)
++      return false;
++
++   /* Verify inner_then has no jumps/stores/barriers */
++   unsigned dummy_loads = 0;
++   nir_foreach_instr(instr, inner_then) {
++      if (!ir3_ru_instr_allowed_in_unroll_body(instr, &dummy_loads))
++         return false;
++   }
++
++   /* Analyze outer_join phis */
++   enum { MAX_MERGE_PHIS = 16 };
++   struct {
++      nir_phi_instr *outer_phi;
++      nir_def *t_val;
++      nir_def *e_val;
++      bool is_binop;
++      nir_op binop;
++      bool rhs_is_e;
++   } merge[MAX_MERGE_PHIS];
++   unsigned num_merge = 0;
++
++   nir_foreach_instr(instr, inner_join) {
++      if (instr->type == nir_instr_type_phi) {
++         nir_phi_instr *p = nir_instr_as_phi(instr);
++         if (nir_def_used_by_if(&p->def))
++            return false;
++         nir_foreach_use(use, &p->def) {
++            if (nir_src_use_instr(use)->block != inner_join &&
++                nir_src_use_instr(use)->block != outer_join)
++               return false;
++         }
++         continue;
++      }
++      if (instr->type != nir_instr_type_alu)
++         return false;
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (alu->op != nir_op_ior && alu->op != nir_op_iadd && alu->op != nir_op_ixor)
++         return false;
++      if (alu->def.num_components != 1 || nir_def_used_by_if(&alu->def))
++         return false;
++      nir_foreach_use(use, &alu->def) {
++         if (nir_src_use_instr(use)->block != outer_join ||
++             nir_src_use_instr(use)->type != nir_instr_type_phi)
++            return false;
++      }
++   }
++
++   nir_foreach_phi(ophi, outer_join) {
++      if (num_merge >= MAX_MERGE_PHIS)
++         return false;
++      nir_def *v_then = NULL, *v_else = NULL;
++      if (!ir3_ru_get_phi_pair(ophi, inner_join, outer_else, &v_then, &v_else))
++         return false;
++
++      if (nir_def_instr(v_then)->block == inner_join &&
++          nir_def_instr(v_then)->type == nir_instr_type_phi) {
++         nir_def *it = NULL, *ie = NULL;
++         if (!ir3_ru_get_phi_pair(nir_instr_as_phi(nir_def_instr(v_then)),
++                                  inner_then, inner_else, &it, &ie))
++            return false;
++         if (ie != v_else)
++            return false;
++         merge[num_merge].outer_phi = ophi;
++         merge[num_merge].t_val = it;
++         merge[num_merge].e_val = v_else;
++         merge[num_merge].is_binop = false;
++         num_merge++;
++      } else if (nir_def_instr(v_then)->block == inner_join &&
++                 nir_def_instr(v_then)->type == nir_instr_type_alu) {
++         nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(v_then));
++         if (alu->op != nir_op_ior && alu->op != nir_op_iadd && alu->op != nir_op_ixor)
++            return false;
++         nir_def *s0 = alu->src[0].src.ssa;
++         nir_def *s1 = alu->src[1].src.ssa;
++         nir_def *pdef = NULL;
++         bool rhs_is_e = false;
++         if (s1 == v_else && nir_def_instr(s0)->block == inner_join &&
++             nir_def_instr(s0)->type == nir_instr_type_phi) {
++            pdef = s0;
++            rhs_is_e = true;
++         } else if (s0 == v_else && nir_def_instr(s1)->block == inner_join &&
++                    nir_def_instr(s1)->type == nir_instr_type_phi) {
++            pdef = s1;
++            rhs_is_e = false;
++         } else {
++            return false;
++         }
++         nir_def *it = NULL, *ie = NULL;
++         if (!ir3_ru_get_phi_pair(nir_instr_as_phi(nir_def_instr(pdef)),
++                                  inner_then, inner_else, &it, &ie))
++            return false;
++         if (!ir3_ru_is_const_zero(ie))
++            return false;
++         merge[num_merge].outer_phi = ophi;
++         merge[num_merge].t_val = it;
++         merge[num_merge].e_val = v_else;
++         merge[num_merge].is_binop = true;
++         merge[num_merge].binop = alu->op;
++         merge[num_merge].rhs_is_e = rhs_is_e;
++         num_merge++;
++      } else {
++         return false;
++      }
++   }
++
++   /* Perform the flatten rewrite! */
++   nir_foreach_instr_safe(instr, prefix_blk) {
++      nir_instr_remove(instr);
++      nir_instr_insert_after_block(host_blk, instr);
++   }
++
++   nir_builder b = nir_builder_at(nir_after_block(host_blk));
++   nir_def *c_merged = nir_iand(&b, outer_if->condition.ssa, inner_if->condition.ssa);
++
++   nir_if *new_if = nir_push_if(&b, c_merged);
++   nir_block *new_then = nir_if_first_then_block(new_if);
++   nir_foreach_instr_safe(instr, inner_then) {
++      nir_instr_remove(instr);
++      nir_instr_insert_after_block(new_then, instr);
++   }
++   b.cursor = nir_after_block(new_then);
++   nir_def *new_t_vals[MAX_MERGE_PHIS];
++   for (unsigned i = 0; i < num_merge; i++) {
++      if (merge[i].is_binop) {
++         nir_def *a = merge[i].rhs_is_e ? merge[i].t_val : merge[i].e_val;
++         nir_def *c = merge[i].rhs_is_e ? merge[i].e_val : merge[i].t_val;
++         new_t_vals[i] = nir_build_alu2(&b, merge[i].binop, a, c);
++      } else {
++         new_t_vals[i] = merge[i].t_val;
++      }
++   }
++   nir_pop_if(&b, new_if);
++   nir_block *new_else = nir_if_first_else_block(new_if);
++   nir_block *new_after = nir_cf_node_as_block(nir_cf_node_next(&new_if->cf_node));
++   nir_shader *s = impl->function->shader;
++
++   /* Create fresh phis in new_after BEFORE inserting (so both use_links are registered!) */
++   for (unsigned i = 0; i < num_merge; i++) {
++      nir_phi_instr *ophi = merge[i].outer_phi;
++      nir_phi_instr *np = nir_phi_instr_create(s);
++      nir_def_init(&np->instr, &np->def,
++                   ophi->def.num_components, ophi->def.bit_size);
++      nir_phi_instr_add_src(np, new_then, new_t_vals[i]);
++      nir_phi_instr_add_src(np, new_else, merge[i].e_val);
++      nir_instr_insert_after_block(new_after, &np->instr);
++      nir_def_rewrite_uses(&ophi->def, &np->def);
++      nir_instr_remove(&ophi->instr);
++   }
++
++   nir_cf_node_remove(&outer_if->cf_node);
++   nir_progress(true, impl, nir_metadata_none);
++   if (ir3_runtime_unroll_debug())
++      fprintf(stderr, "[TU_RU] FLATTENED nested guard if (prefix=%u loads=%u phis=%u)\n",
++              prefix_instrs, prefix_loads, num_merge);
++   return true;
++}
++
++/* G33/v77: Check whether an instruction inside a single-block compute-loop `if`
++ * can be safely speculated into straight-line code with `nir_bcsel` PHI merging.
++ * Only hardware bounds-checked read-only SSBO loads (bit_size >= 16, lowered to isam.v)
++ * and pure ALU/const/sysval intrinsics are accepted; zero stores/atomics/barriers/globals. */
++static bool
++ir3_ru_instr_safe_ro_ssbo_speculate(const nir_instr *instr, unsigned *ro_ssbo_loads)
++{
++   switch (instr->type) {
++   case nir_instr_type_alu:
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return true;
++   case nir_instr_type_intrinsic: {
++      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_const_ir3:
++      case nir_intrinsic_load_ubo:
++      case nir_intrinsic_load_ubo_vec4:
++      case nir_intrinsic_load_push_constant:
++      case nir_intrinsic_bindless_resource_ir3:
++      case nir_intrinsic_load_local_invocation_id:
++      case nir_intrinsic_load_local_invocation_index:
++      case nir_intrinsic_load_workgroup_id:
++      case nir_intrinsic_load_num_workgroups:
++      case nir_intrinsic_load_workgroup_size:
++      case nir_intrinsic_load_global_invocation_id:
++      case nir_intrinsic_load_subgroup_invocation:
++      case nir_intrinsic_load_subgroup_size:
++      case nir_intrinsic_load_kernel_input:
++         return true;
++      case nir_intrinsic_load_ssbo:
++      case nir_intrinsic_load_ssbo_ir3: {
++         enum gl_access_qualifier acc = nir_intrinsic_access(intr);
++         if ((acc & (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE)) ==
++             (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE) &&
++             intr->def.bit_size >= 16) {
++            (*ro_ssbo_loads)++;
++            return true;
++         }
++         return false;
++      }
++      default:
++         return false;
++      }
++   }
++   default:
++      return false;
++   }
++}
++
++/* G35a/v79: Reject sparse data-dependent floating-point conditions (e.g.
++ * `separation_squared < 0.0f` collision checks) from RO_SSBO speculative flattening.
++ * Only pure integer index/bounds guards (`other != gid`, `ix >= 0 && ix < W`)
++ * have >90-99.9% taken probability and benefit from speculation; flattening a
++ * <1%-taken FP collision branch wastes 2x DRAM loads and SFU throughput.
++ * Kill-switch: TU_FLAT_RO_SSBO_STRICT=0 disables this guard for live A/B. */
++static bool
++ir3_flat_ro_ssbo_strict_enabled(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("TU_FLAT_RO_SSBO_STRICT");
++      v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
++static bool
++ir3_ru_cond_uses_float_cmp(const nir_def *def, unsigned depth)
++{
++   if (!def || depth > 8)
++      return false;
++   const nir_instr *instr = nir_def_instr(def);
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *alu = nir_instr_as_alu(instr);
++   switch (alu->op) {
++   case nir_op_flt:
++   case nir_op_fge:
++   case nir_op_feq:
++   case nir_op_fneu:
++   case nir_op_flt32:
++   case nir_op_fge32:
++   case nir_op_feq32:
++   case nir_op_fneu32:
++   case nir_op_fisfinite:
++   case nir_op_fisnormal:
++      return true;
++   case nir_op_iand:
++   case nir_op_ior:
++   case nir_op_ixor:
++   case nir_op_inot:
++   case nir_op_b2b1:
++   case nir_op_b2b32:
++   case nir_op_b2i1:
++   case nir_op_b2i32:
++   case nir_op_bcsel:
++   case nir_op_b32csel:
++   case nir_op_mov:
++   case nir_op_ieq:
++   case nir_op_ine:
++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++         if (ir3_ru_cond_uses_float_cmp(alu->src[i].src.ssa, depth + 1))
++            return true;
++      }
++      return false;
++   default:
++      return false;
++   }
++}
++
++static bool
++ir3_ru_try_flatten_ro_ssbo_if(nir_function_impl *impl, nir_block *host_blk,
++                              nir_if *nif, nir_block *after_blk)
++{
++   if (ir3_flat_ro_ssbo_strict_enabled() &&
++       ir3_ru_cond_uses_float_cmp(nif->condition.ssa, 0))
++      return false;
++
++   nir_block *then_blk = NULL, *else_blk = NULL;
++   if (!ir3_ru_is_single_block_list(&nif->then_list, &then_blk) ||
++       !ir3_ru_is_single_block_list(&nif->else_list, &else_blk))
++      return false;
++
++   /* Allow either then-only or else-only (swap polarity cleanly). */
++   bool inverted = false;
++   if (ir3_ru_block_is_empty(then_blk) && !ir3_ru_block_is_empty(else_blk)) {
++      nir_block *tmp = then_blk;
++      then_blk = else_blk;
++      else_blk = tmp;
++      inverted = true;
++   } else if (!ir3_ru_block_is_empty(else_blk)) {
++      return false;
++   }
++
++   if (ir3_ru_block_is_empty(then_blk) || nir_block_ends_in_jump(then_blk))
++      return false;
++
++   unsigned then_instrs = 0, ro_loads = 0;
++   nir_foreach_instr(instr, then_blk) {
++      if (!ir3_ru_instr_safe_ro_ssbo_speculate(instr, &ro_loads))
++         return false;
++      then_instrs++;
++      if (then_instrs > 40 || ro_loads > 4)
++         return false;
++      nir_def *d = nir_instr_def(instr);
++      if (d) {
++         if (nir_def_used_by_if(d))
++            return false;
++         nir_foreach_use(use, d) {
++            nir_instr *ui = nir_src_use_instr(use);
++            if (ui->block != then_blk &&
++                !(ui->block == after_blk && ui->type == nir_instr_type_phi))
++               return false;
++         }
++      }
++   }
++   if (ro_loads == 0)
++      return false;
++
++   enum { MAX_FLAT_PHIS = 8 };
++   struct {
++      nir_phi_instr *phi;
++      nir_def *t_val;
++      nir_def *e_val;
++   } phis[MAX_FLAT_PHIS];
++   unsigned num_phis = 0;
++
++   nir_foreach_phi(phi, after_blk) {
++      if (num_phis >= MAX_FLAT_PHIS)
++         return false;
++      nir_def *tv = NULL, *ev = NULL;
++      if (!ir3_ru_get_phi_pair(phi, then_blk, else_blk, &tv, &ev))
++         return false;
++      phis[num_phis].phi = phi;
++      phis[num_phis].t_val = tv;
++      phis[num_phis].e_val = ev;
++      num_phis++;
++   }
++   if (num_phis == 0)
++      return false;
++
++   /* Move all side-effect-free instructions from then_blk into host_blk. */
++   nir_foreach_instr_safe(instr, then_blk) {
++      nir_instr_remove(instr);
++      nir_instr_insert_after_block(host_blk, instr);
++   }
++
++   /* Replace each merge PHI with nir_bcsel(cond, then_val, else_val). */
++   nir_builder b = nir_builder_at(nir_after_block(host_blk));
++   nir_def *cond = nif->condition.ssa;
++   for (unsigned i = 0; i < num_phis; i++) {
++      nir_def *sel = inverted
++         ? nir_bcsel(&b, cond, phis[i].e_val, phis[i].t_val)
++         : nir_bcsel(&b, cond, phis[i].t_val, phis[i].e_val);
++      nir_def_rewrite_uses(&phis[i].phi->def, sel);
++      nir_instr_remove(&phis[i].phi->instr);
++   }
++
++   nir_cf_node_remove(&nif->cf_node);
++   nir_progress(true, impl, nir_metadata_none);
++   if (ir3_runtime_unroll_debug())
++      fprintf(stderr, "[TU_RU] FLATTENED ro_ssbo guard if (instrs=%u loads=%u phis=%u inv=%d)\n",
++              then_instrs, ro_loads, num_phis, inverted ? 1 : 0);
++   return true;
++}
++
++/* G34/v78: Flatten single-block dual-branch `if (cond) { s[...] = a[...]; } else { s[...] = 0; }`
++ * shared-memory tile loads (e.g. tiled GEMM non-block-size boundary padding) into straight-line
++ * hardware bounds-checked RO_SSBO `isam.v` + `bcsel` + single `store_shared`.
++ * Removes 16x `predt/predf/prede; (rpt6)nop` serialization and lets all 16 tile loads overlap! */
++static bool
++ir3_ru_scan_store_shared_branch(nir_block *blk, nir_block *after_blk,
++                                nir_intrinsic_instr **out_store,
++                                unsigned *out_ro_loads)
++{
++   if (ir3_ru_block_is_empty(blk) || nir_block_ends_in_jump(blk))
++      return false;
++
++   nir_intrinsic_instr *st = NULL;
++   unsigned instrs = 0;
++   nir_foreach_instr(instr, blk) {
++      if (instr->type == nir_instr_type_intrinsic &&
++          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_shared) {
++         if (st != NULL)
++            return false;
++         st = nir_instr_as_intrinsic(instr);
++      } else if (!ir3_ru_instr_safe_ro_ssbo_speculate(instr, out_ro_loads)) {
++         return false;
++      }
++      instrs++;
++      if (instrs > 48 || *out_ro_loads > 4)
++         return false;
++      nir_def *d = nir_instr_def(instr);
++      if (d) {
++         if (nir_def_used_by_if(d))
++            return false;
++         nir_foreach_use(use, d) {
++            nir_instr *ui = nir_src_use_instr(use);
++            if (ui->block != blk &&
++                !(ui->block == after_blk && ui->type == nir_instr_type_phi))
++               return false;
++         }
++      }
++   }
++   if (st == NULL)
++      return false;
++   *out_store = st;
++   return true;
++}
++
++static bool
++ir3_ru_try_flatten_ro_ssbo_store_shared_if(nir_function_impl *impl,
++                                           nir_block *host_blk,
++                                           nir_if *nif,
++                                           nir_block *after_blk)
++{
++   nir_block *then_blk = NULL, *else_blk = NULL;
++   if (!ir3_ru_is_single_block_list(&nif->then_list, &then_blk) ||
++       !ir3_ru_is_single_block_list(&nif->else_list, &else_blk))
++      return false;
++
++   nir_intrinsic_instr *st_t = NULL, *st_e = NULL;
++   unsigned ro_loads = 0;
++   if (!ir3_ru_scan_store_shared_branch(then_blk, after_blk, &st_t, &ro_loads) ||
++       !ir3_ru_scan_store_shared_branch(else_blk, after_blk, &st_e, &ro_loads))
++      return false;
++   if (ro_loads == 0 || ro_loads > 4)
++      return false;
++
++   unsigned wmask = nir_intrinsic_write_mask(st_t);
++   enum gl_access_qualifier acc = nir_intrinsic_access(st_t);
++   int base_t = nir_intrinsic_base(st_t);
++   int base_e = nir_intrinsic_base(st_e);
++   nir_def *val_t = st_t->src[0].ssa;
++   nir_def *addr_t = st_t->src[1].ssa;
++   nir_def *val_e = st_e->src[0].ssa;
++   nir_def *addr_e = st_e->src[1].ssa;
++
++   if (wmask != nir_intrinsic_write_mask(st_e) ||
++       acc != nir_intrinsic_access(st_e) ||
++       base_t < 0 || base_e < 0 ||
++       val_t->num_components != val_e->num_components ||
++       val_t->bit_size != val_e->bit_size ||
++       addr_t->num_components != 1 || addr_e->num_components != 1 ||
++       addr_t->bit_size != 32 || addr_e->bit_size != 32)
++      return false;
++
++   enum { MAX_FLAT_PHIS = 8 };
++   struct {
++      nir_phi_instr *phi;
++      nir_def *t_val;
++      nir_def *e_val;
++   } phis[MAX_FLAT_PHIS];
++   unsigned num_phis = 0;
++
++   nir_foreach_phi(phi, after_blk) {
++      if (num_phis >= MAX_FLAT_PHIS)
++         return false;
++      nir_def *tv = NULL, *ev = NULL;
++      if (!ir3_ru_get_phi_pair(phi, then_blk, else_blk, &tv, &ev))
++         return false;
++      phis[num_phis].phi = phi;
++      phis[num_phis].t_val = tv;
++      phis[num_phis].e_val = ev;
++      num_phis++;
++   }
++
++   int common_base = MIN2(base_t, base_e);
++   unsigned amul_t = nir_intrinsic_align_mul(st_t);
++   unsigned aoff_t = nir_intrinsic_align_offset(st_t);
++   unsigned amul_e = nir_intrinsic_align_mul(st_e);
++   unsigned aoff_e = nir_intrinsic_align_offset(st_e);
++   unsigned eff_amul = 1, eff_aoff = 0;
++   if (base_t == base_e && amul_t == amul_e && aoff_t == aoff_e) {
++      eff_amul = amul_t;
++      eff_aoff = aoff_t;
++   } else {
++      unsigned elem_bytes = val_t->bit_size / 8u;
++      if (elem_bytes >= 2u &&
++          amul_t >= elem_bytes && (aoff_t % elem_bytes) == 0 &&
++          amul_e >= elem_bytes && (aoff_e % elem_bytes) == 0 &&
++          ((unsigned)(base_t - common_base) % elem_bytes) == 0 &&
++          ((unsigned)(base_e - common_base) % elem_bytes) == 0) {
++         eff_amul = elem_bytes;
++         eff_aoff = 0;
++      }
++   }
++
++   nir_def *cond = nif->condition.ssa;
++
++   /* Unlink both stores first, then hoist all pure/RO_SSBO ops into host_blk. */
++   nir_instr_remove(&st_t->instr);
++   nir_instr_remove(&st_e->instr);
++
++   nir_foreach_instr_safe(instr, then_blk) {
++      nir_instr_remove(instr);
++      nir_instr_insert_after_block(host_blk, instr);
++   }
++   nir_foreach_instr_safe(instr, else_blk) {
++      nir_instr_remove(instr);
++      nir_instr_insert_after_block(host_blk, instr);
++   }
++
++   nir_builder b = nir_builder_at(nir_after_block(host_blk));
++   nir_def *adj_addr_t = (base_t == common_base)
++                            ? addr_t
++                            : nir_iadd_imm(&b, addr_t, base_t - common_base);
++   nir_def *adj_addr_e = (base_e == common_base)
++                            ? addr_e
++                            : nir_iadd_imm(&b, addr_e, base_e - common_base);
++   nir_def *sel_val = (val_t == val_e) ? val_t : nir_bcsel(&b, cond, val_t, val_e);
++   nir_def *sel_addr = (adj_addr_t == adj_addr_e)
++                          ? adj_addr_t
++                          : nir_bcsel(&b, cond, adj_addr_t, adj_addr_e);
++
++   nir_store_shared(&b, sel_val, sel_addr,
++                    .base = common_base,
++                    .write_mask = wmask,
++                    .align_mul = eff_amul,
++                    .align_offset = eff_aoff,
++                    .access = acc);
++
++   for (unsigned i = 0; i < num_phis; i++) {
++      nir_def *sel = nir_bcsel(&b, cond, phis[i].t_val, phis[i].e_val);
++      nir_def_rewrite_uses(&phis[i].phi->def, sel);
++      nir_instr_remove(&phis[i].phi->instr);
++   }
++
++   nir_cf_node_remove(&nif->cf_node);
++   nir_progress(true, impl, nir_metadata_none);
++   if (ir3_runtime_unroll_debug())
++      fprintf(stderr, "[TU_RU] FLATTENED_RO_SSBO_STORE_SHARED loads=%u base=%d phis=%u\n",
++              ro_loads, common_base, num_phis);
++   return true;
++}
++
++static bool
++ir3_ru_flatten_ro_ssbo_guard(nir_function_impl *impl, nir_loop *loop)
++{
++   if (!ir3_flat_ro_ssbo_enabled())
++      return false;
++
++   bool progress = false;
++   bool again = true;
++   while (again) {
++      again = false;
++      foreach_list_typed(nir_cf_node, cf, node, &loop->body) {
++         if (cf->type != nir_cf_node_if)
++            continue;
++         nir_cf_node *p = nir_cf_node_prev(cf);
++         nir_cf_node *q = nir_cf_node_next(cf);
++         if (!p || p->type != nir_cf_node_block || !q || q->type != nir_cf_node_block)
++            continue;
++         nir_block *pb = nir_cf_node_as_block(p);
++         nir_if *nif = nir_cf_node_as_if(cf);
++         nir_block *qb = nir_cf_node_as_block(q);
++         if (ir3_ru_try_flatten_ro_ssbo_if(impl, pb, nif, qb) ||
++             ir3_ru_try_flatten_ro_ssbo_store_shared_if(impl, pb, nif, qb)) {
++            progress = true;
++            again = true;
++            break;
++         }
++      }
++   }
++   return progress;
++}
++
++/* Part A: Scan top-level ifs in `loop->body` for a nested guard to flatten */
++static bool
++ir3_ru_flatten_nested_guard(nir_function_impl *impl, nir_loop *loop)
++{
++   nir_cf_node *prev_cf = nir_cf_node_prev(&loop->cf_node);
++   if (!prev_cf || prev_cf->type != nir_cf_node_block)
++      return false;
++   nir_block *preheader_blk = nir_cf_node_as_block(prev_cf);
++
++   foreach_list_typed(nir_cf_node, cf, node, &loop->body) {
++      if (cf->type != nir_cf_node_if)
++         continue;
++      nir_cf_node *p = nir_cf_node_prev(cf);
++      nir_cf_node *q = nir_cf_node_next(cf);
++      if (!p || p->type != nir_cf_node_block || !q || q->type != nir_cf_node_block)
++         continue;
++      if (ir3_ru_try_flatten_one_if(impl, loop, preheader_blk,
++                                    nir_cf_node_as_block(p),
++                                    nir_cf_node_as_if(cf),
++                                    nir_cf_node_as_block(q)))
++         return true;
++   }
++   return false;
++}
++
++typedef struct {
++   bool is_signed;
++   bool is_inclusive; /* true: exit when iv > limit (i.e. continue while iv <= limit) */
++   bool is_eq;        /* G30/v67: exit when iv_next == limit (step == 1, bottom-tested) */
++   nir_def *limit;
++   uint8_t limit_swizzle;
++} ir3_ru_cmp_info;
++
++static bool
++ir3_ru_parse_exit_cmp(const nir_def *cond, const nir_def *iv_cmp,
++                      bool break_in_then, const nir_loop *loop,
++                      bool allow_eq, ir3_ru_cmp_info *out)
++{
++   if (nir_def_instr(cond)->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
++   if (alu->op == nir_op_inot) {
++      return ir3_ru_parse_exit_cmp(alu->src[0].src.ssa, iv_cmp,
++                                   !break_in_then, loop, allow_eq, out);
++   }
++   nir_op op = alu->op;
++   bool is_eq_op = (op == nir_op_ieq || op == nir_op_ine);
++   if (!is_eq_op &&
++       op != nir_op_ult && op != nir_op_uge &&
++       op != nir_op_ilt && op != nir_op_ige)
++      return false;
++   if (is_eq_op && !allow_eq)
++      return false;
++
++   nir_def *s0 = alu->src[0].src.ssa;
++   nir_def *s1 = alu->src[1].src.ssa;
++   bool swapped = false;
++   nir_def *limit = NULL;
++   uint8_t lim_swiz = 0;
++   if (s0 == iv_cmp) {
++      limit = s1;
++      lim_swiz = alu->src[1].swizzle[0];
++   } else if (s1 == iv_cmp) {
++      limit = s0;
++      lim_swiz = alu->src[0].swizzle[0];
++      swapped = true;
++   } else {
++      return false;
++   }
++   if (limit->bit_size != 32 || lim_swiz >= limit->num_components)
++      return false;
++   if (!ir3_ru_def_outside_loop(limit, loop))
++      return false;
++
++   if (is_eq_op) {
++      bool cond_is_break = (op == nir_op_ieq);
++      if (cond_is_break != break_in_then)
++         return false;
++      out->is_signed = false;
++      out->is_inclusive = false;
++      out->is_eq = true;
++      out->limit = limit;
++      out->limit_swizzle = lim_swiz;
++      return true;
++   }
++
++   bool is_ge = (op == nir_op_uge || op == nir_op_ige);
++   bool is_signed = (op == nir_op_ilt || op == nir_op_ige);
++   bool cond_is_break = is_ge ^ swapped;
++   if (cond_is_break != break_in_then)
++      return false;
++
++   out->is_signed = is_signed;
++   out->is_inclusive = swapped;
++   out->is_eq = false;
++   out->limit = limit;
++   out->limit_swizzle = lim_swiz;
++   return true;
++}
++
++static bool
++ir3_ru_is_break_if(nir_if *nif, bool *break_in_then)
++{
++   nir_block *tb = NULL, *eb = NULL;
++   if (!ir3_ru_is_single_block_list(&nif->then_list, &tb) ||
++       !ir3_ru_is_single_block_list(&nif->else_list, &eb))
++      return false;
++   bool t_brk = nir_block_ends_in_break(tb) &&
++                exec_list_get_head(&tb->instr_list) == exec_list_get_tail(&tb->instr_list);
++   bool e_brk = nir_block_ends_in_break(eb) &&
++                exec_list_get_head(&eb->instr_list) == exec_list_get_tail(&eb->instr_list);
++   if (t_brk && ir3_ru_block_is_empty(eb)) {
++      *break_in_then = true;
++      return true;
++   }
++   if (e_brk && ir3_ru_block_is_empty(tb)) {
++      *break_in_then = false;
++      return true;
++   }
++   return false;
++}
++
++static bool
++ir3_ru_match_iv_step_comp(const nir_def *back_val, const nir_def *iv_phi,
++                          unsigned comp, uint32_t *out_step,
++                          nir_def **out_iv_next_scalar)
++{
++   const nir_def *cand = back_val;
++   if (iv_phi->num_components > 1) {
++      if (nir_def_instr(back_val)->type != nir_instr_type_alu)
++         return false;
++      const nir_alu_instr *vec = nir_instr_as_alu(nir_def_instr(back_val));
++      if (!nir_op_is_vec(vec->op) || comp >= nir_op_infos[vec->op].num_inputs)
++         return false;
++      if (vec->src[comp].swizzle[0] != 0)
++         return false;
++      cand = vec->src[comp].src.ssa;
++   }
++   if (nir_def_instr(cand)->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cand));
++   if (alu->op != nir_op_iadd || alu->def.bit_size != 32 || alu->def.num_components != 1)
++      return false;
++   nir_def *other = NULL;
++   uint8_t other_swiz = 0;
++   if (alu->src[0].src.ssa == iv_phi && alu->src[0].swizzle[0] == comp) {
++      other = alu->src[1].src.ssa;
++      other_swiz = alu->src[1].swizzle[0];
++   } else if (alu->src[1].src.ssa == iv_phi && alu->src[1].swizzle[0] == comp) {
++      other = alu->src[0].src.ssa;
++      other_swiz = alu->src[0].swizzle[0];
++   } else {
++      return false;
++   }
++   if (nir_def_instr(other)->type != nir_instr_type_load_const)
++      return false;
++   uint32_t step = nir_instr_as_load_const(nir_def_instr(other))->value[other_swiz].u32;
++   if (step == 0 || step > 1024)
++      return false;
++   *out_step = step;
++   *out_iv_next_scalar = (nir_def *)cand;
++   return true;
++}
++
++static bool
++ir3_ru_def_used_outside_loop(const nir_def *def, const nir_loop *loop)
++{
++   nir_foreach_use(use, def) {
++      nir_cf_node *n = &nir_src_use_instr(use)->block->cf_node;
++      bool inside = false;
++      while (n) {
++         if (n == &loop->cf_node) {
++            inside = true;
++            break;
++         }
++         n = n->parent;
++      }
++      if (!inside)
++         return true;
++   }
++   nir_foreach_if_use(use, def) {
++      nir_cf_node *n = &nir_src_use_if(use)->cf_node;
++      bool inside = false;
++      while (n) {
++         if (n == &loop->cf_node) {
++            inside = true;
++            break;
++         }
++         n = n->parent;
++      }
++      if (!inside)
++         return true;
++   }
++   return false;
++}
++
++static bool
++ir3_ru_can_skip_rem_loop(nir_loop *loop, nir_block *header_blk,
++                         nir_def **back_vals, unsigned num_phis)
++{
++   /* G32/v70: Verify post_loop_blk exists and has NO PHIs (stitch_blocks merges
++    * post_loop_blk into the 2-pred merge block rem_after). */
++   nir_cf_node *post_cf = nir_cf_node_next(&loop->cf_node);
++   if (!post_cf || post_cf->type != nir_cf_node_block)
++      return false;
++   nir_block *post_blk = nir_cf_node_as_block(post_cf);
++   nir_instr *post_first = nir_block_first_instr(post_blk);
++   if (post_first && post_first->type == nir_instr_type_phi)
++      return false;
++
++   /* Verify every escaping back_vals[k] is strictly a distinct non-PHI def in header_blk
++    * (never an outer loop-invariant def whose pre-loop uses must not be rewritten to rp->def). */
++   for (unsigned k = 0; k < num_phis; k++) {
++      if (!ir3_ru_def_used_outside_loop(back_vals[k], loop))
++         continue;
++      nir_instr *bi = nir_def_instr(back_vals[k]);
++      if (bi->block != header_blk || bi->type == nir_instr_type_phi)
++         return false;
++      for (unsigned j = 0; j < k; j++) {
++         if (back_vals[j] == back_vals[k])
++            return false;
++      }
++   }
++
++   /* Verify every def inside header_blk that escapes `loop` is one of back_vals[k] */
++   nir_foreach_instr(instr, header_blk) {
++      nir_def *d = nir_instr_def(instr);
++      if (!d)
++         continue;
++      if (!ir3_ru_def_used_outside_loop(d, loop))
++         continue;
++      bool matched = false;
++      for (unsigned k = 0; k < num_phis; k++) {
++         if (d == back_vals[k]) {
++            matched = true;
++            break;
++         }
++      }
++      if (!matched)
++         return false;
++   }
++   return true;
++}
++
++static nir_def *
++ir3_ru_lookup(struct hash_table *remap, nir_def *orig)
++{
++   struct hash_entry *e = _mesa_hash_table_search(remap, orig);
++   return e ? (nir_def *)e->data : orig;
++}
++
++static void
++ir3_ru_clone_block_non_phis(nir_shader *s, nir_block *src_blk,
++                            nir_block *dst_blk, struct hash_table *remap,
++                            const nir_instr *skip1, const nir_instr *skip2)
++{
++   nir_foreach_instr(instr, src_blk) {
++      if (instr->type == nir_instr_type_phi)
++         continue;
++      if (instr == skip1 || instr == skip2)
++         continue;
++      nir_instr *ni = nir_instr_clone_deep(s, instr, remap);
++      nir_instr_insert_after_block(dst_blk, ni);
++   }
++}
++
++static void
++ir3_ru_build_limit4(nir_builder *b, const ir3_ru_cmp_info *ci,
++                    nir_def *iv_init, uint32_t step, bool skip_rem,
++                    nir_def **out_limit4, nir_def **out_enter)
++{
++   uint32_t s4 = 4u * step;
++   nir_def *lim = ci->limit->num_components > 1
++                     ? nir_channel(b, ci->limit, ci->limit_swizzle)
++                     : ci->limit;
++   if (ci->is_eq) {
++      /* step == 1, bottom-tested ieq(i+1, lim): exact remaining iterations = (uint32_t)(lim - iv).
++       * With skip_rem=true, enter 4x when rem >= 4 (so 4, 8, 12... skip scalar remainder completely!).
++       * Without skip_rem, enter 4x when rem >= 5 so bottom-tested scalar remainder always runs >= 1 iter. */
++      uint32_t min_rem = skip_rem ? 4u : 5u;
++      nir_def *rem0 = nir_isub(b, lim, iv_init);
++      *out_limit4 = lim;
++      *out_enter = nir_iand(b, nir_uge_imm(b, rem0, min_rem),
++                               nir_ult_imm(b, rem0, 0x80000000u));
++      return;
++   }
++   if (!ci->is_signed) {
++      nir_def *has4 = nir_uge_imm(b, lim, s4);
++      nir_def *lim4 = nir_bcsel(b, has4, nir_iadd_imm(b, lim, -(int32_t)s4),
++                                nir_imm_int(b, 0));
++      *out_limit4 = lim4;
++      if (!ci->is_inclusive)
++         *out_enter = nir_ult(b, iv_init, lim4);
++      else
++         *out_enter = nir_iand(b, has4, nir_uge(b, lim4, iv_init));
++   } else {
++      int32_t min_ok = (int32_t)(0x80000000u + s4);
++      nir_def *has4 = nir_ige_imm(b, lim, min_ok);
++      nir_def *lim4 = nir_bcsel(b, has4, nir_iadd_imm(b, lim, -(int32_t)s4),
++                                nir_imm_int(b, (int32_t)0x80000000u));
++      *out_limit4 = lim4;
++      if (!ci->is_inclusive)
++         *out_enter = nir_ilt(b, iv_init, lim4);
++      else
++         *out_enter = nir_iand(b, has4, nir_ige(b, lim4, iv_init));
++   }
++}
++
++static nir_def *
++ir3_ru_build_exit4(nir_builder *b, const ir3_ru_cmp_info *ci,
++                   nir_def *iv_next, nir_def *limit4, bool skip_rem)
++{
++   if (ci->is_eq) {
++      uint32_t min_rem = skip_rem ? 4u : 5u;
++      nir_def *rem = nir_isub(b, limit4, iv_next);
++      return nir_ult_imm(b, rem, min_rem);
++   }
++   if (!ci->is_signed)
++      return ci->is_inclusive ? nir_ult(b, limit4, iv_next) : nir_uge(b, iv_next, limit4);
++   else
++      return ci->is_inclusive ? nir_ilt(b, limit4, iv_next) : nir_ige(b, iv_next, limit4);
++}
++
++typedef struct {
++   nir_phi_instr **phis;
++   unsigned num_phis;
++   unsigned iv_idx;
++   bool uses_other_phi;
++} ir3_ru_phi_use_ctx;
++
++static bool
++ir3_ru_check_other_phi_cb(nir_src *src, void *state)
++{
++   ir3_ru_phi_use_ctx *ctx = (ir3_ru_phi_use_ctx *)state;
++   for (unsigned k = 0; k < ctx->num_phis; k++) {
++      if (k != ctx->iv_idx && src->ssa == &ctx->phis[k]->def) {
++         ctx->uses_other_phi = true;
++         return false;
++      }
++   }
++   return true;
++}
++
++/* Part B: 4x runtime unroll of counted compute inner loops (Shapes 1..4) */
++static bool
++ir3_ru_unroll_loop_4x(nir_function_impl *impl, nir_loop *loop,
++                      nir_cf_node **next_cf_out)
++{
++   nir_shader *s = impl->function->shader;
++   nir_cf_node *prev_cf = nir_cf_node_prev(&loop->cf_node);
++   if (!prev_cf || prev_cf->type != nir_cf_node_block)
++      return false;
++   nir_block *pre_blk = nir_cf_node_as_block(prev_cf);
++
++   nir_cf_node *nodes[6];
++   unsigned nn = 0;
++   foreach_list_typed(nir_cf_node, n, node, &loop->body) {
++      if (nn >= 6)
++         return false;
++      nodes[nn++] = n;
++   }
++
++   enum {
++      SHAPE_BOT_STRAIGHT = 1,
++      SHAPE_BOT_IF = 2,
++      SHAPE_TOP_STRAIGHT = 3,
++      SHAPE_TOP_IF = 4,
++   };
++   int shape = 0;
++   nir_block *header_blk = NULL;
++   nir_block *prefix_blk = NULL;
++   nir_if *body_if = NULL;
++   nir_block *body_then = NULL;
++   nir_block *body_else = NULL;
++   nir_block *latch_blk = NULL;
++   nir_if *exit_if = NULL;
++   nir_block *back_blk = NULL;
++   bool break_in_then = false;
++
++   if (nn == 3 &&
++       nodes[0]->type == nir_cf_node_block &&
++       nodes[1]->type == nir_cf_node_if &&
++       nodes[2]->type == nir_cf_node_block) {
++      header_blk = nir_cf_node_as_block(nodes[0]);
++      exit_if = nir_cf_node_as_if(nodes[1]);
++      back_blk = nir_cf_node_as_block(nodes[2]);
++      if (!ir3_ru_is_break_if(exit_if, &break_in_then))
++         return false;
++      if (ir3_ru_block_is_empty(back_blk)) {
++         shape = SHAPE_BOT_STRAIGHT;
++         latch_blk = header_blk;
++      } else {
++         shape = SHAPE_TOP_STRAIGHT;
++         latch_blk = back_blk;
++      }
++   } else if (nn == 5 &&
++              nodes[0]->type == nir_cf_node_block &&
++              nodes[1]->type == nir_cf_node_if &&
++              nodes[2]->type == nir_cf_node_block &&
++              nodes[3]->type == nir_cf_node_if &&
++              nodes[4]->type == nir_cf_node_block) {
++      header_blk = nir_cf_node_as_block(nodes[0]);
++      nir_if *if1 = nir_cf_node_as_if(nodes[1]);
++      nir_block *mid_blk = nir_cf_node_as_block(nodes[2]);
++      nir_if *if2 = nir_cf_node_as_if(nodes[3]);
++      back_blk = nir_cf_node_as_block(nodes[4]);
++
++      if (ir3_ru_block_is_empty(back_blk) && ir3_ru_is_break_if(if2, &break_in_then)) {
++         /* [header_blk, body_if, latch_blk, exit_if, back_blk(empty)] */
++         prefix_blk = header_blk;
++         body_if = if1;
++         latch_blk = mid_blk;
++         exit_if = if2;
++         shape = SHAPE_BOT_IF;
++      } else if (!ir3_ru_block_is_empty(back_blk) && ir3_ru_is_break_if(if1, &break_in_then)) {
++         /* [header_blk, exit_if, prefix_blk, body_if, latch_blk(=back_blk)] */
++         exit_if = if1;
++         prefix_blk = mid_blk;
++         body_if = if2;
++         latch_blk = back_blk;
++         shape = SHAPE_TOP_IF;
++      } else {
++         return false;
++      }
++      if (!ir3_ru_is_single_block_list(&body_if->then_list, &body_then) ||
++          !ir3_ru_is_single_block_list(&body_if->else_list, &body_else) ||
++          !ir3_ru_block_is_empty(body_else))
++         return false;
++   } else {
++      return false;
++   }
++
++   enum { MAX_LOOP_PHIS = 8 };
++   nir_phi_instr *phis[MAX_LOOP_PHIS];
++   nir_def *init_vals[MAX_LOOP_PHIS];
++   nir_def *back_vals[MAX_LOOP_PHIS];
++   unsigned num_phis = 0;
++
++   nir_foreach_phi(phi, header_blk) {
++      if (num_phis >= MAX_LOOP_PHIS)
++         return false;
++      if (!ir3_ru_get_phi_pair(phi, pre_blk, back_blk,
++                               &init_vals[num_phis], &back_vals[num_phis]))
++         return false;
++      phis[num_phis++] = phi;
++   }
++   if (num_phis == 0)
++      return false;
++
++   int iv_idx = -1;
++   unsigned iv_comp = 0;
++   uint32_t step = 0;
++   nir_def *iv_next_scalar = NULL;
++   ir3_ru_cmp_info cmp_info;
++   memset(&cmp_info, 0, sizeof(cmp_info));
++
++   bool top_break = (shape == SHAPE_TOP_STRAIGHT || shape == SHAPE_TOP_IF);
++   bool allow_eq = (shape == SHAPE_BOT_STRAIGHT);
++   for (unsigned k = 0; k < num_phis && iv_idx < 0; k++) {
++      if (phis[k]->def.bit_size != 32)
++         continue;
++      unsigned ncomp = phis[k]->def.num_components;
++      if (ncomp > 4)
++         continue;
++      if (ncomp > 1 && shape != SHAPE_BOT_STRAIGHT)
++         continue;
++      for (unsigned c = 0; c < ncomp; c++) {
++         uint32_t st = 0;
++         nir_def *ivn = NULL;
++         if (!ir3_ru_match_iv_step_comp(back_vals[k], &phis[k]->def, c, &st, &ivn))
++            continue;
++         nir_def *iv_tested = top_break ? &phis[k]->def : ivn;
++         ir3_ru_cmp_info ci;
++         if (ir3_ru_parse_exit_cmp(exit_if->condition.ssa, iv_tested,
++                                   break_in_then, loop, allow_eq && st == 1, &ci)) {
++            iv_idx = (int)k;
++            iv_comp = c;
++            step = st;
++            iv_next_scalar = ivn;
++            cmp_info = ci;
++            break;
++         }
++      }
++   }
++   if (iv_idx < 0)
++      return false;
++
++   nir_instr *iv_next_instr = nir_def_instr(iv_next_scalar);
++   nir_instr *exit_cond_instr = nir_def_instr(exit_if->condition.ssa);
++   nir_instr *exit_cond_inner = NULL;
++   if (exit_cond_instr->type == nir_instr_type_alu &&
++       nir_instr_as_alu(exit_cond_instr)->op == nir_op_inot) {
++      exit_cond_inner = nir_def_instr(nir_instr_as_alu(exit_cond_instr)->src[0].src.ssa);
++   }
++
++   unsigned body_instrs = 0, mem_loads = 0;
++   nir_foreach_instr(instr, header_blk) {
++      if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++         return false;
++      if (instr->type != nir_instr_type_phi && instr->type != nir_instr_type_load_const)
++         body_instrs++;
++   }
++
++   if (shape == SHAPE_TOP_STRAIGHT || shape == SHAPE_TOP_IF) {
++      /* Verify header_blk has no memory loads and only phis / simple ALU / exit_cmp */
++      if (mem_loads != 0)
++         return false;
++      nir_foreach_instr(instr, header_blk) {
++         if (instr->type == nir_instr_type_phi || instr->type == nir_instr_type_load_const)
++            continue;
++         if (instr == exit_cond_instr || instr == exit_cond_inner)
++            continue;
++         /* Allow dead/helper ALU like vec2 %69 = vec2 %66, %67 only if unused or simple */
++         if (instr->type != nir_instr_type_alu)
++            return false;
++      }
++   }
++
++   if (shape == SHAPE_BOT_IF || shape == SHAPE_TOP_IF) {
++      if (shape == SHAPE_TOP_IF) {
++         nir_foreach_instr(instr, prefix_blk) {
++            if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++               return false;
++            if (instr->type != nir_instr_type_load_const)
++               body_instrs++;
++         }
++      }
++      nir_foreach_instr(instr, body_then) {
++         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++            return false;
++         if (instr->type != nir_instr_type_load_const)
++            body_instrs++;
++      }
++      nir_foreach_instr(instr, latch_blk) {
++         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++            return false;
++         if (instr->type == nir_instr_type_phi || instr->type == nir_instr_type_load_const)
++            continue;
++         if (instr == iv_next_instr || instr == exit_cond_instr || instr == exit_cond_inner)
++            continue;
++         return false;
++      }
++      /* Check prefix_blk only depends on iv_phi & invariants (so all 4 prefixes hoist cleanly!) */
++      ir3_ru_phi_use_ctx pctx = { phis, num_phis, (unsigned)iv_idx, false };
++      nir_foreach_instr(instr, prefix_blk) {
++         if (instr->type == nir_instr_type_phi)
++            continue;
++         nir_foreach_src(instr, ir3_ru_check_other_phi_cb, &pctx);
++         if (pctx.uses_other_phi)
++            return false;
++      }
++   } else if (shape == SHAPE_TOP_STRAIGHT) {
++      nir_foreach_instr(instr, back_blk) {
++         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++            return false;
++         if (instr->type != nir_instr_type_phi && instr->type != nir_instr_type_load_const)
++            body_instrs++;
++      }
++   }
++
++   if (mem_loads == 0 || mem_loads > 3 || body_instrs > 84)
++      return false;
++
++   bool skip_rem = cmp_info.is_eq && shape == SHAPE_BOT_STRAIGHT &&
++                   ir3_ru_can_skip_rem_loop(loop, header_blk, back_vals, num_phis);
++
++   /* Build if (enter_4x) { main_loop_4x } else {} right before `loop`! */
++   nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
++   nir_def *init_iv_s = phis[iv_idx]->def.num_components > 1
++                           ? nir_channel(&b, init_vals[iv_idx], iv_comp)
++                           : init_vals[iv_idx];
++   nir_def *limit4 = NULL, *enter4 = NULL;
++   ir3_ru_build_limit4(&b, &cmp_info, init_iv_s, step, skip_rem, &limit4, &enter4);
++
++   bool do_trip3 = ir3_ru_trip3_enabled() && skip_rem &&
++                   shape == SHAPE_BOT_STRAIGHT && step == 1 &&
++                   cmp_info.is_eq && body_instrs <= 64 &&
++                   phis[iv_idx]->def.num_components == 1;
++   nir_def *is_trip3 = NULL;
++   if (do_trip3)
++      is_trip3 = nir_ieq_imm(&b, nir_isub(&b, limit4, init_iv_s), 3);
++
++   nir_if *guard_if = nir_push_if(&b, enter4);
++   nir_loop *main_loop = nir_push_loop(&b);
++   main_loop->partially_unrolled = true;
++   /* MUST grab then_pre_blk AFTER nir_push_loop (push_loop splits the initial then block)! */
++   nir_block *then_pre_blk = nir_cf_node_as_block(nir_cf_node_prev(&main_loop->cf_node));
++   nir_block *main_hdr = nir_loop_first_block(main_loop);
++
++   nir_phi_instr *mph[MAX_LOOP_PHIS];
++   nir_def *cur_val[MAX_LOOP_PHIS];
++   for (unsigned k = 0; k < num_phis; k++) {
++      mph[k] = nir_phi_instr_create(s);
++      nir_def_init(&mph[k]->instr, &mph[k]->def,
++                   phis[k]->def.num_components, phis[k]->def.bit_size);
++      nir_phi_instr_add_src(mph[k], then_pre_blk, init_vals[k]);
++      /* Defer nir_instr_insert until back-edge phi src is also added! */
++      cur_val[k] = &mph[k]->def;
++   }
++
++   if (shape == SHAPE_BOT_STRAIGHT || shape == SHAPE_TOP_STRAIGHT) {
++      nir_block *src_body = (shape == SHAPE_BOT_STRAIGHT) ? header_blk : back_blk;
++      struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
++
++      for (unsigned it = 0; it < 4; it++) {
++         _mesa_hash_table_clear(remap, NULL);
++         for (unsigned k = 0; k < num_phis; k++)
++            _mesa_hash_table_insert(remap, &phis[k]->def, cur_val[k]);
++
++         if (shape == SHAPE_TOP_STRAIGHT) {
++            ir3_ru_clone_block_non_phis(s, header_blk, main_hdr, remap,
++                                        exit_cond_instr, exit_cond_inner);
++         }
++         ir3_ru_clone_block_non_phis(s, src_body, main_hdr, remap,
++                                     (shape == SHAPE_BOT_STRAIGHT) ? exit_cond_instr : NULL,
++                                     (shape == SHAPE_BOT_STRAIGHT) ? exit_cond_inner : NULL);
++
++         nir_def *next_val[MAX_LOOP_PHIS];
++         for (unsigned k = 0; k < num_phis; k++)
++            next_val[k] = ir3_ru_lookup(remap, back_vals[k]);
++         for (unsigned k = 0; k < num_phis; k++)
++            cur_val[k] = next_val[k];
++      }
++      _mesa_hash_table_destroy(remap, NULL);
++
++      b.cursor = nir_after_block(main_hdr);
++      nir_def *cur_iv_s = phis[iv_idx]->def.num_components > 1
++                             ? nir_channel(&b, cur_val[iv_idx], iv_comp)
++                             : cur_val[iv_idx];
++      nir_def *exit4 = ir3_ru_build_exit4(&b, &cmp_info, cur_iv_s, limit4, skip_rem);
++      nir_if *ex_if = nir_push_if(&b, exit4);
++      nir_jump(&b, nir_jump_break);
++      nir_pop_if(&b, ex_if);
++      nir_block *main_back = nir_loop_last_block(main_loop);
++      for (unsigned k = 0; k < num_phis; k++) {
++         nir_phi_instr_add_src(mph[k], main_back, cur_val[k]);
++         nir_instr_insert_before_block(main_hdr, &mph[k]->instr);
++      }
++   } else {
++      /* SHAPE_BOT_IF or SHAPE_TOP_IF with hoisted 4x prefix! */
++      b.cursor = nir_after_block(main_hdr);
++      nir_def *ivs[5];
++      ivs[0] = &mph[iv_idx]->def;
++      for (unsigned it = 1; it <= 4; it++)
++         ivs[it] = nir_iadd_imm(&b, ivs[0], (int32_t)(it * step));
++
++      struct hash_table *pre_remap[4];
++      nir_def *conds[4];
++      for (unsigned it = 0; it < 4; it++) {
++         pre_remap[it] = _mesa_pointer_hash_table_create(NULL);
++         _mesa_hash_table_insert(pre_remap[it], &phis[iv_idx]->def, ivs[it]);
++         ir3_ru_clone_block_non_phis(s, prefix_blk, main_hdr, pre_remap[it], NULL, NULL);
++         conds[it] = ir3_ru_lookup(pre_remap[it], body_if->condition.ssa);
++      }
++
++      b.cursor = nir_after_block(main_hdr);
++      for (unsigned it = 0; it < 4; it++) {
++         for (unsigned k = 0; k < num_phis; k++) {
++            if ((int)k != iv_idx)
++               _mesa_hash_table_insert(pre_remap[it], &phis[k]->def, cur_val[k]);
++         }
++         /* Clone any non-exit helper ALU from header_blk (SHAPE_TOP_IF) right before nif */
++         if (shape == SHAPE_TOP_IF) {
++            nir_block *cur_b = b.cursor.block;
++            ir3_ru_clone_block_non_phis(s, header_blk, cur_b, pre_remap[it],
++                                        exit_cond_instr, exit_cond_inner);
++            b.cursor = nir_after_block(cur_b);
++         }
++         nir_if *nif = nir_push_if(&b, conds[it]);
++         nir_block *nthen = nir_if_first_then_block(nif);
++         ir3_ru_clone_block_non_phis(s, body_then, nthen, pre_remap[it], NULL, NULL);
++         nir_pop_if(&b, nif);
++         nir_block *nelse = nir_if_first_else_block(nif);
++         nir_block *njoin = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
++
++         nir_foreach_phi(lphi, latch_blk) {
++            nir_def *lt = NULL, *le = NULL;
++            bool ok = ir3_ru_get_phi_pair(lphi, body_then, body_else, &lt, &le);
++            assert(ok);
++            (void)ok;
++            nir_phi_instr *np = nir_phi_instr_create(s);
++            nir_def_init(&np->instr, &np->def,
++                         lphi->def.num_components, lphi->def.bit_size);
++            nir_phi_instr_add_src(np, nthen, ir3_ru_lookup(pre_remap[it], lt));
++            nir_phi_instr_add_src(np, nelse, ir3_ru_lookup(pre_remap[it], le));
++            nir_instr_insert_before_block(njoin, &np->instr);
++            _mesa_hash_table_insert(pre_remap[it], &lphi->def, &np->def);
++         }
++
++         nir_def *next_val[MAX_LOOP_PHIS];
++         for (unsigned k = 0; k < num_phis; k++) {
++            if ((int)k == iv_idx)
++               next_val[k] = ivs[it + 1];
++            else
++               next_val[k] = ir3_ru_lookup(pre_remap[it], back_vals[k]);
++         }
++         for (unsigned k = 0; k < num_phis; k++)
++            cur_val[k] = next_val[k];
++
++         _mesa_hash_table_destroy(pre_remap[it], NULL);
++         b.cursor = nir_after_block(njoin);
++      }
++
++      nir_def *exit4 = ir3_ru_build_exit4(&b, &cmp_info, cur_val[iv_idx], limit4, false);
++      nir_if *ex_if = nir_push_if(&b, exit4);
++      nir_jump(&b, nir_jump_break);
++      nir_pop_if(&b, ex_if);
++      nir_block *main_back = nir_loop_last_block(main_loop);
++      for (unsigned k = 0; k < num_phis; k++) {
++         nir_phi_instr_add_src(mph[k], main_back, cur_val[k]);
++         nir_instr_insert_before_block(main_hdr, &mph[k]->instr);
++      }
++   }
++
++   nir_pop_loop(&b, main_loop);
++   nir_block *main_exit_blk = nir_cf_node_as_block(nir_cf_node_next(&main_loop->cf_node));
++   nir_def *else_vals[MAX_LOOP_PHIS];
++   for (unsigned k = 0; k < num_phis; k++)
++      else_vals[k] = init_vals[k];
++
++   if (do_trip3) {
++      nir_push_else(&b, guard_if);
++      nir_if *t3_if = nir_push_if(&b, is_trip3);
++      nir_block *t3_then = nir_if_first_then_block(t3_if);
++      nir_def *t3_cur[MAX_LOOP_PHIS];
++      for (unsigned k = 0; k < num_phis; k++)
++         t3_cur[k] = init_vals[k];
++
++      struct hash_table *t3_remap = _mesa_pointer_hash_table_create(NULL);
++      for (unsigned it = 0; it < 3; it++) {
++         _mesa_hash_table_clear(t3_remap, NULL);
++         for (unsigned k = 0; k < num_phis; k++)
++            _mesa_hash_table_insert(t3_remap, &phis[k]->def, t3_cur[k]);
++         ir3_ru_clone_block_non_phis(s, header_blk, t3_then, t3_remap,
++                                     exit_cond_instr, exit_cond_inner);
++         nir_def *next_v[MAX_LOOP_PHIS];
++         for (unsigned k = 0; k < num_phis; k++)
++            next_v[k] = ir3_ru_lookup(t3_remap, back_vals[k]);
++         for (unsigned k = 0; k < num_phis; k++)
++            t3_cur[k] = next_v[k];
++      }
++      _mesa_hash_table_destroy(t3_remap, NULL);
++
++      nir_pop_if(&b, t3_if);
++      nir_block *t3_else = nir_if_first_else_block(t3_if);
++      nir_block *t3_after = nir_cf_node_as_block(nir_cf_node_next(&t3_if->cf_node));
++      for (unsigned k = 0; k < num_phis; k++) {
++         nir_phi_instr *ep = nir_phi_instr_create(s);
++         nir_def_init(&ep->instr, &ep->def,
++                      phis[k]->def.num_components, phis[k]->def.bit_size);
++         nir_phi_instr_add_src(ep, t3_then, t3_cur[k]);
++         nir_phi_instr_add_src(ep, t3_else, init_vals[k]);
++         nir_instr_insert_before_block(t3_after, &ep->instr);
++         else_vals[k] = &ep->def;
++      }
++   }
++
++   nir_pop_if(&b, guard_if);
++   nir_block *else4_blk = nir_if_last_else_block(guard_if);
++   nir_block *after4_blk = nir_cf_node_as_block(nir_cf_node_next(&guard_if->cf_node));
++
++   nir_phi_instr *jps[MAX_LOOP_PHIS];
++   for (unsigned k = 0; k < num_phis; k++) {
++      nir_phi_instr *jp = nir_phi_instr_create(s);
++      nir_def_init(&jp->instr, &jp->def,
++                   phis[k]->def.num_components, phis[k]->def.bit_size);
++      nir_phi_instr_add_src(jp, main_exit_blk, cur_val[k]);
++      nir_phi_instr_add_src(jp, else4_blk, else_vals[k]);
++      nir_instr_insert_before_block(after4_blk, &jp->instr);
++      jps[k] = jp;
++
++      nir_foreach_phi_src(ps, phis[k]) {
++         if (ps->pred == after4_blk || ps->pred == pre_blk) {
++            ps->pred = after4_blk;
++            nir_src_rewrite(&ps->src, &jp->def);
++            break;
++         }
++      }
++   }
++
++   if (skip_rem) {
++      /* Guard scalar remainder `loop` so exact multiples of 4 (and trip==3 when do_trip3)
++       * skip scalar remainder completely! */
++      b.cursor = nir_after_block(after4_blk);
++      nir_def *iv_after4_s = phis[iv_idx]->def.num_components > 1
++                                ? nir_channel(&b, &jps[iv_idx]->def, iv_comp)
++                                : &jps[iv_idx]->def;
++      nir_def *enter_rem = do_trip3
++         ? nir_bcsel(&b, enter4, nir_ine(&b, iv_after4_s, limit4), nir_inot(&b, is_trip3))
++         : nir_bcsel(&b, enter4, nir_ine(&b, iv_after4_s, limit4), nir_imm_true(&b));
++      nir_if *rem_if = nir_push_if(&b, enter_rem);
++      nir_pop_if(&b, rem_if);
++      nir_block *rem_then = nir_if_first_then_block(rem_if);
++      nir_block *rem_else = nir_if_first_else_block(rem_if);
++
++      /* Move `loop` into rem_if->then_list (note: stitch_blocks appends post_loop_blk
++       * instructions into rem_after and unlinks post_loop_blk from the parent CF list!). */
++      nir_cf_list extracted;
++      nir_cf_extract(&extracted, nir_before_cf_node(&loop->cf_node),
++                     nir_after_cf_node(&loop->cf_node));
++      nir_cf_reinsert(&extracted, nir_after_block(rem_then));
++
++      nir_block *rem_after = nir_cf_node_as_block(nir_cf_node_next(&rem_if->cf_node));
++      nir_block *rem_pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
++      nir_block *rem_exit = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
++      for (unsigned k = 0; k < num_phis; k++) {
++         bool found_rem_pre = false;
++         nir_foreach_phi_src(ps, phis[k]) {
++            if (ps->pred == after4_blk || ps->pred == rem_pre) {
++               ps->pred = rem_pre;
++               found_rem_pre = true;
++               break;
++            }
++         }
++         if (!found_rem_pre) {
++            nir_phi_instr_add_src(phis[k], rem_pre, &jps[k]->def);
++         }
++         if (ir3_ru_def_used_outside_loop(back_vals[k], loop)) {
++            nir_phi_instr *rp = nir_phi_instr_create(s);
++            nir_def_init(&rp->instr, &rp->def,
++                         back_vals[k]->num_components, back_vals[k]->bit_size);
++            nir_phi_instr_add_src(rp, rem_exit, back_vals[k]);
++            nir_phi_instr_add_src(rp, rem_else, &jps[k]->def);
++            /* G32/v70 FIX: MUST insert PHI at START of rem_after (BEFORE stitched
++             * post_loop_blk instructions that consume rp->def and any trailing jump!). */
++            nir_instr_insert_before_block(rem_after, &rp->instr);
++
++            /* Rewrite ONLY outside-loop uses of back_vals[k] to rp->def */
++            nir_foreach_use_safe(use, back_vals[k]) {
++               nir_instr *ui = nir_src_use_instr(use);
++               if (ui == &rp->instr)
++                  continue;
++               nir_cf_node *n = &ui->block->cf_node;
++               bool inside = false;
++               while (n) {
++                  if (n == &loop->cf_node) { inside = true; break; }
++                  n = n->parent;
++               }
++               if (!inside)
++                  nir_src_rewrite(use, &rp->def);
++            }
++            nir_foreach_if_use_safe(use, back_vals[k]) {
++               nir_cf_node *n = &nir_src_use_if(use)->cf_node;
++               bool inside = false;
++               while (n) {
++                  if (n == &loop->cf_node) { inside = true; break; }
++                  n = n->parent;
++               }
++               if (!inside)
++                  nir_src_rewrite(use, &rp->def);
++            }
++         }
++      }
++      /* G32/v70 FIX: Advance caller CF-list cursor to rem_after (post_loop_blk was unlinked!). */
++      if (next_cf_out)
++         *next_cf_out = &rem_after->cf_node;
++   }
++
++   loop->partially_unrolled = true;
++   nir_progress(true, impl, nir_metadata_none);
++   if (ir3_runtime_unroll_debug())
++      fprintf(stderr, "[TU_RU] UNROLLED 4x shape=%d step=%u signed=%d incl=%d eq=%d skiprem=%d trip3=%d comp=%u body=%u loads=%u phis=%u\n",
++              shape, step, cmp_info.is_signed, cmp_info.is_inclusive,
++              cmp_info.is_eq, skip_rem, do_trip3, iv_comp,
++              body_instrs, mem_loads, num_phis);
++   return true;
++}
++
++static bool
++ir3_ru_process_cf_list(nir_function_impl *impl, struct exec_list *list,
++                       bool *has_nested_loop_out)
++{
++   bool progress = false;
++   nir_cf_node *cf = exec_list_is_empty(list)
++                        ? NULL
++                        : exec_node_data(nir_cf_node, exec_list_get_head(list), node);
++   while (cf != NULL) {
++      nir_cf_node *next = nir_cf_node_next(cf);
++      if (cf->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(cf);
++         progress |= ir3_ru_process_cf_list(impl, &nif->then_list, has_nested_loop_out);
++         progress |= ir3_ru_process_cf_list(impl, &nif->else_list, has_nested_loop_out);
++      } else if (cf->type == nir_cf_node_loop) {
++         nir_loop *loop = nir_cf_node_as_loop(cf);
++         bool child_has_loop = false;
++         if (!nir_loop_has_continue_construct(loop)) {
++            progress |= ir3_ru_process_cf_list(impl, &loop->body, &child_has_loop);
++            if (!child_has_loop && !loop->partially_unrolled &&
++                loop->control != nir_loop_control_dont_unroll) {
++               nir_metadata_require(impl, nir_metadata_dominance);
++               if (ir3_ru_flatten_nested_guard(impl, loop)) {
++                  progress = true;
++               }
++               if (ir3_ru_flatten_ro_ssbo_guard(impl, loop)) {
++                  progress = true;
++               }
++               if (ir3_ru_unroll_loop_4x(impl, loop, &next)) {
++                  progress = true;
++               }
++            } else if (child_has_loop) {
++               /* G34/v78: Outer tiled loops (e.g. gemm_non_block_size) also contain
++                * guarded RO_SSBO -> store_shared tile loads directly in loop->body. */
++               if (ir3_ru_flatten_ro_ssbo_guard(impl, loop)) {
++                  progress = true;
++               }
++            }
++         }
++         *has_nested_loop_out = true;
++      }
++      cf = next;
++   }
++   return progress;
++}
++
++static bool
++ir3_nir_opt_runtime_unroll(nir_shader *s)
++{
++   if (s->info.stage != MESA_SHADER_COMPUTE || !ir3_runtime_unroll_enabled())
++      return false;
++
++   bool progress = false;
++   nir_foreach_function_impl(impl, s) {
++      bool dummy = false;
++      if (ir3_ru_process_cf_list(impl, &impl->body, &dummy))
++         progress = true;
++   }
++   return progress;
++}
++
+ void
+ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+                       const struct ir3_shader_nir_options *options,
+@@ -1641,6 +4601,8 @@
+       ir3_const_alloc_all_reserved_space(&ir3_const_state_mut(so)->allocs);
+    }
+ 
++   progress |= OPT(s, ir3_nir_opt_runtime_unroll);
++
+    if (progress)
+       ir3_optimize_loop(so->compiler, &optimize_options, s);
+ 
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir.h /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.h
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir.h	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.h	2026-12-30 14:03:57.582971366 +0800
+@@ -215,6 +215,8 @@
+                                         struct ir3_compiler *compiler,
+                                         nir_def *offset, unsigned offset_shift);
+ 
++bool ir3_nir_cap_icache_loop_unroll(nir_shader *nir);
++
+ ENDC;
+ 
+ #endif /* IR3_NIR_H_ */
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir_imul.py /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir_imul.py
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir_imul.py	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir_imul.py	2026-12-30 14:03:57.591050048 +0800
+@@ -12,7 +12,8 @@
+         # with constant folding the (imul24, a, b).  Since this pass is
+         # run late, and this is kinda imul related, this seems like a
+         # good place for it:
+-        (('iadd', ('imul24', 'a', 'b'), 'c'), ('imad24_ir3', 'a', 'b', 'c')),
++        (('iadd', ('imul24(is_only_used_by_iadd)', 'a', 'b'), 'c'), ('imad24_ir3', 'a', 'b', 'c')),
++        (('iadd', ('umul24(is_only_used_by_iadd)', 'a', 'b'), 'c'), ('umad24', 'a', 'b', 'c')),
+ ]
+ 
+ 
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_postsched.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_postsched.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_postsched.c	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_postsched.c	2026-12-30 14:03:57.583012143 +0800
+@@ -51,6 +51,7 @@
+    struct dag *dag;
+ 
+    struct list_head unscheduled_list; /* unscheduled instructions */
++   struct ir3_instruction *last_scheduled;
+ };
+ 
+ struct ir3_postsched_node {
+@@ -126,20 +127,29 @@
+    if (is_meta(instr) && (instr->opc != OPC_META_TEX_PREFETCH))
+       return;
+ 
++   if (!is_meta(instr))
++      ctx->last_scheduled = instr;
++
++   unsigned step = 1u + instr->repeat + n->delay;
++
+    if (is_ss_producer(instr)) {
+       bd->ss_delay = soft_ss_delay(instr);
+    } else if (has_ss_src(instr)) {
+       bd->ss_delay = 0;
+-   } else if (bd->ss_delay > 0) {
+-      bd->ss_delay--;
++   } else if (bd->ss_delay > step) {
++      bd->ss_delay -= step;
++   } else {
++      bd->ss_delay = 0;
+    }
+ 
+    if (is_sy_producer(instr)) {
+       bd->sy_delay = soft_sy_delay(instr, ctx->block->shader);
+    } else if (has_sy_src(instr)) {
+       bd->sy_delay = 0;
+-   } else if (bd->sy_delay > 0) {
+-      bd->sy_delay--;
++   } else if (bd->sy_delay > step) {
++      bd->sy_delay -= step;
++   } else {
++      bd->sy_delay = 0;
+    }
+ }
+ 
+@@ -270,6 +280,8 @@
+    /* Next prioritize expensive instructions: */
+    foreach_sched_node (n, &ctx->dag->heads) {
+       unsigned d = node_delay_soft(ctx, n);
++      if ((n->instr->flags & IR3_INSTR_SS) && !supports_ss(n->instr))
++         d += 1;
+ 
+       if (d > 0)
+          continue;
+@@ -292,25 +304,71 @@
+     * while we wait). We also allow a small amount of nops, to prefer now-nops
+     * over future-nops up to a point, as that gives better results.
+     */
++   struct ir3_instruction *last = ctx->last_scheduled;
+    unsigned chosen_delay = 0;
++   bool chosen_rpt_cont = false;
+    foreach_sched_node (n, &ctx->dag->heads) {
+       unsigned d = node_delay_soft(ctx, n);
++      bool needs_ss_nop = (n->instr->flags & IR3_INSTR_SS) && !supports_ss(n->instr);
++      if (needs_ss_nop)
++         d += 1;
+ 
+       if (d > 3)
+          continue;
+ 
++      bool rpt_cont = false;
++      if (d == 0 && last && n->instr->opc == last->opc &&
++          n->instr->dsts_count == 1 && last->dsts_count == 1 &&
++          is_dest_gpr(n->instr->dsts[0]) && is_dest_gpr(last->dsts[0]) &&
++          n->instr->dsts[0]->num == last->dsts[0]->num + last->repeat + 1 &&
++          (n->instr->dsts[0]->flags & (IR3_REG_HALF | IR3_REG_SHARED)) ==
++             (last->dsts[0]->flags & (IR3_REG_HALF | IR3_REG_SHARED))) {
++         rpt_cont = true;
++      } else if (d == 0 && last && last->opc == OPC_STC && n->instr->opc == OPC_STC &&
++                 last->srcs_count == 2 && n->instr->srcs_count == 2 &&
++                 last->cat6.type == TYPE_U32 && n->instr->cat6.type == TYPE_U32 &&
++                 last->cat6.iim_val + n->instr->cat6.iim_val <= 4 &&
++                 n->instr->cat6.dst_offset == last->cat6.dst_offset + last->cat6.iim_val &&
++                 n->instr->srcs[1]->num == last->srcs[1]->num + last->cat6.iim_val &&
++                 (n->instr->srcs[1]->flags & (IR3_REG_SHARED | IR3_REG_HALF)) ==
++                    (last->srcs[1]->flags & (IR3_REG_SHARED | IR3_REG_HALF))) {
++         rpt_cont = true;
++      }
++
+       if (!chosen || d < chosen_delay) {
+          chosen = n;
+          chosen_delay = d;
++         chosen_rpt_cont = rpt_cont;
+          continue;
+       }
+ 
+       if (d > chosen_delay)
+          continue;
+ 
+-      if (chosen->max_delay < n->max_delay) {
++      bool better = false;
++      bool n_can_group = ir3_supports_rpt(ctx->v->compiler, n->instr->opc) || n->instr->opc == OPC_STC;
++      bool c_can_group = ir3_supports_rpt(ctx->v->compiler, chosen->instr->opc) || chosen->instr->opc == OPC_STC;
++      if (rpt_cont && !chosen_rpt_cont && n_can_group &&
++          n->max_delay + 2u >= chosen->max_delay) {
++         better = true;
++      } else if (chosen_rpt_cont && !rpt_cont && c_can_group &&
++                 chosen->max_delay + 2u >= n->max_delay) {
++         better = false;
++      } else if (chosen->max_delay < n->max_delay) {
++         better = true;
++      } else if (chosen->max_delay == n->max_delay) {
++         if (rpt_cont && !chosen_rpt_cont) {
++            better = true;
++         } else if (!rpt_cont && !chosen_rpt_cont &&
++                    n->instr->opc == OPC_STC && chosen->instr->opc == OPC_STC &&
++                    n->instr->cat6.dst_offset < chosen->instr->cat6.dst_offset) {
++            better = true;
++         }
++      }
++      if (better) {
+          chosen = n;
+          chosen_delay = d;
++         chosen_rpt_cont = rpt_cont;
+       }
+    }
+ 
+@@ -319,11 +377,16 @@
+       return chosen->instr;
+    }
+ 
+-   /* Otherwise choose leader with maximum cost:
+-    */
++   /* Otherwise choose leader with maximum cost (avoiding unnecessary (sy)/(ss)nop): */
++   bool chosen_ss_nop = true;
+    foreach_sched_node (n, &ctx->dag->heads) {
+-      if (!chosen || chosen->max_delay < n->max_delay)
++      bool n_ss_nop = (n->instr->flags & IR3_INSTR_SS) && !supports_ss(n->instr);
++      if (!chosen ||
++          (chosen_ss_nop && !n_ss_nop) ||
++          (chosen_ss_nop == n_ss_nop && chosen->max_delay < n->max_delay)) {
+          chosen = n;
++         chosen_ss_nop = n_ss_nop;
++      }
+    }
+ 
+    if (chosen) {
+@@ -512,16 +575,57 @@
+ }
+ 
+ static void
+-calculate_forward_deps(struct ir3_postsched_ctx *ctx)
++calculate_forward_deps(struct ir3_postsched_ctx *ctx,
++                       struct ir3_postsched_deps_state *state)
+ {
+-   struct ir3_postsched_deps_state state = {
+-      .ctx = ctx,
+-      .direction = F,
+-      .merged = ctx->v->mergedregs,
+-   };
++   memset(state, 0, sizeof(*state));
++   state->ctx = ctx;
++   state->direction = F;
++   state->merged = ctx->v->mergedregs;
+ 
+    foreach_instr (instr, &ctx->unscheduled_list) {
+-      calculate_deps(&state, instr->data);
++      calculate_deps(state, instr->data);
++   }
++}
++
++static void
++seed_liveout_consumer_delay(struct ir3_postsched_ctx *ctx,
++                            struct ir3_postsched_deps_state *fwd,
++                            struct ir3_instruction *consumer,
++                            unsigned dist)
++{
++   if (!consumer || is_meta(consumer) ||
++       consumer->opc == OPC_END || consumer->opc == OPC_CHMASK)
++      return;
++   struct ir3_compiler *compiler = ctx->v->compiler;
++   foreach_src_n (reg, src_n, consumer) {
++      if (reg->flags & (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_DUMMY | IR3_REG_RELATIV))
++         continue;
++      unsigned size = reg_elem_size(reg);
++      u_foreach_bit (b, reg->wrmask) {
++         enum ir3_reg_file file;
++         unsigned offset = ir3_reg_file_offset(reg, reg->num + b, fwd->merged, &file);
++         struct ir3_postsched_node **regs = NULL;
++         unsigned max_len = 0;
++         switch (file) {
++         case IR3_FILE_FULL:   regs = fwd->regs;        max_len = ARRAY_SIZE(fwd->regs); break;
++         case IR3_FILE_HALF:   regs = fwd->half_regs;   max_len = ARRAY_SIZE(fwd->half_regs); break;
++         case IR3_FILE_SHARED: regs = fwd->shared_regs; max_len = ARRAY_SIZE(fwd->shared_regs); break;
++         case IR3_FILE_NONGPR: regs = fwd->nongpr_regs; max_len = ARRAY_SIZE(fwd->nongpr_regs); break;
++         }
++         for (unsigned i = 0; i < size && offset + i < max_len; i++) {
++            struct ir3_postsched_node *dep = regs[offset + i];
++            if (!dep || is_meta(dep->instr))
++               continue;
++            unsigned d = ir3_delayslots(compiler, dep->instr, consumer, src_n, false);
++            if (is_sy_producer(dep->instr))
++               d = MAX2(d, soft_sy_delay(dep->instr, ctx->block->shader));
++            if (needs_ss(compiler, dep->instr, consumer))
++               d = MAX2(d, soft_ss_delay(dep->instr));
++            if (d > dist)
++               dep->max_delay = MAX2(dep->max_delay, d - dist);
++         }
++      }
+    }
+ }
+ 
+@@ -581,16 +685,81 @@
+    n->max_delay = MAX2(n->max_delay, max_delay);
+ }
+ 
++
++static bool
++ps_const_write_range(const struct ir3_instruction *instr,
++                     unsigned *start, unsigned *end)
++{
++   if (instr->opc == OPC_STC) {
++      *start = instr->cat6.dst_offset;
++      *end = *start + instr->cat6.iim_val;
++      return true;
++   }
++   if (instr->opc == OPC_LDC_K) {
++      *start = instr->cat6.dst_offset;
++      *end = *start + instr->cat6.iim_val * 4u;
++      return true;
++   }
++   return false;
++}
++
++static bool
++ps_barrier_depends_on(const struct ir3_instruction *instr,
++                      const struct ir3_instruction *prior)
++{
++   if (((instr->barrier_class & IR3_BARRIER_EVERYTHING) &&
++        (prior->barrier_class || prior->barrier_conflict)) ||
++       ((prior->barrier_class & IR3_BARRIER_EVERYTHING) &&
++        (instr->barrier_class || instr->barrier_conflict)))
++      return true;
++
++   /* Conservative: also check reverse conflict if either has barrier_class == 0 (like OPC_STC) */
++   if ((instr->barrier_class & prior->barrier_conflict) ||
++       (prior->barrier_class & instr->barrier_conflict)) {
++      /* Disjoint static CONST_W (stc / ldc.k) never alias */
++      if (!(instr->barrier_class & ~IR3_BARRIER_CONST_W) &&
++          !(prior->barrier_class & ~IR3_BARRIER_CONST_W) &&
++          (instr->barrier_conflict == IR3_BARRIER_CONST_W) &&
++          (prior->barrier_conflict == IR3_BARRIER_CONST_W)) {
++         unsigned s1, e1, s2, e2;
++         if (ps_const_write_range(instr, &s1, &e1) &&
++             ps_const_write_range(prior, &s2, &e2) &&
++             (e1 <= s2 || e2 <= s1)) {
++            return false;
++         }
++      }
++      return true;
++   }
++   return false;
++}
++
+ static void
+-sched_dag_init(struct ir3_postsched_ctx *ctx)
++sched_dag_init(struct ir3_postsched_ctx *ctx,
++               struct ir3_instruction *terminator)
+ {
+    ctx->dag = dag_create(ctx->mem_ctx);
+ 
+    foreach_instr (instr, &ctx->unscheduled_list)
+       sched_node_init(ctx, instr);
+ 
+-   calculate_forward_deps(ctx);
++   struct ir3_postsched_deps_state fwd_state;
++   calculate_forward_deps(ctx, &fwd_state);
+    calculate_reverse_deps(ctx);
++   seed_liveout_consumer_delay(ctx, &fwd_state, terminator, 0);
++   for (unsigned s = 0; s < 2; s++) {
++      struct ir3_block *succ = ctx->block->successors[s];
++      if (!succ || succ == ctx->block)
++         continue;
++      unsigned pos = 0;
++      foreach_instr (sinstr, &succ->instr_list) {
++         if (is_meta(sinstr))
++            continue;
++         seed_liveout_consumer_delay(ctx, &fwd_state, sinstr, pos);
++         pos += 1u + sinstr->repeat;
++         if (pos >= 6u)
++            break;
++      }
++   }
+ 
+    /*
+     * To avoid expensive texture fetches, etc, from being moved ahead
+@@ -624,15 +793,38 @@
+          if (src->flags & IR3_INSTR_UNUSED)
+             continue;
+ 
+-         struct ir3_postsched_node *sn = src->data;
+-
+-         /* don't consider dependencies in other blocks: */
+-         if (src->block != instr->block)
++         /* Post-RA barrier relaxation: skip artificial Read-vs-Read and disjoint
++          * CONST_W false-deps from ir3_sched_add_deps; exact true barrier deps
++          * are rebuilt below while preserving all non-barrier (const/spill) deps.
++          */
++         if ((src->barrier_class || src->barrier_conflict) &&
++             (instr->barrier_class || instr->barrier_conflict) &&
++             !ps_barrier_depends_on(instr, src))
+             continue;
+ 
++         struct ir3_postsched_node *sn = src->data;
+          dag_add_edge_max_data(&sn->dag, &n->dag, 0);
+       }
+ 
++      if (instr->barrier_class || instr->barrier_conflict) {
++         struct list_head *prev = instr->node.prev;
++         while (prev != &ctx->unscheduled_list) {
++            struct ir3_instruction *pi = list_entry(prev, struct ir3_instruction, node);
++            prev = prev->prev;
++            if (is_meta(pi))
++               continue;
++            if (!(pi->barrier_class || pi->barrier_conflict))
++               continue;
++            if (ps_barrier_depends_on(instr, pi)) {
++               struct ir3_postsched_node *pn = pi->data;
++               dag_add_edge_max_data(&pn->dag, &n->dag, 0);
++               if (instr->barrier_class && instr->barrier_class == pi->barrier_class &&
++                   !(instr->barrier_class & (IR3_BARRIER_ARRAY_R | IR3_BARRIER_ARRAY_W | IR3_BARRIER_CONST_W)))
++                  break;
++            }
++         }
++      }
++
+       if (is_input(instr)) {
+          util_dynarray_append(&inputs, instr);
+       } else if (is_kill_or_demote(instr)) {
+@@ -727,7 +919,8 @@
+       }
+    }
+ 
+-   sched_dag_init(ctx);
++   ctx->last_scheduled = NULL;
++   sched_dag_init(ctx, terminator);
+ 
+    /* First schedule all meta:input instructions, followed by
+     * tex-prefetch.  We want all of the instructions that load
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_ra.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_ra.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_ra.c	2026-12-02 02:19:55.077759611 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_ra.c	2026-12-30 14:03:57.599011439 +0800
+@@ -359,6 +359,9 @@
+    struct ra_block_state *blocks;
+ 
+    bool merged_regs;
++   unsigned war_seq;
++   unsigned war_cooldown[RA_MAX_FILE_SIZE];
++   unsigned shared_war_cooldown[RA_MAX_FILE_SIZE];
+ };
+ 
+ #define foreach_interval(interval, file)                                       \
+@@ -1319,6 +1322,21 @@
+ /* Try to find free space for a register without shuffling anything. This uses
+  * a round-robin algorithm to reduce false dependencies.
+  */
++static inline bool
++is_reg_in_war_cooldown(struct ra_ctx *ctx, struct ra_file *file,
++                       physreg_t pr, unsigned size)
++{
++   const unsigned *tbl = (file == &ctx->full) ? ctx->war_cooldown :
++                         (file == &ctx->shared) ? ctx->shared_war_cooldown : NULL;
++   if (!tbl)
++      return false;
++   for (unsigned i = 0; i < size && pr + i < RA_MAX_FILE_SIZE; i++) {
++      if (tbl[pr + i] > ctx->war_seq)
++         return true;
++   }
++   return false;
++}
++
+ static physreg_t
+ find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
+               struct ir3_register *dst, unsigned file_size, unsigned size,
+@@ -1336,30 +1354,38 @@
+    unsigned start = align(file->start, alignment);
+    if (start + size > file_size)
+       start = 0;
+-   unsigned candidate = start;
+-   do {
+-      bool is_available = true;
+-      for (unsigned i = 0; i < size; i++) {
+-         if (!BITSET_TEST(available, candidate + i)) {
++   bool try_avoid_war = (file == &ctx->full || file == &ctx->shared);
++   for (int pass = try_avoid_war ? 0 : 1; pass < 2; pass++) {
++      bool avoid_war = (pass == 0);
++      unsigned candidate = start;
++      do {
++         bool is_available = true;
++         for (unsigned i = 0; i < size; i++) {
++            if (!BITSET_TEST(available, candidate + i)) {
++               is_available = false;
++               break;
++            }
++         }
++         if (is_available && avoid_war &&
++             is_reg_in_war_cooldown(ctx, file, candidate, size)) {
+             is_available = false;
+-            break;
+          }
+-      }
+ 
+-      if (is_available) {
+-         is_available =
+-            !check_dst_overlap(ctx, file, dst, candidate, candidate + size);
+-      }
++         if (is_available) {
++            is_available =
++               !check_dst_overlap(ctx, file, dst, candidate, candidate + size);
++         }
+ 
+-      if (is_available) {
+-         file->start = (candidate + size) % file_size;
+-         return candidate;
+-      }
++         if (is_available) {
++            file->start = (candidate + size) % file_size;
++            return candidate;
++         }
+ 
+-      candidate += alignment;
+-      if (candidate + size > file_size)
+-         candidate = 0;
+-   } while (candidate != start);
++         candidate += alignment;
++         if (candidate + size > file_size)
++            candidate = 0;
++      } while (candidate != start);
++   }
+ 
+    return (physreg_t)~0;
+ }
+@@ -1379,6 +1405,7 @@
+          physreg_t src_physreg = ra_interval_get_physreg(src_interval);
+          if (src_physreg % reg_elem_size(reg) == 0 &&
+              src_physreg + size <= file_size &&
++             !is_reg_in_war_cooldown(ctx, file, src_physreg, size) &&
+              get_reg_specified(ctx, file, reg, src_physreg, false))
+             return src_physreg;
+       }
+@@ -1786,6 +1813,27 @@
+       assign_src(ctx, instr, src);
+    }
+ 
++   if (!is_meta(instr)) {
++      ctx->war_seq++;
++      if (is_war_hazard_producer(instr)) {
++         unsigned cool = is_sy_producer(instr) ? 16u : 10u;
++         unsigned cool_until = ctx->war_seq + cool;
++         ra_foreach_src (src, instr) {
++            struct ra_file *sf = ra_get_file(ctx, src);
++            unsigned *tbl = (sf == &ctx->full) ? ctx->war_cooldown :
++                            (sf == &ctx->shared) ? ctx->shared_war_cooldown : NULL;
++            if (tbl) {
++               physreg_t pr = ra_reg_get_physreg(src);
++               unsigned sz = reg_size(src);
++               for (unsigned i = 0; i < sz && pr + i < RA_MAX_FILE_SIZE; i++) {
++                  if (tbl[pr + i] < cool_until)
++                     tbl[pr + i] = cool_until;
++               }
++            }
++         }
++      }
++   }
++
+    /* Now finally insert the destination into the map. */
+    ra_foreach_dst (dst, instr) {
+       insert_dst(ctx, dst);
+@@ -2384,6 +2432,9 @@
+       ctx->full.start = 0;
+       ctx->half.start = 0;
+       ctx->shared.start = 0;
++      ctx->war_seq = 0;
++      memset(ctx->war_cooldown, 0, sizeof(ctx->war_cooldown));
++      memset(ctx->shared_war_cooldown, 0, sizeof(ctx->shared_war_cooldown));
+ 
+       /* However, make sure the file start accounts for defs that are
+        * live-through the preamble (inputs and tex prefetches). If not, this
+@@ -2553,13 +2604,13 @@
+    unsigned reg_independent_max_waves =
+       ir3_get_reg_independent_max_waves(v, double_threadsize);
+    unsigned reg_dependent_max_waves = ir3_get_reg_dependent_max_waves(
+-      v->compiler, reg_count, double_threadsize);
++      v->compiler, v->type, reg_count, double_threadsize);
+    unsigned target_waves =
+       MIN2(reg_independent_max_waves, reg_dependent_max_waves);
+ 
+    while (target <= RA_FULL_SIZE / (2 * 4) &&
+           ir3_should_double_threadsize(v, target) == double_threadsize &&
+-          ir3_get_reg_dependent_max_waves(v->compiler, target,
++          ir3_get_reg_dependent_max_waves(v->compiler, v->type, target,
+                                           double_threadsize) >= target_waves)
+       target++;
+ 
+@@ -2712,6 +2763,9 @@
+    /* Account for the base register, which needs to be available everywhere. */
+    limit->full += 2;
+ 
++   /* Upstream Mesa 93cf589e / T16-4: round full register footprint to vec4 units. */
++   limit->full = ALIGN_POT(limit->full, 2 * 4);
++
+    ralloc_free(ctx);
+ }
+ 
+@@ -2893,6 +2947,7 @@
+ 
+    ctx->full.size = calc_target_full_pressure(v, max_pressure.full);
+    assert(ctx->full.size <= RA_FULL_SIZE);
++   assert(ctx->full.size >= max_pressure.full);
+    d("full size: %u", ctx->full.size);
+ 
+    if (!v->mergedregs)
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_rpt.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_rpt.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_rpt.c	2026-12-02 02:19:55.077759611 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_rpt.c	2026-12-30 14:03:57.583516053 +0800
+@@ -316,6 +316,332 @@
+ /* Merge compatible instructions in a repetition group into one or more rpt
+  * instructions.
+  */
++
++static void
++reg_half_range(const struct ir3_register *reg, unsigned extra_elems,
++               bool mergedregs, unsigned *lo, unsigned *hi)
++{
++   unsigned elem_sz = (reg->flags & IR3_REG_HALF) ? 1u : (mergedregs ? 2u : 1u);
++   unsigned count = util_last_bit(reg->wrmask);
++   if (count == 0)
++      count = 1;
++   count += extra_elems;
++   *lo = reg->num * elem_sz;
++   *hi = *lo + count * elem_sz;
++}
++
++static bool
++adj_regs_conflict(const struct ir3_register *a, unsigned a_extra,
++                  const struct ir3_register *b, unsigned b_extra,
++                  bool mergedregs)
++{
++   if (a->flags & (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_DUMMY | IR3_REG_RT))
++      return false;
++   if (b->flags & (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_DUMMY | IR3_REG_RT))
++      return false;
++   if ((a->flags & IR3_REG_SHARED) != (b->flags & IR3_REG_SHARED))
++      return false;
++   if (!mergedregs && (a->flags & IR3_REG_HALF) != (b->flags & IR3_REG_HALF))
++      return false;
++   unsigned a_lo, a_hi, b_lo, b_hi;
++   reg_half_range(a, a_extra, mergedregs, &a_lo, &a_hi);
++   reg_half_range(b, b_extra, mergedregs, &b_lo, &b_hi);
++   return a_lo < b_hi && b_lo < a_hi;
++}
++
++static struct ir3_instruction *
++next_non_meta_instr(struct ir3_block *block, struct ir3_instruction *instr)
++{
++   struct list_head *pos = instr->node.next;
++   while (pos != &block->instr_list) {
++      struct ir3_instruction *ni = list_entry(pos, struct ir3_instruction, node);
++      if (!is_meta(ni))
++         return ni;
++      pos = pos->next;
++   }
++   return NULL;
++}
++
++static bool
++instr_would_absorb_inline_nop(struct ir3_compiler *compiler, bool mergedregs,
++                              struct ir3_instruction *producer,
++                              struct ir3_instruction *consumer)
++{
++   if (!consumer)
++      return false;
++   unsigned pcat = opc_cat(producer->opc);
++   if (pcat != 2 && pcat != 3)
++      return false;
++   if (producer->dsts_count != 1)
++      return false;
++   struct ir3_register *pdst = producer->dsts[0];
++   foreach_src_n (src, s, consumer) {
++      if (adj_regs_conflict(pdst, 0, src, 0, mergedregs)) {
++         if (ir3_delayslots(compiler, producer, consumer, s, false) > 0)
++            return true;
++      }
++   }
++   return false;
++}
++
++static bool
++adj_pair_compatible(struct ir3_compiler *compiler, bool mergedregs,
++                    struct ir3_instruction *instr,
++                    struct ir3_instruction *next,
++                    enum rpt_src_type mode[4])
++{
++   if (instr->repeat >= 3 || next->repeat != 0 || instr->nop || next->nop)
++      return false;
++   if (instr->opc != next->opc)
++      return false;
++   if (!ir3_supports_rpt(compiler, instr->opc))
++      return false;
++   unsigned cat = opc_cat(instr->opc);
++   if (cat == 0)
++      return false;
++
++   if (cat == 1 && instr->opc != OPC_MOV)
++      return false;
++   if (instr->dsts_count != 1 || next->dsts_count != 1)
++      return false;
++   if (instr->srcs_count != next->srcs_count || instr->srcs_count == 0 || instr->srcs_count > 4)
++      return false;
++   if (instr->address || next->address)
++      return false;
++   const unsigned ignore_flags = IR3_INSTR_MARK | IR3_INSTR_SS | IR3_INSTR_SY;
++   if ((instr->flags & ~ignore_flags) != (next->flags & ~ignore_flags))
++      return false;
++   if ((instr->flags | next->flags) & (IR3_INSTR_JP | IR3_INSTR_UL))
++      return false;
++
++   struct ir3_register *dst = instr->dsts[0];
++   struct ir3_register *ndst = next->dsts[0];
++   if (!is_dest_gpr(dst) || !is_dest_gpr(ndst))
++      return false;
++   if (reg_num(dst) == REG_A0 || reg_num(ndst) == REG_A0)
++      return false;
++   const unsigned bad_dst = IR3_REG_SHARED | IR3_REG_RELATIV | IR3_REG_ARRAY |
++                            IR3_REG_PREDICATE | IR3_REG_UNIFORM | IR3_REG_RT |
++                            IR3_REG_DUMMY | IR3_REG_EI;
++   if ((dst->flags & bad_dst) || (ndst->flags & bad_dst))
++      return false;
++   if ((dst->flags & IR3_REG_HALF) != (ndst->flags & IR3_REG_HALF))
++      return false;
++   if (dst->tied || ndst->tied)
++      return false;
++
++   unsigned rpt_n = instr->repeat + 1;
++   if (ndst->num != dst->num + rpt_n)
++      return false;
++
++   if (cat == 1) {
++      if (instr->cat1.src_type != next->cat1.src_type ||
++          instr->cat1.dst_type != next->cat1.dst_type ||
++          instr->cat1.round != next->cat1.round)
++         return false;
++   } else if (cat == 2) {
++      if (instr->cat2.condition != next->cat2.condition)
++         return false;
++   } else if (cat == 3) {
++      if (instr->cat3.packed != next->cat3.packed ||
++          instr->cat3.signedness != next->cat3.signedness)
++         return false;
++   }
++
++   for (unsigned i = 0; i < next->deps_count; i++) {
++      if (next->deps[i] == instr)
++         return false;
++   }
++
++   foreach_src_n (src, s, instr) {
++      struct ir3_register *nsrc = next->srcs[s];
++      if (src->tied || nsrc->tied)
++         return false;
++      if (rpt_illegal_src_flags(src) || rpt_illegal_src_flags(nsrc))
++         return false;
++      if (rpt_compatible_src_flags(src) != rpt_compatible_src_flags(nsrc))
++         return false;
++      if ((src->flags & ~(IR3_REG_R | IR3_REG_KILL | IR3_REG_FIRST_KILL)) !=
++          (nsrc->flags & ~(IR3_REG_KILL | IR3_REG_FIRST_KILL)))
++         return false;
++
++      if (adj_regs_conflict(dst, 0, nsrc, 0, mergedregs))
++         return false;
++      if (adj_regs_conflict(src, 0, ndst, 0, mergedregs))
++         return false;
++
++      if (src->flags & IR3_REG_IMMED) {
++         if (supports_imm_r(instr->opc) && nsrc->uim_val == src->uim_val + rpt_n) {
++            if ((src->flags & IR3_REG_R) || instr->repeat == 0)
++               mode[s] = RPT_SET;
++            else
++               return false;
++         } else if (nsrc->uim_val == src->uim_val && !(src->flags & IR3_REG_R)) {
++            mode[s] = RPT_DONT_SET;
++         } else {
++            return false;
++         }
++      } else {
++         if (nsrc->num == src->num + rpt_n) {
++            if ((src->flags & IR3_REG_R) || instr->repeat == 0)
++               mode[s] = RPT_SET;
++            else
++               return false;
++         } else if (nsrc->num == src->num && !(src->flags & IR3_REG_R)) {
++            mode[s] = RPT_DONT_SET;
++         } else {
++            return false;
++         }
++      }
++   }
++   return true;
++}
++
++static bool
++can_coalesce_adj_pair(struct ir3_block *block, struct ir3_compiler *compiler,
++                      bool mergedregs,
++                      struct ir3_instruction *instr,
++                      struct ir3_instruction *next)
++{
++   enum rpt_src_type mode[4];
++   if (!adj_pair_compatible(compiler, mergedregs, instr, next, mode))
++      return false;
++
++   /* Smart inline-nop preservation: for a 2-way cat2/cat3 merge, if `next`
++    * would absorb inline (nop1..3) for the immediately following consumer (and
++    * there isn't a 3rd coalescable instruction after `next`), skip merging so
++    * we don't trade 1 saved ALU instruction for 1 extra standalone NOP.
++    */
++   if (instr->repeat == 0 && (opc_cat(instr->opc) == 2 || opc_cat(instr->opc) == 3)) {
++      struct ir3_instruction *after = next_non_meta_instr(block, next);
++      if (after && instr_would_absorb_inline_nop(compiler, mergedregs, next, after)) {
++         /* Only skip if `after` cannot itself be merged as a 3rd element. */
++         enum rpt_src_type dummy[4];
++         if (!adj_pair_compatible(compiler, mergedregs, next, after, dummy))
++            return false;
++      }
++   }
++
++   foreach_src_n (src, s, instr) {
++      if (mode[s] == RPT_SET) {
++         src->flags |= IR3_REG_R;
++         src->wrmask = inc_wrmask(src->wrmask);
++      }
++   }
++   instr->dsts[0]->wrmask = inc_wrmask(instr->dsts[0]->wrmask);
++   instr->repeat++;
++   instr->flags |= (next->flags & (IR3_INSTR_SS | IR3_INSTR_SY));
++   for (unsigned i = 0; i < next->deps_count; i++) {
++      ir3_instr_add_dep(instr, next->deps[i]);
++   }
++   return true;
++}
++
++static bool
++coalesce_adj_rpt(struct ir3 *ir, struct ir3_shader_variant *v)
++{
++   bool progress = false;
++   bool mergedregs = v->mergedregs;
++   foreach_block (block, &ir->block_list) {
++      struct ir3_instruction *cur = NULL;
++      foreach_instr_safe (instr, &block->instr_list) {
++         if (is_meta(instr))
++            continue;
++         if (cur && can_coalesce_adj_pair(block, v->compiler, mergedregs, cur, instr)) {
++            ir3_instr_remove(instr);
++            progress = true;
++            continue;
++         }
++         cur = instr;
++      }
++   }
++   return progress;
++}
++
++
++static bool
++can_coalesce_adj_stc(struct ir3_instruction *cur, struct ir3_instruction *next)
++{
++   if (cur->opc != OPC_STC || next->opc != OPC_STC)
++      return false;
++   if (cur->srcs_count != 2 || next->srcs_count != 2)
++      return false;
++   if (cur->cat6.type != TYPE_U32 || next->cat6.type != TYPE_U32)
++      return false;
++   if (next->flags & IR3_INSTR_JP)
++      return false;
++   if ((cur->flags & IR3_INSTR_A1EN) != (next->flags & IR3_INSTR_A1EN))
++      return false;
++   if (cur->address != next->address)
++      return false;
++
++   unsigned n1 = cur->cat6.iim_val;
++   unsigned n2 = next->cat6.iim_val;
++   if (n1 == 0 || n2 == 0 || n1 + n2 > 4)
++      return false;
++
++   unsigned dst1 = cur->cat6.dst_offset;
++   unsigned dst2 = next->cat6.dst_offset;
++   if (dst2 != dst1 + n1)
++      return false;
++   /* Must stay within same 256-dword a1.x const page. */
++   if ((dst1 >> 8) != ((dst1 + n1 + n2 - 1u) >> 8))
++      return false;
++
++   struct ir3_register *s1 = cur->srcs[1];
++   struct ir3_register *s2 = next->srcs[1];
++   if ((s1->flags & (IR3_REG_RELATIV | IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_DUMMY)) ||
++       (s2->flags & (IR3_REG_RELATIV | IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_DUMMY)))
++      return false;
++   if ((s1->flags & (IR3_REG_SHARED | IR3_REG_HALF)) !=
++       (s2->flags & (IR3_REG_SHARED | IR3_REG_HALF)))
++      return false;
++   if (s1->flags & IR3_REG_HALF)
++      return false;
++   if (s2->num != s1->num + n1)
++      return false;
++   /* Keep within shared/full register file bounds. */
++   unsigned max_num = (s1->flags & IR3_REG_SHARED) ? (48u * 4u + 8u * 4u) : (48u * 4u);
++   if (s1->num + n1 + n2 > max_num)
++      return false;
++
++   unsigned total = n1 + n2;
++   cur->cat6.iim_val = total;
++   cur->srcs[1]->wrmask = (1u << total) - 1u;
++   cur->srcs[1]->size = total;
++   cur->flags |= (next->flags & (IR3_INSTR_SS | IR3_INSTR_SY));
++   for (unsigned i = 0; i < next->deps_count; i++) {
++      ir3_instr_add_dep(cur, next->deps[i]);
++   }
++   return true;
++}
++
++static bool
++coalesce_adj_stc(struct ir3 *ir)
++{
++   bool progress = false;
++   foreach_block (block, &ir->block_list) {
++      struct ir3_instruction *cur = NULL;
++      foreach_instr_safe (instr, &block->instr_list) {
++         if (is_meta(instr))
++            continue;
++         if (cur && can_coalesce_adj_stc(cur, instr)) {
++            for (unsigned k = 0; k < block->keeps_count; k++) {
++               if (block->keeps[k] == instr) {
++                  block->keeps[k] = block->keeps[--block->keeps_count];
++                  break;
++               }
++            }
++            ir3_instr_remove(instr);
++            progress = true;
++            continue;
++         }
++         cur = instr;
++      }
++   }
++   return progress;
++}
++
+ bool
+ ir3_merge_rpt(struct ir3 *ir, struct ir3_shader_variant *v)
+ {
+@@ -334,5 +660,7 @@
+       }
+    }
+ 
++   progress |= coalesce_adj_rpt(ir, v);
++   progress |= coalesce_adj_stc(ir);
+    return progress;
+ }
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_sched.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_sched.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_sched.c	2026-12-02 02:19:55.077759611 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_sched.c	2026-12-30 14:03:57.600355312 +0800
+@@ -12,6 +12,14 @@
+ #include "ir3.h"
+ #include "ir3_compiler.h"
+ 
++static _Thread_local int ir3_tight_sy_cap = 0;
++
++void ir3_sched_set_tight_sy_cap(int cap);
++void ir3_sched_set_tight_sy_cap(int cap)
++{
++   ir3_tight_sy_cap = (cap > 0) ? cap : 0;
++}
++
+ #if MESA_DEBUG
+ #define SCHED_DEBUG (ir3_shader_debug & IR3_DBG_SCHEDMSGS)
+ #else
+@@ -72,6 +80,7 @@
+  */
+ 
+ struct ir3_sched_ctx {
++   struct ir3 *ir;
+    struct ir3_compiler *compiler;
+    struct ir3_block *block; /* the current block */
+    struct dag *dag;
+@@ -82,6 +91,8 @@
+    struct ir3_instruction *addr1;     /* current a1.x user, if any */
+    unsigned addr0_uses;               /* number of unscheduled uses of addr0 */
+    unsigned addr1_uses;               /* number of unscheduled uses of addr1 */
++   unsigned addr0_scheduled_uses;     /* number of scheduled uses of addr0 */
++   unsigned addr1_scheduled_uses;     /* number of scheduled uses of addr1 */
+ 
+    struct ir3_instruction *split; /* most-recently-split a0/a1 producer */
+ 
+@@ -161,6 +172,10 @@
+ static void sched_node_add_dep(struct ir3_sched_ctx *ctx,
+                                struct ir3_instruction *instr,
+                                struct ir3_instruction *src, int i);
++static struct ir3_instruction *split_addr(struct ir3_sched_ctx *ctx,
++                                          struct ir3_instruction **addr,
++                                          struct ir3_instruction **users,
++                                          unsigned users_count);
+ 
+ static bool
+ is_scheduled(struct ir3_instruction *instr)
+@@ -256,15 +271,25 @@
+    list_delinit(&instr->node);
+ 
+    if (writes_addr0(instr)) {
+-      assert(ctx->addr0 == NULL);
++      if (ctx->addr0) {
++         split_addr(ctx, &ctx->addr0, ctx->ir->a0_users,
++                    ctx->ir->a0_users_count);
++      }
++
+       ctx->addr0 = instr;
+       ctx->addr0_uses = instr->uses->entries;
++      ctx->addr0_scheduled_uses = 0;
+    }
+ 
+    if (writes_addr1(instr)) {
+-      assert(ctx->addr1 == NULL);
++      if (ctx->addr1) {
++         split_addr(ctx, &ctx->addr1, ctx->ir->a1_users,
++                    ctx->ir->a1_users_count);
++      }
++
+       ctx->addr1 = instr;
+       ctx->addr1_uses = instr->uses->entries;
++      ctx->addr1_scheduled_uses = 0;
+    }
+ 
+    if (reads_addr0(instr)) {
+@@ -273,6 +298,9 @@
+ 
+       if (--ctx->addr0_uses == 0) {
+          ctx->addr0 = NULL;
++         ctx->addr0_scheduled_uses = 0;
++      } else {
++         ctx->addr0_scheduled_uses++;
+       }
+    }
+ 
+@@ -282,6 +310,9 @@
+ 
+       if (--ctx->addr1_uses == 0) {
+          ctx->addr1 = NULL;
++         ctx->addr1_scheduled_uses = 0;
++      } else {
++         ctx->addr1_scheduled_uses++;
+       }
+    }
+ 
+@@ -439,7 +470,7 @@
+     * src args, we would need to do the same for writes_pred()..
+     */
+    if (writes_addr0(instr)) {
+-      struct ir3 *ir = instr->block->shader;
++      struct ir3 *ir = ctx->ir;
+       bool ready = false;
+       for (unsigned i = 0; (i < ir->a0_users_count) && !ready; i++) {
+          struct ir3_instruction *indirect = ir->a0_users[i];
+@@ -448,6 +479,8 @@
+          if (indirect->address->def != instr->dsts[0])
+             continue;
+          ready = could_sched(ctx, indirect, instr);
++         if (ready)
++            break;
+       }
+ 
+       /* nothing could be scheduled, so keep looking: */
+@@ -456,7 +489,7 @@
+    }
+ 
+    if (writes_addr1(instr)) {
+-      struct ir3 *ir = instr->block->shader;
++      struct ir3 *ir = ctx->ir;
+       bool ready = false;
+       for (unsigned i = 0; (i < ir->a1_users_count) && !ready; i++) {
+          struct ir3_instruction *indirect = ir->a1_users[i];
+@@ -465,6 +498,8 @@
+          if (indirect->address->def != instr->dsts[0])
+             continue;
+          ready = could_sched(ctx, indirect, instr);
++         if (ready)
++            break;
+       }
+ 
+       /* nothing could be scheduled, so keep looking: */
+@@ -472,17 +507,19 @@
+          return false;
+    }
+ 
+-   /* if this is a write to address/predicate register, and that
+-    * register is currently in use, we need to defer until it is
+-    * free:
++   /* if this is a write to address register, and that register is currently in
++    * use, we need to defer until it is free. Don't defer it indefinitely,
++    * though, as scheduling a new a0.x write might free up more instructions
++    * that can lower register pressure.
+     */
+-   if (writes_addr0(instr) && ctx->addr0) {
++   if (writes_addr0(instr) && ctx->addr0 && ctx->addr0_scheduled_uses < 4) {
+       assert(ctx->addr0 != instr);
+       notes->addr0_conflict = true;
+       return false;
+    }
+ 
+-   if (writes_addr1(instr) && ctx->addr1) {
++   /* Same as above but allow a1.x writes to be scheduled even earlier. */
++   if (writes_addr1(instr) && ctx->addr1 && ctx->addr1_scheduled_uses < 1) {
+       assert(ctx->addr1 != instr);
+       notes->addr1_conflict = true;
+       return false;
+@@ -499,7 +536,7 @@
+     * TODO we could handle this by false-deps now, probably.
+     */
+    if (is_kill_or_demote(instr)) {
+-      struct ir3 *ir = instr->block->shader;
++      struct ir3 *ir = ctx->ir;
+ 
+       for (unsigned i = 0; i < ir->baryfs_count; i++) {
+          struct ir3_instruction *baryf = ir->baryfs[i];
+@@ -632,12 +669,18 @@
+     * and prevents unacceptably large increases in register pressure from too
+     * many outstanding texture instructions.
+     */
+-   if (ctx->sy_index - ctx->first_outstanding_sy_index >= 8 && is_sy_producer(instr))
++   int sy_cap = (ir3_tight_sy_cap > 0) ? ir3_tight_sy_cap : 8;
++   if (ctx->sy_index - ctx->first_outstanding_sy_index >= sy_cap && is_sy_producer(instr))
+       return true;
+ 
+    if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
+       return true;
+ 
++   if (writes_addr0(instr) && ctx->addr0)
++      return true;
++   if (writes_addr1(instr) && ctx->addr1)
++      return true;
++
+    return false;
+ }
+ 
+@@ -951,6 +994,15 @@
+    /* all remaining indirects remapped to new addr: */
+    *addr = NULL;
+ 
++   assert(new_addr);
++   list_delinit(&new_addr->node);
++   list_addtail(&new_addr->node, &ctx->unscheduled_list);
++
++   /* If we produced a new instruction, do not schedule it next to
++    * guarantee progress.
++    */
++   ctx->split = new_addr;
++
+    return new_addr;
+ }
+ 
+@@ -1204,7 +1256,6 @@
+           */
+          ctx->split = NULL;
+       } else {
+-         struct ir3_instruction *new_instr = NULL;
+          struct ir3 *ir = block->shader;
+ 
+          /* nothing available to schedule.. if we are blocked on
+@@ -1213,11 +1264,9 @@
+           * reg:
+           */
+          if (notes.addr0_conflict) {
+-            new_instr =
+-               split_addr(ctx, &ctx->addr0, ir->a0_users, ir->a0_users_count);
++            split_addr(ctx, &ctx->addr0, ir->a0_users, ir->a0_users_count);
+          } else if (notes.addr1_conflict) {
+-            new_instr =
+-               split_addr(ctx, &ctx->addr1, ir->a1_users, ir->a1_users_count);
++            split_addr(ctx, &ctx->addr1, ir->a1_users, ir->a1_users_count);
+          } else {
+             d("unscheduled_list:");
+             foreach_instr (instr, &ctx->unscheduled_list)
+@@ -1226,16 +1275,6 @@
+             ctx->error = true;
+             return;
+          }
+-
+-         if (new_instr) {
+-            list_delinit(&new_instr->node);
+-            list_addtail(&new_instr->node, &ctx->unscheduled_list);
+-         }
+-
+-         /* If we produced a new instruction, do not schedule it next to
+-          * guarantee progress.
+-          */
+-         ctx->split = new_instr;
+       }
+    }
+ 
+@@ -1250,6 +1289,7 @@
+ {
+    struct ir3_sched_ctx *ctx = rzalloc(NULL, struct ir3_sched_ctx);
+ 
++   ctx->ir = ir;
+    ctx->compiler = ir->compiler;
+ 
+    foreach_block (block, &ir->block_list) {
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir.h /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir.h
+--- /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir.h	2026-12-02 02:19:54.980423321 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir.h	2026-12-30 14:03:57.593383543 +0800
+@@ -6488,6 +6488,12 @@
+     * division lowering
+     */
+    bool allow_fp16;
++
++   /* G14/v35 (!44365): Correct 32-bit udiv in fp32. For hardware where umul_high
++    * expands and frcp/ffma are one instruction. Reciprocal nudged down 8 ulp.
++    * Holds for rcp error in [-128, +8] ulp.
++    */
++   bool fp32_udiv_correction;
+ } nir_lower_idiv_options;
+ 
+ bool nir_lower_idiv(nir_shader *shader, const nir_lower_idiv_options *options);
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir_lower_idiv.c /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_idiv.c
+--- /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir_lower_idiv.c	2026-12-02 02:19:54.985727681 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_idiv.c	2026-12-30 14:03:57.591524018 +0800
+@@ -64,9 +64,52 @@
+    }
+ }
+ 
++/* G14/v35 (!44365): 32-bit udiv when fp32 rcp and fma are cheaper than umul_high.
++ *
++ * emit_udiv() builds a 32.32 reciprocal and applies it with two umul_high.
++ * This path stays in fp32; integer multiplies left are low-32.
++ *
++ *   1. Reciprocal nudged down 8 ulp. Holds for rcp error in [-128, +8] ulp.
++ *   2. -512.0 covers rounding of u2f32(numer) near 2^32.
++ */
++static nir_def *
++emit_udiv_fp32(nir_builder *bld, nir_def *numer, nir_def *denom, bool modulo)
++{
++   nir_def *rcp = nir_frcp(bld, nir_u2f32(bld, denom));
++
++   /* An integer subtract on a positive float's bit pattern steps it down by
++    * that many ulp. The same trick convert_instr_small() uses.
++    */
++   rcp = nir_iadd_imm(bld, rcp, -8);
++
++   nir_def *quotient =
++      nir_f2u32(bld, nir_ffma_weak_imm2(bld, rcp, nir_u2f32(bld, numer),
++                                        -512.0));
++
++   nir_def *remainder = nir_isub(bld, numer, nir_imul(bld, quotient, denom));
++
++   /* First correction: divide the remainder the same way. The bias is one
++    * ulp of a small remainder in fp32 and keeps this step from overshooting
++    * by one.
++    */
++   nir_def *step =
++      nir_f2u32(bld, nir_ffma_weak_imm2(bld, rcp, nir_u2f32(bld, remainder),
++                                        -6.103515625e-05));
++   quotient = nir_uadd_sat(bld, quotient, step);
++   remainder = nir_isub(bld, numer, nir_imul(bld, quotient, denom));
++
++   /* Second correction: at most one off now. */
++   nir_def *ge = nir_uge(bld, remainder, denom);
++   if (modulo)
++      return nir_bcsel(bld, ge, nir_isub(bld, remainder, denom), remainder);
++
++   return nir_uadd_sat(bld, quotient, nir_b2i32(bld, ge));
++}
++
+ /* ported from LLVM's AMDGPUTargetLowering::LowerSDIVREM */
+ static nir_def *
+-emit_idiv(nir_builder *bld, nir_def *numer, nir_def *denom, nir_op op)
++emit_idiv(nir_builder *bld, nir_def *numer, nir_def *denom, nir_op op,
++          const nir_lower_idiv_options *options)
+ {
+    nir_def *lhs = nir_iabs(bld, numer);
+    nir_def *rhs = nir_iabs(bld, denom);
+@@ -76,13 +119,17 @@
+        * and since XOR is bitwise, that's the sign bit of the XOR.
+        */
+       nir_def *d_sign = nir_ilt_imm(bld, nir_ixor(bld, numer, denom), 0);
+-      nir_def *res = emit_udiv(bld, lhs, rhs, false);
++      nir_def *res = options->fp32_udiv_correction
++                        ? emit_udiv_fp32(bld, lhs, rhs, false)
++                        : emit_udiv(bld, lhs, rhs, false);
+       return nir_bcsel(bld, d_sign, nir_ineg(bld, res), res);
+    } else {
+       nir_def *lh_sign = nir_ilt_imm(bld, numer, 0);
+       nir_def *rh_sign = nir_ilt_imm(bld, denom, 0);
+ 
+-      nir_def *res = emit_udiv(bld, lhs, rhs, true);
++      nir_def *res = options->fp32_udiv_correction
++                        ? emit_udiv_fp32(bld, lhs, rhs, true)
++                        : emit_udiv(bld, lhs, rhs, true);
+       res = nir_bcsel(bld, lh_sign, nir_ineg(bld, res), res);
+       if (op == nir_op_imod) {
+          nir_def *cond = nir_ieq_imm(bld, res, 0);
+@@ -147,9 +194,11 @@
+    if (numer->bit_size < 32)
+       return convert_instr_small(b, alu->op, numer, denom, options);
+    else if (alu->op == nir_op_udiv || alu->op == nir_op_umod)
+-      return emit_udiv(b, numer, denom, alu->op == nir_op_umod);
++      return options->fp32_udiv_correction
++                ? emit_udiv_fp32(b, numer, denom, alu->op == nir_op_umod)
++                : emit_udiv(b, numer, denom, alu->op == nir_op_umod);
+    else
+-      return emit_idiv(b, numer, denom, alu->op);
++      return emit_idiv(b, numer, denom, alu->op, options);
+ }
+ 
+ static bool
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir_lower_subgroups.c /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_subgroups.c
+--- /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir_lower_subgroups.c	2026-12-02 02:19:54.993720177 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_subgroups.c	2026-12-30 14:03:57.591342184 +0800
+@@ -1020,7 +1020,10 @@
+       ballot = nir_iand(b, ballot, mask);
+    }
+ 
+-   return all ? nir_ieq_imm(b, ballot, 0) : nir_ine_imm(b, ballot, 0);
++   nir_def *zero = nir_imm_zero(b, options->ballot_components,
++                                options->ballot_bit_size);
++   return all ? nir_ball_iequal(b, ballot, zero)
++              : nir_bany_inequal(b, ballot, zero);
+ }
+ 
+ static nir_def *

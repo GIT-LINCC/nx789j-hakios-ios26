@@ -30,8 +30,8 @@ GB5_BUNDLE = "com.primatelabs.geekbench5"
 GB7_BUNDLE = "com.primatelabs.parkdale"
 
 # Calibrated normalized coordinates on NX789J 1216x2688
-GB5_TAP_COMPUTE = (0.50, 0.525)
-GB5_TAP_RUN = (0.50, 0.688)
+GB5_TAP_COMPUTE = (0.50, 0.565)
+GB5_TAP_RUN = (0.50, 0.700)
 GB7_TAP_GPU = (0.50, 0.630)
 GB7_TAP_RUN = (0.35, 0.495)
 
@@ -338,7 +338,7 @@ def run_gb7(gb7_db: str, out_dir: Path, timeout_s: float, port: str | None) -> d
     wake_and_unlock(port)
     hot_run(
         f'killall "Geekbench 5" "Geekbench 7" Parkdale 2>/dev/null || true; sleep 0.5; '
-        f'uiopen --bundleid {GB7_BUNDLE}; sleep 5.0; '
+        f'uiopen --bundleid {GB7_BUNDLE}; sleep 7.0; '
         f'rwtouch tap {GB7_TAP_GPU[0]} {GB7_TAP_GPU[1]} wait 1.8 '
         f'tap {GB7_TAP_RUN[0]} {GB7_TAP_RUN[1]} wait 0.5',
         port=port,
