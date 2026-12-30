@@ -391,6 +391,11 @@ def gate1_static_and_lf() -> None:
     assert "apple_auth::generate_kbsync" in amtxt and "/kbsync" in amtxt
     assert "rw_ani_derive_login_code" in amtxt and "rw_ani_login_code_ttl_sec" in amtxt and '"/login_code"' in amtxt
     assert 'login_code\\":true' in amtxt
+    # Scope dt:1 strictly to accountsd (never inject dt:1 into appstored native iOS buyProduct UA) + multi-region per-DSID FP auto-enroll
+    assert "rw_store_fp_devtype_wants_dt1" in mtxt
+    assert "rw_fp_dsid_set_contains" in mtxt and "rw_fp_dsid_set_add" in mtxt and "rw_fp_should_auto_enroll_per_dsid" in mtxt
+    assert "g_fp_enroll_done_dsids" in mtxt
+    assert 'access("/private/var/containers/Bundle/Application/.rw_fpdec_armed", F_OK)' not in mtxt
     assert "RW_V55_ANISETTE_HTTP_LOGIC" in amtxt and "recv_http_request" in amtxt
     assert '"/md"' in amtxt and '"/md/start"' in amtxt and '"/md/finish"' in amtxt and '"/md/erase"' in amtxt
     assert '"/store/start"' in amtxt and '"/store/finish"' in amtxt and '"/store/erase"' in amtxt
@@ -648,18 +653,29 @@ int main(void) {
     assert(rw_auth_native_should_fallback_on_status(RW_AUTH_NATIVE_MAC_FAST, 429L, false, 120L) == false);
     assert(rw_auth_native_should_fallback_on_status(RW_AUTH_NATIVE_FAST, 503L, false, 0L) == false);
     {
-        rw_auth_native_guard_t g = { 0LL, 0LL, 0u, 0LL };
+        rw_auth_native_guard_t g = { 0 };
         assert(rw_auth_native_guard_allow(&g, 1000LL) == true);
         assert(rw_auth_native_guard_allow(&g, 2000LL) == true);
         assert(rw_auth_native_guard_allow(&g, 3000LL) == true);
-        /* 4th rapid request within 30s triggers 30s cooldown */
+        /* 4th rapid silent request within 30s triggers 30s local cooldown */
         assert(rw_auth_native_guard_allow(&g, 4000LL) == false);
+        assert(rw_auth_native_guard_rem_ms(&g, 4000LL, false) == 30000LL);
         assert(rw_auth_native_guard_allow(&g, 33999LL) == false);
+        /* Interactive password entry bypasses local silent burst cooldown (bounded 3/30s -> 15s) */
+        assert(rw_auth_native_guard_allow_ex(&g, 5000LL, true) == true);
+        assert(rw_auth_native_guard_allow_ex(&g, 6000LL, true) == true);
+        assert(rw_auth_native_guard_allow_ex(&g, 7000LL, true) == true);
+        assert(rw_auth_native_guard_allow_ex(&g, 8000LL, true) == false);
+        assert(rw_auth_native_guard_rem_ms(&g, 8000LL, true) == 15000LL);
+        assert(rw_auth_native_guard_allow_ex(&g, 23001LL, true) == true);
         assert(rw_auth_native_guard_allow(&g, 34001LL) == true);
-        /* Server Retry-After on empty 200 clamps to 15..180s */
+        /* Server Retry-After on empty 200 clamps to 15..180s and blocks BOTH silent and interactive */
         rw_auth_native_guard_record(&g, 40000LL, 200L, 0UL, 1420L, false);
         assert(rw_auth_native_guard_allow(&g, 40000LL + 179999LL) == false);
+        assert(rw_auth_native_guard_allow_ex(&g, 40000LL + 179999LL, true) == false);
+        assert(rw_auth_native_guard_rem_ms(&g, 40000LL + 100000LL, true) == 80000LL);
         assert(rw_auth_native_guard_allow(&g, 40000LL + 180001LL) == true);
+        assert(rw_auth_native_guard_allow_ex(&g, 40000LL + 180001LL, true) == true);
     }
     {
         char ctag[16];
@@ -710,7 +726,7 @@ int main(void) {
         assert(mkfifo(p_fifo, 0644) == 0);
     }
 
-    assert(rw_auth_native_read_mode_uid(p_miss, auid) == RW_AUTH_NATIVE_MAC_FAST);  /* missing -> default mac-fast */
+    assert(rw_auth_native_read_mode_uid(p_miss, auid) == RW_AUTH_NATIVE_FAST);      /* missing -> default native iOS fast */
     assert(rw_auth_native_read_mode_uid(p_mfast, auid) == RW_AUTH_NATIVE_MAC_FAST);
     assert(rw_auth_native_read_mode_uid(p_fast, auid) == RW_AUTH_NATIVE_FAST);
     assert(rw_auth_native_read_mode_uid(p_ua, auid) == RW_AUTH_NATIVE_ITUNES_UA);
@@ -2203,6 +2219,42 @@ int main(void) {
     assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 12345ULL, 129999LL, 10000LL) == false);
     assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 12345ULL, 130000LL, 10000LL) == true);
     assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 99999ULL, 20000LL, 10000LL) == true);
+
+    /* Store dt:1 accountsd+mac-fast-only gate & multi-region per-DSID FairPlay auto-enroll */
+    {
+        assert(rw_store_fp_devtype_wants_dt1(true, true, true) == true);
+        assert(rw_store_fp_devtype_wants_dt1(true, true, false) == false);   /* default fast mode: no dt:1! */
+        assert(rw_store_fp_devtype_wants_dt1(false, true, true) == false);   /* appstored: never dt:1 */
+        assert(rw_store_fp_devtype_wants_dt1(false, true, false) == false);
+        assert(rw_store_fp_devtype_wants_dt1(true, false, true) == false);
+        assert(rw_store_fp_devtype_wants_dt1(false, false, false) == false);
+
+        uint64_t done_dsids[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+        assert(rw_fp_dsid_set_contains(done_dsids, 4u, 111ULL) == false);
+        assert(rw_fp_dsid_set_contains(NULL, 4u, 111ULL) == false);
+        assert(rw_fp_dsid_set_contains(done_dsids, 4u, 0ULL) == false);
+        assert(rw_fp_dsid_set_add(done_dsids, 4u, 0ULL) == false);
+        assert(rw_fp_dsid_set_add(done_dsids, 4u, 111ULL) == true);
+        assert(rw_fp_dsid_set_add(done_dsids, 4u, 111ULL) == true); /* idempotent */
+        assert(rw_fp_dsid_set_contains(done_dsids, 4u, 111ULL) == true);
+        assert(rw_fp_dsid_set_contains(done_dsids, 4u, 222ULL) == false);
+        /* Multi-region: 1st account (111) done does NOT block 2nd account (222) */
+        assert(rw_fp_should_auto_enroll_per_dsid(true, true, 111ULL, true, done_dsids, 4u, 0ULL, 10000LL, 0LL) == false);
+        assert(rw_fp_should_auto_enroll_per_dsid(true, true, 222ULL, true, done_dsids, 4u, 0ULL, 10000LL, 0LL) == true);
+        assert(rw_fp_should_auto_enroll_per_dsid(false, true, 222ULL, true, done_dsids, 4u, 0ULL, 10000LL, 0LL) == false);
+        assert(rw_fp_should_auto_enroll_per_dsid(true, false, 222ULL, true, done_dsids, 4u, 0ULL, 10000LL, 0LL) == false);
+        assert(rw_fp_should_auto_enroll_per_dsid(true, true, 222ULL, false, done_dsids, 4u, 0ULL, 10000LL, 0LL) == false);
+        assert(rw_fp_should_auto_enroll_per_dsid(true, true, 222ULL, true, done_dsids, 4u, 222ULL, 129999LL, 10000LL) == false);
+        assert(rw_fp_should_auto_enroll_per_dsid(true, true, 222ULL, true, done_dsids, 4u, 222ULL, 130000LL, 10000LL) == true);
+        /* FIFO eviction when full */
+        assert(rw_fp_dsid_set_add(done_dsids, 4u, 222ULL) == true);
+        assert(rw_fp_dsid_set_add(done_dsids, 4u, 333ULL) == true);
+        assert(rw_fp_dsid_set_add(done_dsids, 4u, 444ULL) == true);
+        assert(rw_fp_dsid_set_add(done_dsids, 4u, 555ULL) == true);
+        assert(rw_fp_dsid_set_contains(done_dsids, 4u, 111ULL) == false);
+        assert(rw_fp_dsid_set_contains(done_dsids, 4u, 222ULL) == true);
+        assert(rw_fp_dsid_set_contains(done_dsids, 4u, 555ULL) == true);
+    }
 
     /* P2-8: identityservicesd zero-VM iMessage decision, compact P-256 & zero-PII validation */
     assert(rw_proc_is_identityservicesd_only("identityservicesd") == true);

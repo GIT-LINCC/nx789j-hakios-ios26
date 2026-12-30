@@ -369,22 +369,48 @@ rw_auth_native_should_fallback_on_status(
 
 /*
  * Anti-storm circuit breaker for accountsd POST /auth/v1/native*:
- * - Allows up to 3 requests per 30s sliding window (covers normal interactive login + 2FA/redirect).
- * - Blocks 4th+ rapid request within 30s with a 30s local cooldown (0 packets to Apple).
- * - Immediately respects server Retry-After (clamped 15..180s) on empty-200/429 responses,
- *   and arms a 30s cooldown on unrecovered 429.
+ * - Allows up to 3 silent requests per 30s sliding window; 4th+ trips a 30s local cooldown.
+ * - Interactive user credential entries bypass the local silent burst cooldown (while keeping
+ *   an independent bounded 3/30s -> 15s anti-loop cap), so background silent PET bursts never
+ *   block a real password entry.
+ * - Genuine server-imposed Retry-After / 429 cooldowns (clamped 15..180s) ALWAYS block both
+ *   silent and interactive requests to prevent hammering Apple's rate limiter.
  */
 typedef struct {
 	int64_t cooldown_until_ms;
 	int64_t window_start_ms;
 	uint32_t window_count;
 	int64_t last_ok_ms;
+	int64_t server_cooldown_until_ms;
+	int64_t interactive_cooldown_until_ms;
+	int64_t interactive_window_start_ms;
+	uint32_t interactive_window_count;
 } rw_auth_native_guard_t;
 
 static inline bool
-rw_auth_native_guard_allow(rw_auth_native_guard_t *g, int64_t now_ms)
+rw_auth_native_guard_allow_ex(rw_auth_native_guard_t *g, int64_t now_ms, bool is_interactive)
 {
 	if (g == NULL) return true;
+	if (g->server_cooldown_until_ms > now_ms) {
+		return false;
+	}
+	if (is_interactive) {
+		if (g->interactive_cooldown_until_ms > now_ms) {
+			return false;
+		}
+		if (g->interactive_window_start_ms == 0LL || (now_ms - g->interactive_window_start_ms) >= 30000LL) {
+			g->interactive_window_start_ms = now_ms;
+			g->interactive_window_count = 0u;
+		}
+		if (g->interactive_window_count >= 3u) {
+			g->interactive_cooldown_until_ms = now_ms + 15000LL;
+			g->interactive_window_count = 0u;
+			g->interactive_window_start_ms = 0LL;
+			return false;
+		}
+		g->interactive_window_count++;
+		return true;
+	}
 	if (g->cooldown_until_ms > now_ms) {
 		return false;
 	}
@@ -394,10 +420,30 @@ rw_auth_native_guard_allow(rw_auth_native_guard_t *g, int64_t now_ms)
 	}
 	if (g->window_count >= 3u) {
 		g->cooldown_until_ms = now_ms + 30000LL;
+		g->window_count = 0u;
+		g->window_start_ms = 0LL;
 		return false;
 	}
 	g->window_count++;
 	return true;
+}
+
+static inline bool
+rw_auth_native_guard_allow(rw_auth_native_guard_t *g, int64_t now_ms)
+{
+	return rw_auth_native_guard_allow_ex(g, now_ms, false);
+}
+
+static inline int64_t
+rw_auth_native_guard_rem_ms(const rw_auth_native_guard_t *g, int64_t now_ms, bool is_interactive)
+{
+	if (g == NULL) return 0LL;
+	int64_t until = g->server_cooldown_until_ms;
+	int64_t local_until = is_interactive ? g->interactive_cooldown_until_ms : g->cooldown_until_ms;
+	if (local_until > until) {
+		until = local_until;
+	}
+	return (until > now_ms) ? (until - now_ms) : 0LL;
 }
 
 static inline void
@@ -418,8 +464,14 @@ rw_auth_native_guard_record(rw_auth_native_guard_t *g, int64_t now_ms,
 	} else if (http_status == 429L) {
 		cool_ms = 30000LL;
 	}
-	if (cool_ms > 0LL && (now_ms + cool_ms) > g->cooldown_until_ms) {
-		g->cooldown_until_ms = now_ms + cool_ms;
+	if (cool_ms > 0LL) {
+		int64_t target = now_ms + cool_ms;
+		if (target > g->server_cooldown_until_ms) {
+			g->server_cooldown_until_ms = target;
+		}
+		if (target > g->cooldown_until_ms) {
+			g->cooldown_until_ms = target;
+		}
 	}
 }
 
@@ -452,7 +504,8 @@ rw_auth_native_validate_stat(mode_t mode, uid_t uid, off_t size, uid_t expected_
 
 /*
  * Read auth_native_mode.txt with C1 security invariants:
- * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_MAC_FAST (aligns UA dt:1 with SAP-200;
+ * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_FAST (native iOS UA without dt:1 so Apple
+ *   returns iOS storefront ,29 and refreshes mz_at0-<pod> cookies for native iOS MZBuy;
  *   caller still gates on anisette_url active).
  * - Symlink (ELOOP), non-root, group/world-writable, FIFO, directory, oversized (>64 B), or I/O error
  *   -> fail-closed RW_AUTH_NATIVE_OFF.
@@ -470,7 +523,7 @@ rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
 		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	} while (fd < 0 && errno == EINTR);
 	if (fd < 0) {
-		return (errno == ENOENT) ? RW_AUTH_NATIVE_MAC_FAST : RW_AUTH_NATIVE_OFF;
+		return (errno == ENOENT) ? RW_AUTH_NATIVE_FAST : RW_AUTH_NATIVE_OFF;
 	}
 	if (fstat(fd, &st) != 0 ||
 	    !rw_auth_native_validate_stat(st.st_mode, st.st_uid, st.st_size, expected_uid)) {

@@ -4778,6 +4778,90 @@ rw_ids_pnr_resolve_validation_mode(bool is_ids, long configured_mode, long orig_
 	}
 	return orig_mode;
 }
+
+/*
+ * Store FairPlay device-type ("dt:1") process & mode scope:
+ * Native iOS /auth/v1/native/fast and MZBuy MUST NOT inject "(dt:1)" into AMSUserAgent/SSDevice:
+ * - In appstored, "(dt:1)" triggers MZBuy AMSErrorDomain Code=305 ("Fairplay 故障").
+ * - In accountsd default mode ("fast"), "(dt:1)" makes Apple return macOS ",13" storefront and
+ *   "mz_at0_fr" instead of refreshing iOS "mz_at0-<pod>", causing MZBuy failureType=2071
+ *   (BadPasswordToken_message).
+ * Only emit "(dt:1)" in accountsd when an administrator explicitly opts into "mac-fast" mode.
+ */
+static inline __attribute__((unused)) bool
+rw_store_fp_devtype_wants_dt1(bool is_accountsd, bool anisette_configured, bool is_mac_fast_mode)
+{
+	return is_accountsd && anisette_configured && is_mac_fast_mode;
+}
+
+/*
+ * Multi-region FairPlay auto-enroll per-DSID latch:
+ * appstored (uid=501) cannot inspect root-only /private/var/hakios/fairplay/, so it must NOT
+ * block 2nd-region accounts on the global .rw_fpdec_armed file. Instead, appstored latches
+ * completed DSIDs in an 8-slot set and lets redwood_anisetted authoritatively gate per-DSID.
+ */
+static inline __attribute__((unused)) bool
+rw_fp_dsid_set_contains(const uint64_t *slots, size_t cap, uint64_t dsid)
+{
+	if (slots == NULL || cap == 0u || dsid == 0ULL) {
+		return false;
+	}
+	for (size_t i = 0u; i < cap; i++) {
+		if (slots[i] == dsid) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_fp_dsid_set_add(uint64_t *slots, size_t cap, uint64_t dsid)
+{
+	if (slots == NULL || cap == 0u || dsid == 0ULL) {
+		return false;
+	}
+	for (size_t i = 0u; i < cap; i++) {
+		if (slots[i] == dsid) {
+			return true;
+		}
+	}
+	for (size_t i = 0u; i < cap; i++) {
+		if (slots[i] == 0ULL) {
+			slots[i] = dsid;
+			return true;
+		}
+	}
+	for (size_t i = 1u; i < cap; i++) {
+		slots[i - 1u] = slots[i];
+	}
+	slots[cap - 1u] = dsid;
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_fp_should_auto_enroll_per_dsid(
+    bool is_appstored,
+    bool loopback,
+    uint64_t dsid,
+    bool has_xtoken,
+    const uint64_t *done_slots,
+    size_t done_cap,
+    uint64_t last_attempt_dsid,
+    int64_t now_ms,
+    int64_t last_attempt_ms)
+{
+	if (!is_appstored || !loopback || dsid == 0ULL || !has_xtoken) {
+		return false;
+	}
+	if (rw_fp_dsid_set_contains(done_slots, done_cap, dsid)) {
+		return false;
+	}
+	if (last_attempt_dsid == dsid && last_attempt_ms > 0LL &&
+	    now_ms >= last_attempt_ms && (now_ms - last_attempt_ms) < 120000LL) {
+		return false;
+	}
+	return true;
+}
 /* END RW_V54_AUTH_LOGIC */
 
 #define RW_STORE_CONSOLE_LOG_PRIMARY "/private/var/tmp/store_console.log"
@@ -6116,12 +6200,22 @@ hook_kb_import_div(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
 
 static NSString *rw_anisette_configured_url(void);
 
+static bool
+rw_accountsd_wants_dt1_live(void)
+{
+	if (!g_is_accountsd || rw_anisette_configured_url() == nil) {
+		return false;
+	}
+	rw_auth_native_mode_t m = rw_auth_native_read_mode_uid(RW_AUTH_NATIVE_MODE_PATH, (uid_t)0);
+	return rw_store_fp_devtype_wants_dt1(true, true, m == RW_AUTH_NATIVE_MAC_FAST);
+}
+
 static id (*orig_ss_fp_devtype)(id, SEL);
 static id
 hook_ss_fp_devtype(id self, SEL _cmd)
 {
 	if (!rw_fp_can_probe_native()) {
-		if (g_is_store_proc && rw_anisette_configured_url() != nil) {
+		if (rw_accountsd_wants_dt1_live()) {
 			return @"dt:1";
 		}
 		return nil;
@@ -7084,18 +7178,16 @@ hook_fp_devtype(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-	if (rw_anisette_configured_url() != nil) {
-		return @"dt:1";
-	}
 	return @"REDWOOD-STORE-CLIENT";
 }
 
 /*
  * accountsd-specific -[AMSUserAgent _sharedComponentFairPlayDeviceType]:
  * 23G90 AppleMediaServices (0x1932ea7a0) formats "dt:%lu" or returns nil when
- * AMSFairPlayGetDeviceType fails (-42184). When our local Anisette/SAP-200 relay
- * is active, return "dt:1" (SapPlatform::macos = 1) so AMS User-Agent matches
- * sapd-ios SAP-200 signatures; otherwise return nil to suppress -42184 cleanly.
+ * AMSFairPlayGetDeviceType fails (-42184). In default native iOS "fast" mode we
+ * return nil (suppressing -42184 without injecting dt:1, so Apple refreshes iOS
+ * mz_at0-<pod> cookies and ,29 storefront). Only emit "dt:1" if explicitly opted
+ * into "mac-fast" via auth_native_mode.txt.
  */
 static id (*orig_fp_devtype_acd)(id, SEL);
 static id
@@ -7103,7 +7195,7 @@ hook_fp_devtype_accountsd(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-	if (rw_anisette_configured_url() != nil) {
+	if (rw_accountsd_wants_dt1_live()) {
 		return @"dt:1";
 	}
 	return nil;
@@ -7547,16 +7639,48 @@ static NSString *rw_anisette_configured_url(void);
 static NSString *const kRWAuthNativeNoRewriteProp = @"RWAuthNativeNoRewrite";
 static volatile int g_auth_native_log_cnt = 0;
 static pthread_mutex_t g_auth_native_guard_mu = PTHREAD_MUTEX_INITIALIZER;
-static rw_auth_native_guard_t g_auth_native_guard = { 0LL, 0LL, 0u, 0LL };
+static rw_auth_native_guard_t g_auth_native_guard = { 0 };
 
 static bool
-rw_accountsd_auth_guard_try_enter(int64_t *remMsOut)
+rw_accountsd_req_is_interactive(id req)
+{
+	if (req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
+		return false;
+	}
+	NSData *body = ((NSURLRequest *)req).HTTPBody;
+	if (body == nil || body.length == 0u || body.length > 65536u) {
+		return false;
+	}
+	id pl = [NSPropertyListSerialization propertyListWithData:body options:0 format:NULL error:nil];
+	if (![pl isKindOfClass:[NSDictionary class]]) {
+		return false;
+	}
+	NSDictionary *d = (NSDictionary *)pl;
+	id silentObj = d[@"isSilentAuthentication"];
+	if ([silentObj respondsToSelector:@selector(boolValue)] && [silentObj boolValue]) {
+		return false;
+	}
+	id csObj = d[@"credentialSource"];
+	if ([csObj respondsToSelector:@selector(longLongValue)]) {
+		return ([csObj longLongValue] == 0LL);
+	}
+	id credObj = d[@"password"];
+	if ([credObj isKindOfClass:[NSString class]]) {
+		NSString *cs = (NSString *)credObj;
+		if (cs.length > 0u && ![cs hasPrefix:@"PET:"] && ![cs hasPrefix:@"A2K"]) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+rw_accountsd_auth_guard_try_enter(bool isInteractive, int64_t *remMsOut)
 {
 	int64_t now = rw_monotonic_ms();
 	pthread_mutex_lock(&g_auth_native_guard_mu);
-	bool ok = rw_auth_native_guard_allow(&g_auth_native_guard, now);
-	int64_t rem = (!ok && g_auth_native_guard.cooldown_until_ms > now)
-	    ? (g_auth_native_guard.cooldown_until_ms - now) : 0LL;
+	bool ok = rw_auth_native_guard_allow_ex(&g_auth_native_guard, now, isInteractive);
+	int64_t rem = !ok ? rw_auth_native_guard_rem_ms(&g_auth_native_guard, now, isInteractive) : 0LL;
 	pthread_mutex_unlock(&g_auth_native_guard_mu);
 	if (remMsOut != NULL) {
 		*remMsOut = rem;
@@ -8039,19 +8163,19 @@ rw_accountsd_wrap_auth_completion(id sessionSelf, id origReq, id effReq,
 static bool
 rw_accountsd_maybe_shortcircuit_auth(id req, id h2)
 {
+	bool isInteractive = rw_accountsd_req_is_interactive(req);
 	int64_t remMs = 0LL;
-	if (rw_accountsd_auth_guard_try_enter(&remMs)) {
+	if (rw_accountsd_auth_guard_try_enter(isInteractive, &remMs)) {
 		return false;
 	}
 	char line[256];
 	int n = snprintf(line, sizeof(line),
-	    "ts=%lld tag=cb_skip mode=guard path=/auth/v1/native http=0 dt_ms=0 rem_ms=%lld\n",
-	    (long long)time(NULL), (long long)remMs);
+	    "ts=%lld tag=cb_skip mode=guard path=/auth/v1/native http=0 dt_ms=0 rem_ms=%lld ia=%d\n",
+	    (long long)time(NULL), (long long)remMs, isInteractive ? 1 : 0);
 	if (n > 0) {
 		size_t wlen = ((size_t)n >= sizeof(line)) ? (sizeof(line) - 1u) : (size_t)n;
 		rw_store_auth_diag_append(line, wlen);
 	}
-	(void)req;
 	if (h2 != nil) {
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -14758,7 +14882,7 @@ rw_dd_capture_request_headers(id req)
 }
 
 static pthread_mutex_t g_fp_enroll_trig_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_fp_enroll_done_dsid = 0ULL;
+static uint64_t g_fp_enroll_done_dsids[8] = { 0ULL };
 static uint64_t g_fp_enroll_last_dsid = 0ULL;
 static int64_t  g_fp_enroll_last_ms = 0LL;
 
@@ -14767,14 +14891,14 @@ rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHo
 {
 	NSString *baseStr = rw_anisette_configured_url();
 	bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
-	bool armed = (access("/private/var/containers/Bundle/Application/.rw_fpdec_armed", F_OK) == 0);
 	bool has_tok = (xToken != nil && xToken.length > 0 && xToken.length <= 4096);
 	int64_t now_ms = rw_monotonic_ms();
 
 	pthread_mutex_lock(&g_fp_enroll_trig_mu);
-	bool go = rw_fp_should_auto_enroll(
-	    g_is_appstored, loopback, armed, dsid, has_tok,
-	    g_fp_enroll_done_dsid, g_fp_enroll_last_dsid, now_ms, g_fp_enroll_last_ms);
+	bool go = rw_fp_should_auto_enroll_per_dsid(
+	    g_is_appstored, loopback, dsid, has_tok,
+	    g_fp_enroll_done_dsids, sizeof(g_fp_enroll_done_dsids) / sizeof(g_fp_enroll_done_dsids[0]),
+	    g_fp_enroll_last_dsid, now_ms, g_fp_enroll_last_ms);
 	if (go) {
 		g_fp_enroll_last_dsid = dsid;
 		g_fp_enroll_last_ms = now_ms;
@@ -14813,11 +14937,11 @@ rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHo
 			NSData *resp = rw_anisette_http_request(@"POST", enrollUrl, @"application/json", body, 28, 16384u, &status);
 			if (status == 200 || status == 409) {
 				pthread_mutex_lock(&g_fp_enroll_trig_mu);
-				g_fp_enroll_done_dsid = dsid;
+				(void)rw_fp_dsid_set_add(g_fp_enroll_done_dsids,
+				    sizeof(g_fp_enroll_done_dsids) / sizeof(g_fp_enroll_done_dsids[0]), dsid);
 				pthread_mutex_unlock(&g_fp_enroll_trig_mu);
 			}
-			rw_log("redwood_store[appstored]: zero-VM fp auto_enroll dsid=%llu pod=%.12s http=%ld bytes=%lu\n",
-			    (unsigned long long)dsid,
+			rw_log("redwood_store[appstored]: zero-VM fp auto_enroll pod=%.12s http=%ld bytes=%lu\n",
 			    podCopy != nil ? podCopy.UTF8String : "default",
 			    status, (unsigned long)resp.length);
 		}
