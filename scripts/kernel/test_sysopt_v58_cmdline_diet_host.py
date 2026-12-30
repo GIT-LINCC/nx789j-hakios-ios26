@@ -494,6 +494,23 @@ def gate3_cmdline_diet_e2e() -> None:
     for tok in ov_args:
         assert tok in ov_toks, f"Override token dropped: {tok}"
 
+    # Verify NativeMetal mode drops obsolete Turnip CA_DISABLE_FILTER_MERGING=1 by default
+    # while keeping CA_DISABLE_INLINE_SDFS=1 and honoring explicit --add-boot-arg override,
+    # and legacy m2v mode (nativemetal=False) keeps CA_DISABLE_FILTER_MERGING=1 intact.
+    _, m2v_drops = pack.resolve_effective_boot_args(None, None, nativemetal=False)
+    assert "caenv=CA_DISABLE_FILTER_MERGING=1" not in m2v_drops
+    nm_adds, nm_drops = pack.resolve_effective_boot_args(None, None, nativemetal=True)
+    assert "caenv=CA_DISABLE_FILTER_MERGING=1" in nm_drops
+    nm_live = sim_pack(nm_adds, nm_drops, apply_retired=True)
+    nm_toks = set(nm_live.split())
+    assert "caenv=CA_DISABLE_FILTER_MERGING=1" not in nm_toks
+    assert "caenv=CA_DISABLE_INLINE_SDFS=1" in nm_toks
+    nm_ov_adds, nm_ov_drops = pack.resolve_effective_boot_args(
+        ["caenv=CA_DISABLE_FILTER_MERGING=1"], None, nativemetal=True
+    )
+    assert "caenv=CA_DISABLE_FILTER_MERGING=1" not in nm_ov_drops
+    assert "caenv=CA_DISABLE_FILTER_MERGING=1" in nm_ov_adds
+
     print(
         f"  [3/4] cmdline diet E2E PASS: {len(before_live)}->{len(after_live)} B raw "
         f"({eff_before}->{eff_after}/{pack.BOOT_LINE_MAX_EFFECTIVE} B effective, -{saved} B saved, "

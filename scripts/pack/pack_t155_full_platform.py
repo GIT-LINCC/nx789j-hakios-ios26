@@ -128,9 +128,12 @@ CMDLINE_RETIRED_DEFAULT_TOKENS = (
 # v58/v59 production live boot-args promoted to default so standard invocations
 # always keep full 1100 MHz Adreno 830, zero-copy scanout, and Core0 idle
 # (every token remains 100% overridable via --add-boot-arg / --drop-boot-arg).
-# Keep CA_DISABLE_FILTER_MERGING=1 enabled and m2v-dyn-fb=1 OFF by default to prevent
-# QuartzCore merged Liquid Glass / CABackdropLayer GMEM bin-seam black bands (448 px pitch)
-# and chromatic refraction glitches in landscape Control Center / Notification Center.
+# Keep CA_DISABLE_FILTER_MERGING=1 enabled for legacy Turnip/m2v builds (prevents
+# Turnip 448 px GMEM bin-seam black bands in landscape Control Center / NC),
+# while NativeMetal A830 builds drop CA_DISABLE_FILTER_MERGING=1 by default (verified
+# zero black bands/chromatic glitches in portrait & landscape CC/NC/App Switcher,
+# cutting App->Switcher GPU pass time nearly in half: 6.7-7.2 ms -> 3.6 ms).
+# CA_DISABLE_INLINE_SDFS=1 stays enabled on both backends (unsetting triggers 10k submits/5s).
 DEFAULT_LIVE_ADD_BOOT_ARGS = (
     "tu-autotune=0",
     "dadagpu_mhz=1100",
@@ -141,11 +144,16 @@ DEFAULT_LIVE_ADD_BOOT_ARGS = (
 DEFAULT_LIVE_DROP_BOOT_ARGS = (
     "dadagpu_mhz=832",
 )
+DEFAULT_NATIVEMETAL_DROP_BOOT_ARGS = (
+    "caenv=CA_DISABLE_FILTER_MERGING=1",
+)
 
 
 def resolve_effective_boot_args(
     add_boot_args: list[str] | None,
     drop_boot_args: list[str] | None,
+    *,
+    nativemetal: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Merge v58/v59 default live boot-args with explicit CLI overrides."""
     user_add = list(add_boot_args or [])
@@ -165,10 +173,14 @@ def resolve_effective_boot_args(
             eff_add.append(tok)
 
     eff_drop: list[str] = []
-    for tok in DEFAULT_LIVE_DROP_BOOT_ARGS:
+    default_drops = list(DEFAULT_LIVE_DROP_BOOT_ARGS)
+    if nativemetal:
+        default_drops.extend(DEFAULT_NATIVEMETAL_DROP_BOOT_ARGS)
+    for tok in default_drops:
         if tok in user_add_set:
             continue
-        eff_drop.append(tok)
+        if tok not in eff_drop:
+            eff_drop.append(tok)
     for tok in user_drop:
         if tok not in eff_drop:
             eff_drop.append(tok)
@@ -746,7 +758,11 @@ def build_remote_payload(
     audiomxd_sha_str = (audiomxd_dylib_expected_sha or "").lower()
     nativemetal_remote_str = nativemetal_dylib_remote_path or ""
     nativemetal_sha_str = (nativemetal_dylib_expected_sha or "").lower()
-    eff_add_boot_args, eff_drop_boot_args = resolve_effective_boot_args(add_boot_args, drop_boot_args)
+    eff_add_boot_args, eff_drop_boot_args = resolve_effective_boot_args(
+        add_boot_args,
+        drop_boot_args,
+        nativemetal=bool(nativemetal_remote_str),
+    )
     add_args_json = json.dumps(eff_add_boot_args)
     drop_args_json = json.dumps(eff_drop_boot_args)
     retired_args_json = json.dumps(list(CMDLINE_RETIRED_DEFAULT_TOKENS))
