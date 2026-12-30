@@ -1,6 +1,6 @@
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3.c	2026-12-02 02:19:55.072345825 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.c	2026-12-30 14:03:57.596386482 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.c	2026-12-30 15:57:25.086177270 +0800
 @@ -250,12 +250,34 @@
  /* Get the maximum number of waves that could be used even if this shader
   * didn't use any registers.
@@ -81,7 +81,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  }
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3.h /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.h
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3.h	2026-12-02 02:19:55.072345825 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.h	2026-12-30 14:03:57.587126634 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3.h	2026-12-30 15:57:25.077245601 +0800
 @@ -879,6 +879,7 @@
  void *ir3_alloc(struct ir3 *shader, int sz);
  
@@ -132,7 +132,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  static inline bool
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_a6xx.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_a6xx.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_a6xx.c	2026-12-02 02:19:55.072345825 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_a6xx.c	2026-12-30 14:03:57.589589425 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_a6xx.c	2026-12-30 15:57:25.079082384 +0800
 @@ -513,19 +513,19 @@
  
     struct ldg_stg_offset offset = {};
@@ -160,9 +160,99 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
           offset.imm = create_immed(b, full_imm_offset_bytes);
        } else {
           /* The immediate offset does not fit. Generate ldg/stg.a with the
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_array_to_ssa.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_array_to_ssa.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_array_to_ssa.c	2026-12-02 02:19:55.072345825 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_array_to_ssa.c	2026-12-30 15:57:25.079336620 +0800
+@@ -161,10 +161,11 @@
+ static struct ir3_register *
+ lookup_value(struct ir3_register *reg)
+ {
+-   if (!reg)
+-      return NULL;
+-   if (reg->instr->opc == OPC_META_PHI)
+-      return reg->instr->data;
++   /* A removed phi can resolve to another phi that was removed later, so
++    * follow the chain until we reach a definition that is kept (Mesa df84ca3e).
++    */
++   while (reg && reg->instr->opc == OPC_META_PHI && reg->instr->data != reg)
++      reg = reg->instr->data;
+    return reg;
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_cf.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_cf.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_cf.c	2026-12-02 02:19:55.072345825 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_cf.c	2026-12-30 15:57:25.079551112 +0800
+@@ -9,8 +9,8 @@
+ #include "ir3_shader.h"
+ 
+ static bool
+-is_safe_conv(struct ir3_instruction *instr, type_t src_type, opc_t *src_opc,
+-             struct ir3_instruction *src_instr)
++is_safe_conv(struct ir3_instruction *instr, type_t src_type, type_t dst_type,
++             opc_t *src_opc, struct ir3_instruction *src_instr)
+ {
+    if (instr->opc != OPC_MOV)
+       return false;
+@@ -22,6 +22,12 @@
+        full_type(instr->cat1.src_type) != full_type(instr->cat1.dst_type))
+       return false;
+ 
++   /* All uses are retyped to dst_type, so they must convert to the same size
++    * (u8 is a half type, so u16->u8 and u16->u32 can't both fold).
++    */
++   if (type_size(instr->cat1.dst_type) != type_size(dst_type))
++      return false;
++
+    /* mul.s24/u24 always return 32b result regardless of its sources size,
+     * hence we cannot guarantee the high 16b of dst being zero or sign extended.
+     */
+@@ -80,13 +86,14 @@
+ }
+ 
+ static bool
+-all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type)
++all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type,
++                   type_t dst_type)
+ {
+    opc_t opc = conv_src->opc;
+    bool first = true;
+    foreach_ssa_use (use, conv_src) {
+-      opc_t new_opc = opc;
+-      if (!is_safe_conv(use, src_type, &new_opc, conv_src))
++      opc_t new_opc = conv_src->opc;
++      if (!is_safe_conv(use, src_type, dst_type, &new_opc, conv_src))
+          return false;
+       /* Check if multiple uses have conflicting requirements on the opcode.
+        */
+@@ -210,7 +217,7 @@
+ 
+       src->cat1.src_type = conv->cat1.src_type;
+       src->cat1.dst_type = conv->cat1.dst_type;
+-   } else if (!all_uses_safe_conv(src, src_type)) {
++   } else if (!all_uses_safe_conv(src, src_type, conv->cat1.dst_type)) {
+       return false;
+    }
+ 
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_compiler.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_compiler.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_compiler.c	2026-12-02 02:19:55.072345825 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_compiler.c	2026-12-30 15:57:25.079727939 +0800
+@@ -158,7 +158,12 @@
+    .lower_to_scalar = true,
+    .has_imul24 = true,
+    .has_umul24 = true,
+-   .has_umul_16x16 = true,
++   .has_umad24 = true,
++
++   /* umul24 can be fused to umad24; there is no known umad version
++    * that does 16bit * 16bit + 32bit (upstream Mesa 4381ad6f).
++    */
++   .has_umul_16x16 = false,
+    .has_icsel_eqz32 = true,
+    .has_icsel_eqz16 = true,
+    .has_fsub = true,
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_compiler_nir.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_compiler_nir.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-02 02:19:55.073757098 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-30 14:03:57.581867279 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-30 15:57:25.085135165 +0800
 @@ -562,6 +562,83 @@
     return true;
  }
@@ -256,7 +346,23 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
        /* it probably isn't worth emulating these with scalar-only ops */
        alu->op != nir_op_udot_4x8_uadd &&
        alu->op != nir_op_udot_4x8_uadd_sat &&
-@@ -1181,7 +1258,7 @@
+@@ -876,6 +953,15 @@
+          dst = ir3_MAD_S24_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
+       }
+       break;
++   case nir_op_umad24:
++      if (use_shared) {
++         dst = ir3_ADD_U_rpt(b, dst_sz,
++                             ir3_MUL_U24_rpt(b, dst_sz, src[0], 0, src[1], 0),
++                             0, src[2], 0);
++      } else {
++         dst = ir3_MAD_U24_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
++      }
++      break;
+    case nir_op_imul:
+       compile_assert(ctx, alu->def.bit_size == 8 || alu->def.bit_size == 16);
+       dst = ir3_MUL_S24_rpt(b, dst_sz, src[0], 0, src[1], 0);
+@@ -1181,7 +1267,7 @@
     assert(nir_intrinsic_base(intr) == 0);
  
     unsigned ncomp = intr->num_components;
@@ -265,7 +371,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
     struct ir3_instruction *offset =
        ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
     struct ir3_instruction *idx =
-@@ -1216,7 +1293,7 @@
+@@ -1216,7 +1302,7 @@
  
     struct ir3_instruction *addr1 = ir3_create_addr1(&ctx->build, base);
  
@@ -274,7 +380,71 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
     struct ir3_instruction *offset =
        ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
     struct ir3_instruction *idx =
-@@ -2712,7 +2789,7 @@
+@@ -1985,6 +2071,29 @@
+    return info;
+ }
+ 
++/* G31/v69: Adreno 830 (gen >= 8) silicon quirk -- 2-component 32-bit
++ * `isam.v (u32)(xy)` consumes the full 4-component TPL1 cycle budget
++ * (~206 GB/s vs ~408 GB/s for `(x)` and `(xyzw)`). Splitting 2-component
++ * 32-bit `isam.v` into two 1-component `isam.v (u32)(x)` loads at
++ * `imm_offset` and `imm_offset + 1` restores full ~400 GB/s TPL1 throughput
++ * with zero extra address ALU and preserves NIR 4x runtime unrolling.
++ *
++ * Kill-switch: NM_SPLIT_ISAM_V2=0 (or TU_SPLIT_ISAM_V2=0).
++ */
++static bool
++ir3_split_isam_v2_enabled(void)
++{
++   static int cached = -1;
++   int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++   if (v < 0) {
++      const char *env = getenv("NM_SPLIT_ISAM_V2");
++      if (!env || !*env) env = getenv("TU_SPLIT_ISAM_V2");
++      v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
++   }
++   return v != 0;
++}
++
+ static void
+ emit_readonly_load_uav(struct ir3_context *ctx,
+                        nir_intrinsic_instr *intr,
+@@ -1995,6 +2104,33 @@
+                        struct ir3_instruction **dst)
+ {
+    struct ir3_builder *b = &ctx->build;
++   unsigned num_components_early = intr->def.num_components;
++
++   if (ctx->compiler->info->props.has_isam_v && !uav_load &&
++       ctx->compiler->gen >= 8 &&
++       intr->def.bit_size == 32 && num_components_early == 2 &&
++       imm_offset < 255 &&
++       ir3_split_isam_v2_enabled()) {
++      for (unsigned c = 0; c < 2; c++) {
++         struct tex_src_info info_c = get_image_ssbo_samp_tex_src(ctx, index, false);
++         unsigned off_c = imm_offset + c;
++         struct ir3_instruction *src1_c = create_immed(b, off_c);
++         struct ir3_instruction *sam_c =
++            emit_sam(ctx, OPC_ISAM, info_c, TYPE_U32, MASK(1), coords, src1_c);
++
++         ir3_handle_nonuniform(sam_c, intr);
++
++         sam_c->barrier_class = IR3_BARRIER_BUFFER_R;
++         sam_c->barrier_conflict = IR3_BARRIER_BUFFER_W;
++         sam_c->flags |= (IR3_INSTR_V | IR3_INSTR_INV_1D);
++         if (off_c) {
++            sam_c->flags |= IR3_INSTR_IMM_OFFSET;
++         }
++         ir3_split_dest(b, &dst[c], sam_c, 0, 1);
++      }
++      return;
++   }
++
+    struct tex_src_info info = get_image_ssbo_samp_tex_src(ctx, index, false);
+ 
+    struct ir3_instruction *src1;
+@@ -2712,7 +2848,7 @@
     struct ir3_builder *b = &ctx->build;
     unsigned dest_components = nir_intrinsic_dest_components(conv);
     bool use_shared = !conv->def.divergent &&
@@ -283,7 +453,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
     struct ir3_instruction *const *input_src =
        ir3_get_src_shared(ctx, &conv->src[0], use_shared);
  
-@@ -2838,7 +2915,7 @@
+@@ -2838,7 +2974,7 @@
           }
           create_rpt = true;
        } else {
@@ -292,7 +462,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
              ir3_get_src_maybe_shared(ctx, &intr->src[0]) :
              ir3_get_src(ctx, &intr->src[0]);
           for (int i = 0; i < dest_components; i++) {
-@@ -2850,7 +2927,7 @@
+@@ -2850,7 +2986,7 @@
               * registers, manually make it shared. Optimizations can undo this if
               * the user can't use shared regs.
               */
@@ -301,7 +471,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
                 dst[i]->dsts[0]->flags |= IR3_REG_SHARED;
           }
        }
-@@ -3452,7 +3529,7 @@
+@@ -3452,7 +3588,7 @@
  
        struct ir3_instruction *src =
           ir3_create_collect(b, ir3_get_src_shared(ctx, &intr->src[0],
@@ -310,7 +480,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
                              components);
        ir3_store_const(ctx->so, b, src, dst);
        break;
-@@ -4291,7 +4368,7 @@
+@@ -4291,7 +4427,7 @@
        phi->phi.nphi = nphi;
        phi->phi.comp = i;
  
@@ -319,7 +489,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
           phi->dsts[0]->flags |= IR3_REG_SHARED;
  
        dst[i] = phi;
-@@ -4792,6 +4869,13 @@
+@@ -4792,6 +4928,13 @@
         * be ok.
         */
        ir3_SHPS(&ctx->build);
@@ -333,9 +503,30 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
     } else {
        emit_conditional_branch(ctx, nif);
     }
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_context.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_context.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_context.c	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_context.c	2026-12-30 15:57:25.079884963 +0800
+@@ -93,9 +93,15 @@
+       needs_late_alg = true;
+    }
+ 
+-   /* nir_opt_algebraic() above would have unfused our ffmas, re-fuse them. */
++   /* nir_opt_algebraic() above would have unfused our fmads, re-fuse them.
++    * Loop, since it may also have re-formed fmulz that late fuses into fmadz.
++    */
+    if (needs_late_alg) {
+-      NIR_PASS(progress, ctx->s, nir_opt_algebraic_late);
++      bool late_progress;
++      do {
++         late_progress = false;
++         NIR_PASS(late_progress, ctx->s, nir_opt_algebraic_late);
++      } while (late_progress);
+       NIR_PASS(progress, ctx->s, nir_opt_dce);
+    }
+ 
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_context.h /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_context.h
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_context.h	2026-12-02 02:19:55.073757098 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_context.h	2026-12-30 14:03:57.582829167 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_context.h	2026-12-30 15:57:25.075830697 +0800
 @@ -52,6 +52,7 @@
     struct ir3_block *in_block; /* block created for shader inputs */
  
@@ -346,7 +537,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
      * instead the hw passes a ij coord which is used with
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_legalize.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_legalize.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_legalize.c	2026-12-02 02:19:55.073757098 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_legalize.c	2026-12-30 14:03:57.590050959 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_legalize.c	2026-12-30 15:57:25.080233356 +0800
 @@ -1190,6 +1190,18 @@
              continue;
           struct ir3_block *tblock = jumps[i]->cat0.target;
@@ -366,9 +557,110 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
              list_delinit(&jumps[i]->node);
              progress = true;
              break;
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_merge_regs.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_merge_regs.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_merge_regs.c	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_merge_regs.c	2026-12-30 15:57:25.081167442 +0800
+@@ -241,9 +241,10 @@
+    if (b_offset < 0)
+       return merge_sets_interfere(live, b, a, -b_offset);
+ 
+-   struct merge_def dom[a->regs_count + b->regs_count];
++   struct merge_def a_dom[a->regs_count];
++   struct merge_def b_dom[b->regs_count];
+    unsigned a_index = 0, b_index = 0;
+-   int dom_index = -1;
++   int a_dom_index = -1, b_dom_index = -1;
+ 
+    /* Reject trying to merge the sets if the alignment doesn't work out */
+    if ((a->alignment + b_offset) % b->alignment != 0)
+@@ -251,58 +252,72 @@
+ 
+    while (a_index < a->regs_count || b_index < b->regs_count) {
+       struct merge_def current;
++      bool current_in_b;
+       if (a_index == a->regs_count) {
+          current.reg = b->regs[b_index];
+          current.offset = current.reg->merge_set_offset + b_offset;
++         current_in_b = true;
+          b_index++;
+       } else if (b_index == b->regs_count) {
+          current.reg = a->regs[a_index];
+          current.offset = current.reg->merge_set_offset;
++         current_in_b = false;
+          a_index++;
+       } else {
+          if (def_after(b->regs[b_index], a->regs[a_index])) {
+             current.reg = a->regs[a_index];
+             current.offset = current.reg->merge_set_offset;
++            current_in_b = false;
+             a_index++;
+          } else {
+             current.reg = b->regs[b_index];
+             current.offset = current.reg->merge_set_offset + b_offset;
++            current_in_b = true;
+             b_index++;
+          }
+       }
+ 
+-      while (dom_index >= 0 &&
+-             !def_dominates(dom[dom_index].reg, current.reg)) {
+-         dom_index--;
++      while (a_dom_index >= 0 &&
++             !def_dominates(a_dom[a_dom_index].reg, current.reg)) {
++         a_dom_index--;
++      }
++      while (b_dom_index >= 0 &&
++             !def_dominates(b_dom[b_dom_index].reg, current.reg)) {
++         b_dom_index--;
+       }
+ 
+-      /* TODO: in the original paper, just dom[dom_index] needs to be
++      /* TODO: in the original paper, just other_dom[other_dom_index] needs to be
+        * checked for interference. We implement the value-chasing extension
+        * as well as support for sub-registers, which complicates this
+        * significantly because it's no longer the case that if a dominates b
+        * dominates c and a and b don't interfere then we only need to check
+        * interference between b and c to be sure a and c don't interfere --
+        * this means we may have to check for interference against values
+-       * higher in the stack then dom[dom_index]. In the paper there's a
++       * higher in the stack then other_dom[other_dom_index]. In the paper there's a
+        * description of a way to do less interference tests with the
+        * value-chasing extension, but we'd have to come up with something
+        * ourselves for handling the similar problems that come up with
+        * allowing values to contain subregisters. For now we just test
+-       * everything in the stack.
++       * everything in the other merge set's stack.
+        */
+-      for (int i = 0; i <= dom_index; i++) {
+-         if (can_skip_interference(&current, &dom[i]))
++      struct merge_def *other_dom = current_in_b ? a_dom : b_dom;
++      int other_dom_index = current_in_b ? a_dom_index : b_dom_index;
++      for (int i = 0; i <= other_dom_index; i++) {
++         if (can_skip_interference(&current, &other_dom[i]))
+             continue;
+ 
+          /* Ok, now we actually have to check interference. Since we know
+-          * that dom[i] dominates current, this boils down to checking
+-          * whether dom[i] is live after current.
++          * that other_dom[i] dominates current, this boils down to checking
++          * whether other_dom[i] is live after current.
+           */
+-         if (ir3_def_live_after(live, dom[i].reg, current.reg->instr))
++         if (ir3_def_live_after(live, other_dom[i].reg, current.reg->instr))
+             return true;
+       }
+ 
+-      dom[++dom_index] = current;
++      if (current_in_b)
++         b_dom[++b_dom_index] = current;
++      else
++         a_dom[++a_dom_index] = current;
+    }
+ 
+    return false;
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir.c	2026-12-02 02:19:55.073757098 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.c	2026-12-30 14:03:57.606951969 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.c	2026-12-30 15:57:25.091208566 +0800
 @@ -286,6 +286,960 @@
        this_progress;                                                           \
     })
@@ -1387,7 +1679,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
     };
     NIR_PASS(_, s, nir_lower_idiv,
              &lower_idiv_options); /* idiv generated by cube lowering */
-@@ -1440,6 +2414,1992 @@
+@@ -1440,6 +2414,2142 @@
     }
  }
  
@@ -1750,7 +2042,9 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +
 +static bool
 +ir3_ru_instr_allowed_in_unroll_body(const nir_instr *instr,
-+                                    unsigned *mem_load_count)
++                                    unsigned *mem_load_count,
++                                    unsigned *shared_atomic_count,
++                                    bool *has_load_shared)
 +{
 +   switch (instr->type) {
 +   case nir_instr_type_alu:
@@ -1764,11 +2058,14 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +   case nir_instr_type_intrinsic: {
 +      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
 +      switch (intr->intrinsic) {
++      case nir_intrinsic_load_shared:
++         if (has_load_shared)
++            *has_load_shared = true;
++         return true;
 +      case nir_intrinsic_load_const_ir3:
 +      case nir_intrinsic_load_ubo:
 +      case nir_intrinsic_load_ubo_vec4:
 +      case nir_intrinsic_load_push_constant:
-+      case nir_intrinsic_load_shared:
 +      case nir_intrinsic_load_local_invocation_id:
 +      case nir_intrinsic_load_local_invocation_index:
 +      case nir_intrinsic_load_workgroup_id:
@@ -1789,14 +2086,39 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      case nir_intrinsic_bindless_image_load:
 +         (*mem_load_count)++;
 +         return true;
++      case nir_intrinsic_shared_atomic:
++      case nir_intrinsic_shared_atomic_swap:
++         if (shared_atomic_count) {
++            (*shared_atomic_count)++;
++            return true;
++         }
++         return false;
 +      default:
-+         /* Reject stores, atomics, barriers, demotes, calls, etc. */
++         /* Reject stores, global/ssbo atomics, barriers, demotes, calls, etc. */
 +         return false;
 +      }
 +   }
 +   default:
 +      return false;
 +   }
++}
++
++static bool
++ir3_ru_block_is_pure_alu_latch(const nir_block *blk)
++{
++   bool any = false;
++   nir_foreach_instr(instr, blk) {
++      switch (instr->type) {
++      case nir_instr_type_alu:
++      case nir_instr_type_load_const:
++      case nir_instr_type_undef:
++         any = true;
++         break;
++      default:
++         return false;
++      }
++   }
++   return any;
 +}
 +
 +static bool
@@ -1886,7 +2208,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +   /* Verify inner_then has no jumps/stores/barriers */
 +   unsigned dummy_loads = 0;
 +   nir_foreach_instr(instr, inner_then) {
-+      if (!ir3_ru_instr_allowed_in_unroll_body(instr, &dummy_loads))
++      if (!ir3_ru_instr_allowed_in_unroll_body(instr, &dummy_loads, NULL, NULL))
 +         return false;
 +   }
 +
@@ -2572,7 +2894,9 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +
 +static bool
 +ir3_ru_match_iv_step_comp(const nir_def *back_val, const nir_def *iv_phi,
-+                          unsigned comp, uint32_t *out_step,
++                          unsigned comp, const nir_loop *loop,
++                          uint32_t *out_step, nir_def **out_step_def,
++                          uint8_t *out_step_swiz,
 +                          nir_def **out_iv_next_scalar)
 +{
 +   const nir_def *cand = back_val;
@@ -2602,12 +2926,24 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +   } else {
 +      return false;
 +   }
-+   if (nir_def_instr(other)->type != nir_instr_type_load_const)
++   if (nir_def_instr(other)->type == nir_instr_type_load_const) {
++      uint32_t step = nir_instr_as_load_const(nir_def_instr(other))->value[other_swiz].u32;
++      if (step == 0 || step > 1024)
++         return false;
++      *out_step = step;
++      *out_step_def = NULL;
++      *out_step_swiz = 0;
++      *out_iv_next_scalar = (nir_def *)cand;
++      return true;
++   }
++   /* Runtime loop-invariant 32-bit stride (e.g. dispatch_threads_per_threadgroup
++    * in GB5/GB7 particle physics); bounded to [1, 1024] in preheader before entering 4x loop. */
++   if (other->bit_size != 32 || other_swiz >= other->num_components ||
++       !ir3_ru_def_outside_loop(other, loop))
 +      return false;
-+   uint32_t step = nir_instr_as_load_const(nir_def_instr(other))->value[other_swiz].u32;
-+   if (step == 0 || step > 1024)
-+      return false;
-+   *out_step = step;
++   *out_step = 0;
++   *out_step_def = other;
++   *out_step_swiz = other_swiz;
 +   *out_iv_next_scalar = (nir_def *)cand;
 +   return true;
 +}
@@ -2716,30 +3052,62 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +
 +static void
 +ir3_ru_build_limit4(nir_builder *b, const ir3_ru_cmp_info *ci,
-+                    nir_def *iv_init, uint32_t step, bool skip_rem,
++                    nir_def *iv_init, uint32_t step, nir_def *step_def,
++                    bool skip_rem, bool is_bot_latch,
 +                    nir_def **out_limit4, nir_def **out_enter)
 +{
-+   uint32_t s4 = 4u * step;
 +   nir_def *lim = ci->limit->num_components > 1
 +                     ? nir_channel(b, ci->limit, ci->limit_swizzle)
 +                     : ci->limit;
 +   if (ci->is_eq) {
-+      /* step == 1, bottom-tested ieq(i+1, lim): exact remaining iterations = (uint32_t)(lim - iv).
-+       * With skip_rem=true, enter 4x when rem >= 4 (so 4, 8, 12... skip scalar remainder completely!).
-+       * Without skip_rem, enter 4x when rem >= 5 so bottom-tested scalar remainder always runs >= 1 iter. */
-+      uint32_t min_rem = skip_rem ? 4u : 5u;
++      /* step == 1:
++       * - SHAPE_BOT_STRAIGHT ieq(i+1, lim): exact remaining iterations = (uint32_t)(lim - iv).
++       *   skip_rem=true -> enter when rem >= 4; skip_rem=false -> rem >= 5.
++       * - SHAPE_BOT_LATCH ieq(i, lim): executes `i` then breaks when `i == lim`, so remaining
++       *   iterations = (uint32_t)(lim - iv) + 1; rem >= 4 leaves >= 1 iter for scalar remainder! */
++      uint32_t min_rem = (skip_rem || is_bot_latch) ? 4u : 5u;
 +      nir_def *rem0 = nir_isub(b, lim, iv_init);
 +      *out_limit4 = lim;
 +      *out_enter = nir_iand(b, nir_uge_imm(b, rem0, min_rem),
 +                               nir_ult_imm(b, rem0, 0x80000000u));
 +      return;
 +   }
++   /* For SHAPE_BOT_LATCH, exit_if checks `iv_phi >= lim` (or `> lim`) AFTER executing the body,
++    * so `iv <= lim - 4*step` guarantees all 4 iterations satisfy `iv_j < lim` (none break) and
++    * leaves `cur_iv <= lim` (>= 1 iteration left for untouched scalar remainder). */
++   bool eff_inclusive = ci->is_inclusive || is_bot_latch;
++   if (step_def != NULL) {
++      nir_def *step_ok = nir_ult_imm(b, nir_iadd_imm(b, step_def, -1), 1024u);
++      nir_def *s4_def = nir_ishl_imm(b, step_def, 2);
++      if (!ci->is_signed) {
++         nir_def *has4 = nir_iand(b, step_ok, nir_uge(b, lim, s4_def));
++         nir_def *lim4 = nir_bcsel(b, has4, nir_isub(b, lim, s4_def),
++                                   nir_imm_int(b, 0));
++         *out_limit4 = lim4;
++         if (!eff_inclusive)
++            *out_enter = nir_iand(b, has4, nir_ult(b, iv_init, lim4));
++         else
++            *out_enter = nir_iand(b, has4, nir_uge(b, lim4, iv_init));
++      } else {
++         nir_def *min_ok = nir_iadd_imm(b, s4_def, (int32_t)0x80000000u);
++         nir_def *has4 = nir_iand(b, step_ok, nir_ige(b, lim, min_ok));
++         nir_def *lim4 = nir_bcsel(b, has4, nir_isub(b, lim, s4_def),
++                                   nir_imm_int(b, (int32_t)0x80000000u));
++         *out_limit4 = lim4;
++         if (!eff_inclusive)
++            *out_enter = nir_iand(b, has4, nir_ilt(b, iv_init, lim4));
++         else
++            *out_enter = nir_iand(b, has4, nir_ige(b, lim4, iv_init));
++      }
++      return;
++   }
++   uint32_t s4 = 4u * step;
 +   if (!ci->is_signed) {
 +      nir_def *has4 = nir_uge_imm(b, lim, s4);
 +      nir_def *lim4 = nir_bcsel(b, has4, nir_iadd_imm(b, lim, -(int32_t)s4),
 +                                nir_imm_int(b, 0));
 +      *out_limit4 = lim4;
-+      if (!ci->is_inclusive)
++      if (!eff_inclusive)
 +         *out_enter = nir_ult(b, iv_init, lim4);
 +      else
 +         *out_enter = nir_iand(b, has4, nir_uge(b, lim4, iv_init));
@@ -2749,7 +3117,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      nir_def *lim4 = nir_bcsel(b, has4, nir_iadd_imm(b, lim, -(int32_t)s4),
 +                                nir_imm_int(b, (int32_t)0x80000000u));
 +      *out_limit4 = lim4;
-+      if (!ci->is_inclusive)
++      if (!eff_inclusive)
 +         *out_enter = nir_ilt(b, iv_init, lim4);
 +      else
 +         *out_enter = nir_iand(b, has4, nir_ige(b, lim4, iv_init));
@@ -2758,17 +3126,19 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +
 +static nir_def *
 +ir3_ru_build_exit4(nir_builder *b, const ir3_ru_cmp_info *ci,
-+                   nir_def *iv_next, nir_def *limit4, bool skip_rem)
++                   nir_def *iv_next, nir_def *limit4, bool skip_rem,
++                   bool is_bot_latch)
 +{
 +   if (ci->is_eq) {
-+      uint32_t min_rem = skip_rem ? 4u : 5u;
++      uint32_t min_rem = (skip_rem || is_bot_latch) ? 4u : 5u;
 +      nir_def *rem = nir_isub(b, limit4, iv_next);
 +      return nir_ult_imm(b, rem, min_rem);
 +   }
++   bool eff_inclusive = ci->is_inclusive || is_bot_latch;
 +   if (!ci->is_signed)
-+      return ci->is_inclusive ? nir_ult(b, limit4, iv_next) : nir_uge(b, iv_next, limit4);
++      return eff_inclusive ? nir_ult(b, limit4, iv_next) : nir_uge(b, iv_next, limit4);
 +   else
-+      return ci->is_inclusive ? nir_ilt(b, limit4, iv_next) : nir_ige(b, iv_next, limit4);
++      return eff_inclusive ? nir_ilt(b, limit4, iv_next) : nir_ige(b, iv_next, limit4);
 +}
 +
 +typedef struct {
@@ -2815,6 +3185,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      SHAPE_BOT_IF = 2,
 +      SHAPE_TOP_STRAIGHT = 3,
 +      SHAPE_TOP_IF = 4,
++      SHAPE_BOT_LATCH = 5,
 +   };
 +   int shape = 0;
 +   nir_block *header_blk = NULL;
@@ -2839,6 +3210,9 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      if (ir3_ru_block_is_empty(back_blk)) {
 +         shape = SHAPE_BOT_STRAIGHT;
 +         latch_blk = header_blk;
++      } else if (ir3_ru_block_is_pure_alu_latch(back_blk)) {
++         shape = SHAPE_BOT_LATCH;
++         latch_blk = back_blk;
 +      } else {
 +         shape = SHAPE_TOP_STRAIGHT;
 +         latch_blk = back_blk;
@@ -2900,12 +3274,15 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +   int iv_idx = -1;
 +   unsigned iv_comp = 0;
 +   uint32_t step = 0;
++   nir_def *step_def_raw = NULL;
++   uint8_t step_swiz = 0;
 +   nir_def *iv_next_scalar = NULL;
 +   ir3_ru_cmp_info cmp_info;
 +   memset(&cmp_info, 0, sizeof(cmp_info));
 +
-+   bool top_break = (shape == SHAPE_TOP_STRAIGHT || shape == SHAPE_TOP_IF);
-+   bool allow_eq = (shape == SHAPE_BOT_STRAIGHT);
++   bool tests_iv_phi = (shape == SHAPE_TOP_STRAIGHT || shape == SHAPE_TOP_IF ||
++                        shape == SHAPE_BOT_LATCH);
++   bool allow_eq = (shape == SHAPE_BOT_STRAIGHT || shape == SHAPE_BOT_LATCH);
 +   for (unsigned k = 0; k < num_phis && iv_idx < 0; k++) {
 +      if (phis[k]->def.bit_size != 32)
 +         continue;
@@ -2916,16 +3293,21 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +         continue;
 +      for (unsigned c = 0; c < ncomp; c++) {
 +         uint32_t st = 0;
++         nir_def *sdef = NULL;
++         uint8_t sswiz = 0;
 +         nir_def *ivn = NULL;
-+         if (!ir3_ru_match_iv_step_comp(back_vals[k], &phis[k]->def, c, &st, &ivn))
++         if (!ir3_ru_match_iv_step_comp(back_vals[k], &phis[k]->def, c, loop,
++                                        &st, &sdef, &sswiz, &ivn))
 +            continue;
-+         nir_def *iv_tested = top_break ? &phis[k]->def : ivn;
++         nir_def *iv_tested = tests_iv_phi ? &phis[k]->def : ivn;
 +         ir3_ru_cmp_info ci;
 +         if (ir3_ru_parse_exit_cmp(exit_if->condition.ssa, iv_tested,
-+                                   break_in_then, loop, allow_eq && st == 1, &ci)) {
++                                   break_in_then, loop, allow_eq && st == 1 && !sdef, &ci)) {
 +            iv_idx = (int)k;
 +            iv_comp = c;
 +            step = st;
++            step_def_raw = sdef;
++            step_swiz = sswiz;
 +            iv_next_scalar = ivn;
 +            cmp_info = ci;
 +            break;
@@ -2943,9 +3325,11 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      exit_cond_inner = nir_def_instr(nir_instr_as_alu(exit_cond_instr)->src[0].src.ssa);
 +   }
 +
-+   unsigned body_instrs = 0, mem_loads = 0;
++   unsigned body_instrs = 0, mem_loads = 0, shared_atomics = 0;
++   bool has_load_shared = false;
++   unsigned *atomic_ptr = (shape == SHAPE_BOT_STRAIGHT) ? &shared_atomics : NULL;
 +   nir_foreach_instr(instr, header_blk) {
-+      if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++      if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads, atomic_ptr, &has_load_shared))
 +         return false;
 +      if (instr->type != nir_instr_type_phi && instr->type != nir_instr_type_load_const)
 +         body_instrs++;
@@ -2969,20 +3353,20 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +   if (shape == SHAPE_BOT_IF || shape == SHAPE_TOP_IF) {
 +      if (shape == SHAPE_TOP_IF) {
 +         nir_foreach_instr(instr, prefix_blk) {
-+            if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++            if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads, NULL, NULL))
 +               return false;
 +            if (instr->type != nir_instr_type_load_const)
 +               body_instrs++;
 +         }
 +      }
 +      nir_foreach_instr(instr, body_then) {
-+         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads, NULL, NULL))
 +            return false;
 +         if (instr->type != nir_instr_type_load_const)
 +            body_instrs++;
 +      }
 +      nir_foreach_instr(instr, latch_blk) {
-+         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads, NULL, NULL))
 +            return false;
 +         if (instr->type == nir_instr_type_phi || instr->type == nir_instr_type_load_const)
 +            continue;
@@ -3001,26 +3385,49 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      }
 +   } else if (shape == SHAPE_TOP_STRAIGHT) {
 +      nir_foreach_instr(instr, back_blk) {
-+         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads))
++         if (!ir3_ru_instr_allowed_in_unroll_body(instr, &mem_loads, NULL, NULL))
 +            return false;
 +         if (instr->type != nir_instr_type_phi && instr->type != nir_instr_type_load_const)
 +            body_instrs++;
 +      }
++   } else if (shape == SHAPE_BOT_LATCH) {
++      /* header_blk must carry the loop body's memory load(s); back_blk is pure ALU latch. */
++      if (mem_loads == 0)
++         return false;
++      nir_foreach_instr(instr, back_blk) {
++         if (instr->type != nir_instr_type_load_const)
++            body_instrs++;
++      }
 +   }
 +
-+   if (mem_loads == 0 || mem_loads > 3 || body_instrs > 84)
++   if (shared_atomics > 0) {
++      /* Allow 4x unrolling of compact histogram-style loops (mem_load -> shared_atomic)
++       * so 4 global loads overlap before 1 (sy) stall; keep skip_rem=false for simplicity. */
++      if (shared_atomics > 1 || has_load_shared || mem_loads == 0 || mem_loads > 2 || body_instrs > 48)
++         return false;
++   } else if (mem_loads == 0 || mem_loads > 3 || body_instrs > 84) {
 +      return false;
++   }
 +
-+   bool skip_rem = cmp_info.is_eq && shape == SHAPE_BOT_STRAIGHT &&
++   bool is_bot_latch = (shape == SHAPE_BOT_LATCH);
++   bool skip_rem = cmp_info.is_eq && shape == SHAPE_BOT_STRAIGHT && shared_atomics == 0 &&
++                   step_def_raw == NULL &&
 +                   ir3_ru_can_skip_rem_loop(loop, header_blk, back_vals, num_phis);
 +
 +   /* Build if (enter_4x) { main_loop_4x } else {} right before `loop`! */
 +   nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
++   nir_def *step_def = NULL;
++   if (step_def_raw != NULL) {
++      step_def = step_def_raw->num_components > 1
++                    ? nir_channel(&b, step_def_raw, step_swiz)
++                    : step_def_raw;
++   }
 +   nir_def *init_iv_s = phis[iv_idx]->def.num_components > 1
 +                           ? nir_channel(&b, init_vals[iv_idx], iv_comp)
 +                           : init_vals[iv_idx];
 +   nir_def *limit4 = NULL, *enter4 = NULL;
-+   ir3_ru_build_limit4(&b, &cmp_info, init_iv_s, step, skip_rem, &limit4, &enter4);
++   ir3_ru_build_limit4(&b, &cmp_info, init_iv_s, step, step_def, skip_rem, is_bot_latch,
++                       &limit4, &enter4);
 +
 +   bool do_trip3 = ir3_ru_trip3_enabled() && skip_rem &&
 +                   shape == SHAPE_BOT_STRAIGHT && step == 1 &&
@@ -3048,8 +3455,38 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      cur_val[k] = &mph[k]->def;
 +   }
 +
-+   if (shape == SHAPE_BOT_STRAIGHT || shape == SHAPE_TOP_STRAIGHT) {
-+      nir_block *src_body = (shape == SHAPE_BOT_STRAIGHT) ? header_blk : back_blk;
++   if (shape == SHAPE_BOT_STRAIGHT || shape == SHAPE_TOP_STRAIGHT ||
++       shape == SHAPE_BOT_LATCH) {
++      /* Only skip exit_cond_instr/inner when they have no non-if uses inside the body/latch. */
++      const nir_instr *skip_ec1 = exit_cond_instr;
++      const nir_instr *skip_ec2 = exit_cond_inner;
++      if (skip_ec1) {
++         nir_def *d1 = nir_instr_def((nir_instr *)skip_ec1);
++         bool has_instr_use = false;
++         if (d1) {
++            nir_foreach_use(u, d1) {
++               (void)u;
++               has_instr_use = true;
++               break;
++            }
++         }
++         if (has_instr_use)
++            skip_ec1 = NULL;
++      }
++      if (skip_ec2) {
++         nir_def *d2 = nir_instr_def((nir_instr *)skip_ec2);
++         if (d2) {
++            bool extra_use = false;
++            nir_foreach_use(u, d2) {
++               if (nir_src_use_instr(u) != exit_cond_instr) {
++                  extra_use = true;
++                  break;
++               }
++            }
++            if (extra_use || !skip_ec1)
++               skip_ec2 = NULL;
++         }
++      }
 +      struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
 +
 +      for (unsigned it = 0; it < 4; it++) {
@@ -3057,13 +3494,13 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +         for (unsigned k = 0; k < num_phis; k++)
 +            _mesa_hash_table_insert(remap, &phis[k]->def, cur_val[k]);
 +
-+         if (shape == SHAPE_TOP_STRAIGHT) {
-+            ir3_ru_clone_block_non_phis(s, header_blk, main_hdr, remap,
-+                                        exit_cond_instr, exit_cond_inner);
++         if (shape == SHAPE_BOT_STRAIGHT) {
++            ir3_ru_clone_block_non_phis(s, header_blk, main_hdr, remap, skip_ec1, skip_ec2);
++         } else {
++            /* SHAPE_TOP_STRAIGHT and SHAPE_BOT_LATCH both execute header_blk then back_blk */
++            ir3_ru_clone_block_non_phis(s, header_blk, main_hdr, remap, skip_ec1, skip_ec2);
++            ir3_ru_clone_block_non_phis(s, back_blk, main_hdr, remap, NULL, NULL);
 +         }
-+         ir3_ru_clone_block_non_phis(s, src_body, main_hdr, remap,
-+                                     (shape == SHAPE_BOT_STRAIGHT) ? exit_cond_instr : NULL,
-+                                     (shape == SHAPE_BOT_STRAIGHT) ? exit_cond_inner : NULL);
 +
 +         nir_def *next_val[MAX_LOOP_PHIS];
 +         for (unsigned k = 0; k < num_phis; k++)
@@ -3077,7 +3514,8 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      nir_def *cur_iv_s = phis[iv_idx]->def.num_components > 1
 +                             ? nir_channel(&b, cur_val[iv_idx], iv_comp)
 +                             : cur_val[iv_idx];
-+      nir_def *exit4 = ir3_ru_build_exit4(&b, &cmp_info, cur_iv_s, limit4, skip_rem);
++      nir_def *exit4 = ir3_ru_build_exit4(&b, &cmp_info, cur_iv_s, limit4,
++                                          skip_rem, is_bot_latch);
 +      nir_if *ex_if = nir_push_if(&b, exit4);
 +      nir_jump(&b, nir_jump_break);
 +      nir_pop_if(&b, ex_if);
@@ -3091,8 +3529,12 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +      b.cursor = nir_after_block(main_hdr);
 +      nir_def *ivs[5];
 +      ivs[0] = &mph[iv_idx]->def;
-+      for (unsigned it = 1; it <= 4; it++)
-+         ivs[it] = nir_iadd_imm(&b, ivs[0], (int32_t)(it * step));
++      for (unsigned it = 1; it <= 4; it++) {
++         if (step_def != NULL)
++            ivs[it] = nir_iadd(&b, ivs[it - 1], step_def);
++         else
++            ivs[it] = nir_iadd_imm(&b, ivs[0], (int32_t)(it * step));
++      }
 +
 +      struct hash_table *pre_remap[4];
 +      nir_def *conds[4];
@@ -3151,7 +3593,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +         b.cursor = nir_after_block(njoin);
 +      }
 +
-+      nir_def *exit4 = ir3_ru_build_exit4(&b, &cmp_info, cur_val[iv_idx], limit4, false);
++      nir_def *exit4 = ir3_ru_build_exit4(&b, &cmp_info, cur_val[iv_idx], limit4, false, false);
 +      nir_if *ex_if = nir_push_if(&b, exit4);
 +      nir_jump(&b, nir_jump_break);
 +      nir_pop_if(&b, ex_if);
@@ -3309,10 +3751,10 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
 +   loop->partially_unrolled = true;
 +   nir_progress(true, impl, nir_metadata_none);
 +   if (ir3_runtime_unroll_debug())
-+      fprintf(stderr, "[TU_RU] UNROLLED 4x shape=%d step=%u signed=%d incl=%d eq=%d skiprem=%d trip3=%d comp=%u body=%u loads=%u phis=%u\n",
-+              shape, step, cmp_info.is_signed, cmp_info.is_inclusive,
++      fprintf(stderr, "[TU_RU] UNROLLED 4x shape=%d step=%u dynstep=%d signed=%d incl=%d eq=%d skiprem=%d trip3=%d comp=%u body=%u loads=%u atom=%u phis=%u\n",
++              shape, step, step_def != NULL ? 1 : 0, cmp_info.is_signed, cmp_info.is_inclusive,
 +              cmp_info.is_eq, skip_rem, do_trip3, iv_comp,
-+              body_instrs, mem_loads, num_phis);
++              body_instrs, mem_loads, shared_atomics, num_phis);
 +   return true;
 +}
 +
@@ -3380,7 +3822,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  void
  ir3_nir_lower_variant(struct ir3_shader_variant *so,
                        const struct ir3_shader_nir_options *options,
-@@ -1641,6 +4601,8 @@
+@@ -1641,6 +4751,8 @@
        ir3_const_alloc_all_reserved_space(&ir3_const_state_mut(so)->allocs);
     }
  
@@ -3391,7 +3833,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir.h /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.h
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir.h	2026-12-02 02:19:55.073757098 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.h	2026-12-30 14:03:57.582971366 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir.h	2026-12-30 15:57:25.075928411 +0800
 @@ -215,6 +215,8 @@
                                          struct ir3_compiler *compiler,
                                          nir_def *offset, unsigned offset_shift);
@@ -3401,9 +3843,38 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  ENDC;
  
  #endif /* IR3_NIR_H_ */
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c	2026-12-02 02:19:55.073757098 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c	2026-12-30 15:57:25.083651326 +0800
+@@ -215,16 +215,21 @@
+    nir_alu_instr *alu = nir_def_as_alu((*srcp));
+    assert(alu->def.num_components == 1);
+ 
+-   if (alu->op == nir_op_imad24_ir3) {
++   if (alu->op == nir_op_imad24_ir3 || alu->op == nir_op_umad24) {
+       /* This case is slightly more complicated as we need to
+-       * replace the imad24_ir3 with an imul24:
++       * replace the imad24_ir3/umad24 with an imul24/umul24:
+        */
+       if (!nir_src_is_const(alu->src[2].src))
+          return;
+ 
+       *offp += nir_src_as_uint(alu->src[2].src);
+-      *srcp = nir_imul24(b, nir_ssa_for_alu_src(b, alu, 0),
+-                         nir_ssa_for_alu_src(b, alu, 1));
++      if (alu->op == nir_op_imad24_ir3) {
++         *srcp = nir_imul24(b, nir_ssa_for_alu_src(b, alu, 0),
++                            nir_ssa_for_alu_src(b, alu, 1));
++      } else {
++         *srcp = nir_umul24(b, nir_ssa_for_alu_src(b, alu, 0),
++                            nir_ssa_for_alu_src(b, alu, 1));
++      }
+ 
+       return;
+    }
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir_imul.py /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir_imul.py
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_nir_imul.py	2026-12-02 02:19:55.073757098 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir_imul.py	2026-12-30 14:03:57.591050048 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_nir_imul.py	2026-12-30 15:57:25.081428328 +0800
 @@ -12,7 +12,8 @@
          # with constant folding the (imul24, a, b).  Since this pass is
          # run late, and this is kinda imul related, this seems like a
@@ -3416,7 +3887,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_postsched.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_postsched.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_postsched.c	2026-12-02 02:19:55.073757098 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_postsched.c	2026-12-30 14:03:57.583012143 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_postsched.c	2026-12-30 15:57:25.075960884 +0800
 @@ -51,6 +51,7 @@
     struct dag *dag;
  
@@ -3765,7 +4236,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
      * tex-prefetch.  We want all of the instructions that load
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_ra.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_ra.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_ra.c	2026-12-02 02:19:55.077759611 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_ra.c	2026-12-30 14:03:57.599011439 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_ra.c	2026-12-30 15:57:25.087357434 +0800
 @@ -359,6 +359,9 @@
     struct ra_block_state *blocks;
  
@@ -3936,9 +4407,26 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
     d("full size: %u", ctx->full.size);
  
     if (!v->mergedregs)
+diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_ra_predicates.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_ra_predicates.c
+--- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_ra_predicates.c	2026-12-02 02:19:55.077759611 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_ra_predicates.c	2026-12-30 15:57:25.081647027 +0800
+@@ -469,9 +469,10 @@
+              */
+             if (BITSET_TEST(live_in, pred_def->def->name))
+                *cur_def = *pred_def;
+-         } else if (cur_def->def != pred_def->def) {
+-            /* Different predecessors have different live-out defs in reg so we
+-             * cannot use it as live-in.
++         } else if (cur_def->def != pred_def->def ||
++                    cur_def->reloaded_def != pred_def->reloaded_def) {
++            /* Different predecessors have different live-out defs or reloaded
++             * defs in reg so we cannot use it as live-in.
+              */
+             cur_def->def = NULL;
+             cur_def->reloaded_def = NULL;
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_rpt.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_rpt.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_rpt.c	2026-12-02 02:19:55.077759611 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_rpt.c	2026-12-30 14:03:57.583516053 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_rpt.c	2026-12-30 15:57:25.076079544 +0800
 @@ -316,6 +316,332 @@
  /* Merge compatible instructions in a repetition group into one or more rpt
   * instructions.
@@ -4282,7 +4770,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  }
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_sched.c /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_sched.c
 --- /root/hakios-nx789j/mesa-t135/src/freedreno/ir3/ir3_sched.c	2026-12-02 02:19:55.077759611 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_sched.c	2026-12-30 14:03:57.600355312 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/freedreno/ir3/ir3_sched.c	2026-12-30 15:57:25.088789863 +0800
 @@ -12,6 +12,14 @@
  #include "ir3.h"
  #include "ir3_compiler.h"
@@ -4529,7 +5017,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
     foreach_block (block, &ir->block_list) {
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir.h /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir.h
 --- /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir.h	2026-12-02 02:19:54.980423321 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir.h	2026-12-30 14:03:57.593383543 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir.h	2026-12-30 15:57:25.082642945 +0800
 @@ -6488,6 +6488,12 @@
      * division lowering
      */
@@ -4545,7 +5033,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  bool nir_lower_idiv(nir_shader *shader, const nir_lower_idiv_options *options);
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir_lower_idiv.c /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_idiv.c
 --- /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir_lower_idiv.c	2026-12-02 02:19:54.985727681 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_idiv.c	2026-12-30 14:03:57.591524018 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_idiv.c	2026-12-30 15:57:25.082028957 +0800
 @@ -64,9 +64,52 @@
     }
  }
@@ -4636,7 +5124,7 @@ diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135
  static bool
 diff -ruN '--exclude=.git' '--exclude=__pycache__' /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir_lower_subgroups.c /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_subgroups.c
 --- /root/hakios-nx789j/mesa-t135/src/compiler/nir/nir_lower_subgroups.c	2026-12-02 02:19:54.993720177 +0800
-+++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_subgroups.c	2026-12-30 14:03:57.591342184 +0800
++++ /root/hakios-nx789j-nm/mesa-nm/src/compiler/nir/nir_lower_subgroups.c	2026-12-30 15:57:25.081855992 +0800
 @@ -1020,7 +1020,10 @@
        ballot = nir_iand(b, ballot, mask);
     }
