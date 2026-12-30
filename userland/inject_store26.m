@@ -41,6 +41,9 @@
 #include <objc/runtime.h>
 #include <poll.h>
 #include <pthread.h>
+#if defined(__has_include) && __has_include(<ptrauth.h>)
+#include <ptrauth.h>
+#endif
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -57,6 +60,9 @@
 #include "redwood_anisette_util.h"
 
 #define SAPD_SIGN_URL "http://127.0.0.1:8099/sign"
+#define SAPD_PRIME_URL "http://127.0.0.1:8099/prime"
+#define SAPD_VERIFY_PRIME_URL "http://127.0.0.1:8099/verify-prime"
+#define SAPD_PRIME_SIGN_URL "http://127.0.0.1:8099/prime-sign"
 #define DEFAULT_STOREFRONT "143465-19,29"
 
 static const char *const kAbsintheRequestsJSON =
@@ -91,6 +97,7 @@ static bool g_is_cloudd = false;
 static bool g_is_sbd = false;
 static bool g_is_icloud_kc_only = false;
 static bool g_is_apsd = false;
+static bool g_is_identityservicesd = false;
 static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
 static volatile int g_itunescloudd_all_done = 0;
@@ -204,6 +211,41 @@ static inline bool
 rw_fp_should_accept_verify(bool is_stub)
 {
 	return is_stub;
+}
+
+typedef enum {
+	RW_SAPD_OP_SIGN_200 = 0,
+	RW_SAPD_OP_PRIME_210 = 1,
+	RW_SAPD_OP_VERIFY_PRIME_210 = 2,
+	RW_SAPD_OP_SIGN_210 = 3,
+} rw_sapd_op_t;
+
+static inline const char *
+rw_sapd_endpoint_for_op(rw_sapd_op_t op)
+{
+	switch (op) {
+	case RW_SAPD_OP_PRIME_210:
+		return "http://127.0.0.1:8099/prime";
+	case RW_SAPD_OP_VERIFY_PRIME_210:
+		return "http://127.0.0.1:8099/verify-prime";
+	case RW_SAPD_OP_SIGN_210:
+		return "http://127.0.0.1:8099/prime-sign";
+	case RW_SAPD_OP_SIGN_200:
+	default:
+		return "http://127.0.0.1:8099/sign";
+	}
+}
+
+static inline bool
+rw_sapd_input_len_valid(rw_sapd_op_t op, size_t len)
+{
+	if (op == RW_SAPD_OP_PRIME_210) {
+		return len <= (4u * 1024u * 1024u);
+	}
+	if (op == RW_SAPD_OP_VERIFY_PRIME_210) {
+		return len > 0u && len <= 65536u;
+	}
+	return len > 0u && len <= (4u * 1024u * 1024u);
 }
 
 static inline rw_ams_md_http_action_t
@@ -4297,6 +4339,445 @@ rw_anisette_fallback_cache_usable(int64_t cached_at_ms, int64_t now_ms, int64_t 
 	return cached_at_ms > 0LL && max_age_ms > 0LL &&
 	       now_ms >= cached_at_ms && (now_ms - cached_at_ms) < max_age_ms;
 }
+
+/*
+ * P2-8: identityservicesd zero-VM iMessage compatibility helpers (strictly g_is_identityservicesd):
+ *   - Replaces SEP-only SecKeyP256Private keygen/load with software EC-P256 (97-byte X9.63
+ *     privateKeyBlob satisfying CoreCrypto compact-point Y <= (p-1)/2) so NGM signing,
+ *     prekey signing, ECDH key agreement, PQ3 Tetra registration, and Keychain reload all work.
+ *   - Bridges IDSValidationQueue validation-data to local redwood_nacd (op="ids-validation")
+ *     and aligns IDSRegistrationMessage hardware/os/software/deviceName/privateDeviceData +
+ *     User-Agent to the Mac14,2 / macOS,27.0.1,26A434 identity that signed NAC & Albert APNs.
+ *   - Disables Pisco / SEP BAA signing in identityservicesd when the loopback NAC bridge is armed.
+ */
+#define RW_IDS_VALIDATION_MIN_BYTES     32u
+#define RW_IDS_VALIDATION_MAX_BYTES     8192u
+#define RW_IDS_P256_X963_PRIV_BYTES     97u
+#define RW_IDS_DEFAULT_HW_MODEL         "Mac14,2"
+#define RW_IDS_DEFAULT_OS_VERSION       "macOS,27.0.1,26A434"
+#define RW_IDS_DEFAULT_SW_VERSION       "26A434"
+#define RW_IDS_DEFAULT_OS_PROD_VERSION  "27.0.1"
+#define RW_IDS_DEFAULT_DEVICE_NAME      "MacBook Air"
+#define RW_IDS_DEFAULT_UA_STR           "[macOS,27.0.1,26A434,Mac14,2]"
+#define RW_IDS_PREWARM_COOLDOWN_MS      60000LL
+
+static inline __attribute__((unused)) bool
+rw_proc_is_identityservicesd_only(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "identityservicesd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_should_use_sw_p256(bool is_ids)
+{
+	return is_ids;
+}
+
+/*
+ * Software EC-P256 X9.63 private key external representation:
+ *   byte[0]      = 0x04 (uncompressed point)
+ *   byte[1..32]  = X (32B big-endian)
+ *   byte[33..64] = Y (32B big-endian)
+ *   byte[65..96] = d (32B big-endian private scalar)
+ * CoreCrypto compact point (ccec_compact_export_pub / SecKeyP256Private):
+ *   Y <= (p - 1) / 2, where p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
+ */
+static inline __attribute__((unused)) bool
+rw_ids_p256_x963_is_sw_priv_blob(const uint8_t *buf, size_t len)
+{
+	return buf != NULL && len == RW_IDS_P256_X963_PRIV_BYTES && buf[0] == 0x04u;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_p256_x963_is_compact(const uint8_t *buf, size_t len)
+{
+	if (!rw_ids_p256_x963_is_sw_priv_blob(buf, len)) {
+		return false;
+	}
+	static const uint8_t k_p256_half_p[32] = {
+		0x7fu, 0xffu, 0xffu, 0xffu, 0x80u, 0x00u, 0x00u, 0x00u,
+		0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x00u, 0x00u, 0x00u, 0x00u, 0x7fu, 0xffu, 0xffu, 0xffu,
+		0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
+	};
+	return memcmp(buf + 33u, k_p256_half_p, 32u) <= 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_uuid_str_valid(const char *s)
+{
+	if (s == NULL) {
+		return false;
+	}
+	for (size_t i = 0u; i < 36u; i++) {
+		char c = s[i];
+		if (c == '\0') {
+			return false;
+		}
+		if (i == 8u || i == 13u || i == 18u || i == 23u) {
+			if (c != '-') {
+				return false;
+			}
+		} else {
+			bool is_hex = (c >= '0' && c <= '9') ||
+			              (c >= 'a' && c <= 'f') ||
+			              (c >= 'A' && c <= 'F');
+			if (!is_hex) {
+				return false;
+			}
+		}
+	}
+	return s[36] == '\0';
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_device_name_needs_align(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return true;
+	}
+	for (size_t i = 0u; name[i] != '\0'; i++) {
+		char c0 = name[i];
+		if ((c0 == 'i' || c0 == 'I') && name[i + 1u] != '\0') {
+			char c1 = name[i + 1u];
+			if (c1 == 'p' || c1 == 'P') {
+				if ((name[i + 2u] == 'h' || name[i + 2u] == 'H') &&
+				    (name[i + 3u] == 'o' || name[i + 3u] == 'O') &&
+				    (name[i + 4u] == 'n' || name[i + 4u] == 'N') &&
+				    (name[i + 5u] == 'e' || name[i + 5u] == 'E')) {
+					return true;
+				}
+				if ((name[i + 2u] == 'a' || name[i + 2u] == 'A') &&
+				    (name[i + 3u] == 'd' || name[i + 3u] == 'D')) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) const char *
+rw_ids_uri_scheme_tag(const char *uri)
+{
+	if (uri == NULL || uri[0] == '\0') {
+		return "none";
+	}
+	if (strncmp(uri, "mailto:", 7u) == 0) {
+		return "mailto";
+	}
+	if (strncmp(uri, "tel:", 4u) == 0) {
+		return "tel";
+	}
+	return "other";
+}
+
+/*
+ * Strictly zero-PII diagnostic sanitizer for Apple IDS server response text/alerts:
+ * drops emails, URLs, tokens/codes (>=4 consecutive digits or digit-hyphen groups),
+ * and non-ASCII/control chars so logs can never leak PII or customer codes.
+ */
+static inline __attribute__((unused)) void
+rw_ids_sanitize_diag_text(const char *in, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (in == NULL || in[0] == '\0' || cap < 2u) {
+		return;
+	}
+	size_t w = 0u;
+	size_t i = 0u;
+	while (in[i] != '\0' && w + 1u < cap) {
+		unsigned char c = (unsigned char)in[i];
+		if (c <= 0x20u || c >= 0x7fu) {
+			if (w > 0u && out[w - 1u] != ' ') {
+				out[w++] = ' ';
+			}
+			i++;
+			continue;
+		}
+		/* Consume one whitespace-delimited token and inspect for PII/URL/codes */
+		size_t ts = i;
+		bool has_at = false;
+		bool has_url = false;
+		size_t digits = 0u;
+		while (in[i] != '\0' && (unsigned char)in[i] > 0x20u && (unsigned char)in[i] < 0x7fu) {
+			char tc = in[i];
+			if (tc == '@') {
+				has_at = true;
+			}
+			if (tc >= '0' && tc <= '9') {
+				digits++;
+			}
+			if (tc == ':' && in[i + 1u] == '/' && in[i + 2u] == '/') {
+				has_url = true;
+			}
+			i++;
+		}
+		size_t tlen = i - ts;
+		if (has_at || has_url || digits >= 4u) {
+			const char *rep = has_at ? "<EMAIL>" : (has_url ? "<URL>" : "<NUM>");
+			for (size_t r = 0u; rep[r] != '\0' && w + 1u < cap; r++) {
+				out[w++] = rep[r];
+			}
+		} else {
+			for (size_t k = 0u; k < tlen && w + 1u < cap; k++) {
+				char tc = in[ts + k];
+				if (tc == '"' || tc == '\'' || tc == '\\' || tc == ';' || tc == '=') {
+					continue;
+				}
+				out[w++] = tc;
+			}
+		}
+	}
+	while (w > 0u && out[w - 1u] == ' ') {
+		w--;
+	}
+	out[w] = '\0';
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_should_disable_pisco_baa(bool is_ids, bool bridge_enabled)
+{
+	return is_ids && bridge_enabled;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_should_bridge_validation(
+    bool is_ids,
+    bool bridge_enabled,
+    bool cb_open,
+    bool has_msg,
+    bool responds_set_val)
+{
+	if (!is_ids || !bridge_enabled || cb_open) {
+		return false;
+	}
+	if (has_msg && !responds_set_val) {
+		return false;
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_validation_len_valid(size_t len)
+{
+	return len >= RW_IDS_VALIDATION_MIN_BYTES && len <= RW_IDS_VALIDATION_MAX_BYTES;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_meta_field_safe(const char *s, size_t max_len)
+{
+	if (s == NULL || s[0] == '\0' || max_len == 0u) {
+		return false;
+	}
+	size_t n = 0u;
+	for (; s[n] != '\0'; n++) {
+		unsigned char c = (unsigned char)s[n];
+		if (n >= max_len || c < 0x20u || c >= 0x7fu) {
+			return false;
+		}
+		if (c == '[' || c == ']' || c == '"' || c == '\'' || c == '\\' || c == ';' || c == '@') {
+			return false;
+		}
+	}
+	return n > 0u;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_format_user_agent_string(const char *os_version, const char *hw_model, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (out == NULL || cap < 8u ||
+	    !rw_ids_meta_field_safe(os_version, 64u) ||
+	    !rw_ids_meta_field_safe(hw_model, 32u)) {
+		return false;
+	}
+	int n = snprintf(out, cap, "[%s,%s]", os_version, hw_model);
+	if (n <= 0 || (size_t)n >= cap) {
+		out[0] = '\0';
+		return false;
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_image_wants_rehook(const char *base)
+{
+	if (base == NULL || base[0] == '\0') {
+		return false;
+	}
+	return strcmp(base, "MessageProtection") == 0 ||
+	       strcmp(base, "FTServices") == 0 ||
+	       strcmp(base, "IDSFoundation") == 0;
+}
+
+/*
+ * P2-8c: PQ3/Tetra non-SEP SecKeyCreateWithData / SecKeyCopyAttributes helpers
+ * (strictly scoped to g_is_identityservicesd):
+ *   - 23G90 MessageProtection TetraECDHKey (0x231330ce0) takes its non-CryptoKit-SEP
+ *     fallback when SecureEnclave.isAvailable == false, calling SecKeyCreateWithData
+ *     with kSecAttrTokenID="com.apple.setoken:aks" and "toid"=keyData on the 97B X9.63
+ *     software EC-P256 private key generated by SecKeyP256Private.
+ *   - TetraECDHKey persistence (0x231344828) calls SecKeyCopyAttributes(secKey) and
+ *     traps (brk #1) if "toid" (kSecAttrTokenOID) is absent. Synthesizing "toid" from
+ *     SecKeyCopyExternalRepresentation ONLY for callers inside MessageProtection.__TEXT
+ *     leaves Security.framework's 23 internal SecKeyCopyAttributes callers untouched.
+ */
+static inline __attribute__((unused)) bool
+rw_ids_is_setoken_id(const char *token_id)
+{
+	static const char k_setoken[] = "com.apple.setoken";
+	if (token_id == NULL) {
+		return false;
+	}
+	if (strcmp(token_id, k_setoken) == 0) {
+		return true;
+	}
+	return strncmp(token_id, "com.apple.setoken:", 18u) == 0 && token_id[18] != '\0';
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_should_sw_import_seckey(bool is_ids, const char *token_id,
+    const uint8_t *key_data, size_t key_len,
+    const uint8_t *toid_data, size_t toid_len,
+    bool *use_toid_out)
+{
+	if (use_toid_out != NULL) {
+		*use_toid_out = false;
+	}
+	if (!is_ids || !rw_ids_is_setoken_id(token_id)) {
+		return false;
+	}
+	if (rw_ids_p256_x963_is_sw_priv_blob(key_data, key_len)) {
+		return true;
+	}
+	if (rw_ids_p256_x963_is_sw_priv_blob(toid_data, toid_len)) {
+		if (use_toid_out != NULL) {
+			*use_toid_out = true;
+		}
+		return true;
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_addr_in_range(uintptr_t addr, uintptr_t start, uintptr_t end)
+{
+	return start != (uintptr_t)0u && end > start && addr >= start && addr < end;
+}
+
+static inline __attribute__((unused)) bool
+rw_ids_should_synthesize_toid_attr(bool is_ids, uintptr_t ret_addr,
+    uintptr_t mp_start, uintptr_t mp_end,
+    bool has_toid, bool has_token_id, bool is_ec_p256_priv)
+{
+	return is_ids &&
+	       rw_ids_addr_in_range(ret_addr, mp_start, mp_end) &&
+	       !has_toid && !has_token_id && is_ec_p256_priv;
+}
+
+/*
+ * P2-8d: PNR validation-mode arbiter override & zero-PII diagnostics (identityservicesd only).
+ *   - Default is RW_IDS_PNR_MODE_PASSTHROUGH (0): preserves stock Apple id-preflight so
+ *     carriers whose entitlement servers reject getPhoneNumber (e.g. China Unicom 46001
+ *     es.10010.com -> 6002 STATUS_DISALLOWED_ACTION) are never trapped in a 30-minute
+ *     background ENT timeout loop when Cellular Data is OFF.
+ *   - Opt-in override file /private/var/hakios_sapd/ids_pnr_mode.txt (uid=0, non-group/world
+ *     writable, <=64 B): absent/empty/comment -> 0 (stock passthrough); "4"/"smsless"/"ent"/
+ *     "entitlement" -> 4 (SMSLess short-circuit for carriers that grant TS.43 getPhoneNumber);
+ *     "1"/"preflight" -> 1; "3" -> 3; "0"/"off"/"stock"/"default"/"passthrough"/invalid -> 0.
+ */
+#define RW_IDS_PNR_MODE_PATH          "/private/var/hakios_sapd/ids_pnr_mode.txt"
+#define RW_IDS_PNR_MODE_MAX_BYTES     64LL
+#define RW_IDS_PNR_MODE_CACHE_TTL_MS  5000LL
+#define RW_IDS_PNR_MODE_PASSTHROUGH   0L
+#define RW_IDS_PNR_MODE_PREFLIGHT     1L
+#define RW_IDS_PNR_MODE_SMSLESS       4L
+
+static inline __attribute__((unused)) bool
+rw_ids_pnr_mode_validate_stat(uint32_t st_mode, uint32_t st_uid, int64_t st_size)
+{
+	if ((st_mode & RW_POSIX_MODE_IFMT) != RW_POSIX_MODE_IFREG) {
+		return false;
+	}
+	if (st_uid != 0u) {
+		return false;
+	}
+	if ((st_mode & (RW_POSIX_MODE_IWGRP | RW_POSIX_MODE_IWOTH)) != 0u) {
+		return false;
+	}
+	if (st_size < 0LL || st_size > RW_IDS_PNR_MODE_MAX_BYTES) {
+		return false;
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) long
+rw_ids_pnr_mode_parse(const char *raw, size_t len)
+{
+	if (raw == NULL || len == 0u) {
+		return RW_IDS_PNR_MODE_PASSTHROUGH;
+	}
+	size_t s = 0u;
+	while (s < len && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) {
+		s++;
+	}
+	if (s >= len || raw[s] == '#') {
+		return RW_IDS_PNR_MODE_PASSTHROUGH;
+	}
+	size_t e = s;
+	while (e < len && raw[e] != '\r' && raw[e] != '\n' && raw[e] != ' ' && raw[e] != '\t' && raw[e] != '#') {
+		e++;
+	}
+	size_t tlen = e - s;
+	if (tlen == 0u || tlen > 15u) {
+		return RW_IDS_PNR_MODE_PASSTHROUGH;
+	}
+	char tok[16];
+	for (size_t i = 0u; i < tlen; i++) {
+		unsigned char c = (unsigned char)raw[s + i];
+		if (c == '\0') {
+			return RW_IDS_PNR_MODE_PASSTHROUGH;
+		}
+		tok[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+	}
+	tok[tlen] = '\0';
+	if (strcmp(tok, "0") == 0 || strcmp(tok, "off") == 0 ||
+	    strcmp(tok, "stock") == 0 || strcmp(tok, "default") == 0 ||
+	    strcmp(tok, "passthrough") == 0) {
+		return RW_IDS_PNR_MODE_PASSTHROUGH;
+	}
+	if (strcmp(tok, "1") == 0 || strcmp(tok, "preflight") == 0) {
+		return RW_IDS_PNR_MODE_PREFLIGHT;
+	}
+	if (strcmp(tok, "3") == 0) {
+		return 3L;
+	}
+	if (strcmp(tok, "4") == 0 || strcmp(tok, "smsless") == 0 ||
+	    strcmp(tok, "ent") == 0 || strcmp(tok, "entitlement") == 0) {
+		return RW_IDS_PNR_MODE_SMSLESS;
+	}
+	return RW_IDS_PNR_MODE_PASSTHROUGH;
+}
+
+static inline __attribute__((unused)) long
+rw_ids_pnr_resolve_validation_mode(bool is_ids, long configured_mode, long orig_mode)
+{
+	if (!is_ids) {
+		return orig_mode;
+	}
+	if (configured_mode == RW_IDS_PNR_MODE_PREFLIGHT ||
+	    configured_mode == 3L ||
+	    configured_mode == RW_IDS_PNR_MODE_SMSLESS) {
+		return configured_mode;
+	}
+	return orig_mode;
+}
 /* END RW_V54_AUTH_LOGIC */
 
 #define RW_STORE_CONSOLE_LOG_PRIMARY "/private/var/tmp/store_console.log"
@@ -5077,28 +5558,46 @@ rw_anisette_http_request(NSString *method, NSString *urlStr, NSString *contentTy
 }
 
 static NSData *
-rw_sapd_sign(NSData *data)
+rw_sapd_post_op(rw_sapd_op_t op, NSData *data, int64_t timeout_sec, long *status_out)
 {
-	if (t_in_sapd_sign > 0 || data == nil || ![data isKindOfClass:[NSData class]] ||
-	    data.length == 0 || data.length > 4 * 1024 * 1024) {
+	if (status_out != NULL) {
+		*status_out = 0L;
+	}
+	if (t_in_sapd_sign > 0) {
+		return nil;
+	}
+	NSData *payload = data;
+	if (payload == nil) {
+		if (op != RW_SAPD_OP_PRIME_210) {
+			return nil;
+		}
+		payload = [NSData data];
+	} else if (![payload isKindOfClass:[NSData class]]) {
+		return nil;
+	}
+	if (!rw_sapd_input_len_valid(op, (size_t)payload.length)) {
 		return nil;
 	}
 	if (rw_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb)) {
 		return nil;
 	}
-	NSURL *url = [NSURL URLWithString:@SAPD_SIGN_URL];
+	const char *ep = rw_sapd_endpoint_for_op(op);
+	NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:ep]];
 	if (url == nil) {
 		return nil;
 	}
 	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
 	req.HTTPMethod = @"POST";
-	req.HTTPBody = data;
+	req.HTTPBody = payload;
 	[req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
 
 	t_in_sapd_sign++;
 	long status = 0;
-	NSData *body = rw_sync_http_request(rw_sapd_session(), req, 15, 65536u, &status, NULL);
+	NSData *body = rw_sync_http_request(rw_sapd_session(), req, timeout_sec, 65536u, &status, NULL);
 	t_in_sapd_sign--;
+	if (status_out != NULL) {
+		*status_out = status;
+	}
 	if (status > 0) {
 		rw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
 	} else {
@@ -5107,14 +5606,83 @@ rw_sapd_sign(NSData *data)
 	return (status == 200 && body.length > 0) ? body : nil;
 }
 
+static NSData *
+rw_sapd_sign(NSData *data)
+{
+	return rw_sapd_post_op(RW_SAPD_OP_SIGN_200, data, 15, NULL);
+}
+
+static NSData *
+rw_sapd_prime(NSData *data)
+{
+	return rw_sapd_post_op(RW_SAPD_OP_PRIME_210, data, 20, NULL);
+}
+
+static bool
+rw_sapd_verify_prime(NSData *sig)
+{
+	long st = 0L;
+	(void)rw_sapd_post_op(RW_SAPD_OP_VERIFY_PRIME_210, sig, 10, &st);
+	return st == 200L;
+}
+
+static NSData *
+rw_sapd_prime_sign(NSData *data)
+{
+	return rw_sapd_post_op(RW_SAPD_OP_SIGN_210, data, 15, NULL);
+}
+
+typedef id (*rw_mescal_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSInteger)
+    __attribute__((ns_returns_retained));
+static rw_mescal_init_fn_t orig_mescal_session_initType = NULL;
+static const void *kRwMescalPrimeKey = &kRwMescalPrimeKey;
+
+static bool
+rw_mescal_session_is_prime(id sess)
+{
+	return sess != nil && objc_getAssociatedObject(sess, kRwMescalPrimeKey) != nil;
+}
+
+static void
+rw_mescal_session_mark_prime(id sess)
+{
+	if (sess != nil) {
+		objc_setAssociatedObject(sess, kRwMescalPrimeKey, @YES, OBJC_ASSOCIATION_RETAIN);
+	}
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_mescal_session_initType(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type)
+{
+	id res = orig_mescal_session_initType != NULL ? orig_mescal_session_initType(self, _cmd, type) : nil;
+	if (res != nil && type == 2) {
+		rw_mescal_session_mark_prime(res);
+	}
+	return res;
+}
+
+static NSData *
+rw_mescal_sign_for_session(id sess, NSData *data)
+{
+	if (rw_mescal_session_is_prime(sess)) {
+		NSData *psig = rw_sapd_prime_sign(data);
+		if (psig.length > 0) {
+			return psig;
+		}
+	}
+	return rw_sapd_sign(data);
+}
+
 static id (*orig_mescal_session_signErr)(id, SEL, id, id, NSError *__autoreleasing *);
 static id
 hook_mescal_session_signErr(id self, SEL _cmd, id data, id bag, NSError *__autoreleasing *error)
 {
-	NSData *sig = rw_sapd_sign(data);
+	NSData *sig = rw_mescal_sign_for_session(self, data);
 	if (sig.length > 0) {
-		rw_log("redwood_store[%s]: mescal signData:bag:error: %lu -> %lu B\n",
-		    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+		rw_log("redwood_store[%s]: mescal signData:bag:error: prime=%d %lu -> %lu B\n",
+		    g_proc, rw_mescal_session_is_prime(self) ? 1 : 0,
+		    (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
 		if (error != NULL) {
 			*error = nil;
 		}
@@ -5127,30 +5695,106 @@ static id (*orig_mescal_session_signBag)(id, SEL, id, id);
 static id
 hook_mescal_session_signBag(id self, SEL _cmd, id data, id bag)
 {
-	NSData *sig = rw_sapd_sign(data);
+	NSData *sig = rw_mescal_sign_for_session(self, data);
 	Class promiseCls = objc_getClass("AMSPromise");
 	if (sig.length > 0 && promiseCls != Nil) {
 		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
 		if (p != nil) {
-			rw_log("redwood_store[%s]: mescal session signData:bag: %lu -> %lu B\n",
-			    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+			rw_log("redwood_store[%s]: mescal session signData:bag: prime=%d %lu -> %lu B\n",
+			    g_proc, rw_mescal_session_is_prime(self) ? 1 : 0,
+			    (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
 			return p;
 		}
 	}
 	return orig_mescal_session_signBag != NULL ? orig_mescal_session_signBag(self, _cmd, data, bag) : nil;
 }
 
-static id (*orig_mescal_sigPromise)(id, SEL, id, NSInteger, id);
+static id (*orig_mescal_session_primeSigBag)(id, SEL, id, id);
 static id
-hook_mescal_sigPromise(id self, SEL _cmd, id data, NSInteger type, id bag)
+hook_mescal_session_primeSigBag(id self, SEL _cmd, id data, id bag)
 {
-	NSData *sig = rw_sapd_sign(data);
+	rw_mescal_session_mark_prime(self);
+	NSData *sig = rw_sapd_prime(data);
 	Class promiseCls = objc_getClass("AMSPromise");
 	if (sig.length > 0 && promiseCls != Nil) {
 		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
 		if (p != nil) {
-			rw_log("redwood_store[%s]: mescal signaturePromiseFromData %lu -> %lu B\n",
-			    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+			rw_log("redwood_store[%s]: mescal primeSignatureForData:bag: %lu -> %lu B\n",
+			    g_proc, (unsigned long)(data != nil ? [(NSData *)data length] : 0u),
+			    (unsigned long)sig.length);
+			return p;
+		}
+	}
+	return orig_mescal_session_primeSigBag != NULL ? orig_mescal_session_primeSigBag(self, _cmd, data, bag) : nil;
+}
+
+static id (*orig_mescal_session_primeSigErr)(id, SEL, id, id, NSError *__autoreleasing *);
+static id
+hook_mescal_session_primeSigErr(id self, SEL _cmd, id data, id bag, NSError *__autoreleasing *error)
+{
+	rw_mescal_session_mark_prime(self);
+	NSData *sig = rw_sapd_prime(data);
+	if (sig.length > 0) {
+		rw_log("redwood_store[%s]: mescal primeSignatureForData:bag:error: %lu -> %lu B\n",
+		    g_proc, (unsigned long)(data != nil ? [(NSData *)data length] : 0u),
+		    (unsigned long)sig.length);
+		if (error != NULL) {
+			*error = nil;
+		}
+		return sig;
+	}
+	return orig_mescal_session_primeSigErr != NULL ? orig_mescal_session_primeSigErr(self, _cmd, data, bag, error) : nil;
+}
+
+static id (*orig_mescal_session_verifyPrime)(id, SEL, id);
+static id
+hook_mescal_session_verifyPrime(id self, SEL _cmd, id sig)
+{
+	rw_mescal_session_mark_prime(self);
+	if ([sig isKindOfClass:[NSData class]] && rw_sapd_verify_prime((NSData *)sig)) {
+		Class binCls = objc_getClass("AMSBinaryPromise");
+		if (binCls != Nil) {
+			id bp = ((id (*)(id, SEL))objc_msgSend)((id)binCls, sel_registerName("promiseWithSuccess"));
+			if (bp != nil) {
+				rw_log("redwood_store[%s]: mescal verifyPrimeSignature: %lu B -> ok\n",
+				    g_proc, (unsigned long)[(NSData *)sig length]);
+				return bp;
+			}
+		}
+	}
+	return orig_mescal_session_verifyPrime != NULL ? orig_mescal_session_verifyPrime(self, _cmd, sig) : nil;
+}
+
+static BOOL (*orig_mescal_session_verifyPrimeErr)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_mescal_session_verifyPrimeErr(id self, SEL _cmd, id sig, NSError *__autoreleasing *error)
+{
+	rw_mescal_session_mark_prime(self);
+	if ([sig isKindOfClass:[NSData class]] && rw_sapd_verify_prime((NSData *)sig)) {
+		rw_log("redwood_store[%s]: mescal verifyPrimeSignature:error: %lu B -> ok\n",
+		    g_proc, (unsigned long)[(NSData *)sig length]);
+		if (error != NULL) {
+			*error = nil;
+		}
+		return YES;
+	}
+	return orig_mescal_session_verifyPrimeErr != NULL ? orig_mescal_session_verifyPrimeErr(self, _cmd, sig, error) : NO;
+}
+
+static id (*orig_mescal_sigPromise)(id, SEL, id, NSInteger, id);
+static id
+hook_mescal_sigPromise(id self, SEL _cmd, id data, NSInteger type, id bag)
+{
+	NSData *sig = (type == 2) ? rw_sapd_prime_sign(data) : nil;
+	if (sig.length == 0) {
+		sig = rw_sapd_sign(data);
+	}
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (sig.length > 0 && promiseCls != Nil) {
+		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
+		if (p != nil) {
+			rw_log("redwood_store[%s]: mescal signaturePromiseFromData type=%ld %lu -> %lu B\n",
+			    g_proc, (long)type, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
 			return p;
 		}
 	}
@@ -5171,6 +5815,23 @@ hook_fp_signData(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
 		return sig;
 	}
 	return orig_fp_signData != NULL ? orig_fp_signData(self, _cmd, data, error) : nil;
+}
+
+static id (*orig_fp_primingSignData)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_fp_primingSignData(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	NSData *sig = rw_sapd_prime(data);
+	if (sig.length > 0) {
+		rw_log("redwood_store[%s]: mescal fp primingSignatureForData %lu -> %lu B\n",
+		    g_proc, (unsigned long)(data != nil ? [(NSData *)data length] : 0u),
+		    (unsigned long)sig.length);
+		if (error != NULL) {
+			*error = nil;
+		}
+		return sig;
+	}
+	return orig_fp_primingSignData != NULL ? orig_fp_primingSignData(self, _cmd, data, error) : nil;
 }
 
 /* ARC-safe init ABI: self is ns_consumed (+1), return value is ns_returns_retained (+1). */
@@ -5255,6 +5916,12 @@ static BOOL (*orig_fp_verifyPrime)(id, SEL, id, NSError *__autoreleasing *);
 static BOOL
 hook_fp_verifyPrime(id self, SEL _cmd, id sig, NSError *__autoreleasing *error)
 {
+	if ([sig isKindOfClass:[NSData class]] && rw_sapd_verify_prime((NSData *)sig)) {
+		if (error != NULL) {
+			*error = nil;
+		}
+		return YES;
+	}
 	bool is_stub = (objc_getAssociatedObject(self, kRwFpStubKey) != nil);
 	if (rw_fp_should_accept_verify(is_stub)) {
 		if (error != NULL) {
@@ -6168,14 +6835,26 @@ install_mescal_hooks(void)
 	     objc_getClass("AMSMescal") != Nil ||
 	     objc_getClass("AMSMescalFairPlay") != Nil)) {
 		int cnt = 0;
+		cnt += rw_hook_method("AMSMescalSession", "initWithType:", false,
+		    (IMP)hook_mescal_session_initType, (IMP *)&orig_mescal_session_initType) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalSession", "signData:bag:error:", false,
 		    (IMP)hook_mescal_session_signErr, (IMP *)&orig_mescal_session_signErr) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalSession", "signData:bag:", false,
 		    (IMP)hook_mescal_session_signBag, (IMP *)&orig_mescal_session_signBag) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalSession", "primeSignatureForData:bag:", false,
+		    (IMP)hook_mescal_session_primeSigBag, (IMP *)&orig_mescal_session_primeSigBag) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalSession", "primeSignatureForData:bag:error:", false,
+		    (IMP)hook_mescal_session_primeSigErr, (IMP *)&orig_mescal_session_primeSigErr) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalSession", "verifyPrimeSignature:", false,
+		    (IMP)hook_mescal_session_verifyPrime, (IMP *)&orig_mescal_session_verifyPrime) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalSession", "verifyPrimeSignature:error:", false,
+		    (IMP)hook_mescal_session_verifyPrimeErr, (IMP *)&orig_mescal_session_verifyPrimeErr) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescal", "signaturePromiseFromData:type:bag:", true,
 		    (IMP)hook_mescal_sigPromise, (IMP *)&orig_mescal_sigPromise) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "signData:error:", false,
 		    (IMP)hook_fp_signData, (IMP *)&orig_fp_signData) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "primingSignatureForData:error:", false,
+		    (IMP)hook_fp_primingSignData, (IMP *)&orig_fp_primingSignData) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "initWithMescalType:logKey:error:", false,
 		    (IMP)hook_fp_initType, (IMP *)&orig_fp_initType) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "exchangeData:error:", false,
@@ -17032,6 +17711,7 @@ install_cdpd_hooks(void)
 	rw_record_boot_hooks(RW_GRP_AA, cnt);
 }
 
+
 /* ============================================================================
  * Stage 2D: cloudd-only Dual-Persona Normalization & C2 HTTP/3 Opt-Out
  *   - Strictly scoped to g_is_cloudd (zero impact on other daemons/apps).
@@ -17507,6 +18187,7 @@ install_cloudd_compat_hooks(void)
 	rw_record_boot_hooks(RW_GRP_AA, cnt);
 }
 
+
 static void
 rw_cloudd_image_added(const struct mach_header *hdr, intptr_t slide)
 {
@@ -17917,6 +18598,1503 @@ install_apsd_hooks(void)
 }
 
 /* ============================================================================
+ * PART 4G: identityservicesd zero-VM iMessage compatibility (strictly g_is_identityservicesd)
+ *   1. Replaces SEP-only SecKeyP256Private compact keygen & KeyRef import with software
+ *      EC-P256 (97-byte X9.63 blob with CoreCrypto compact Y <= (p-1)/2) so NGM signing,
+ *      prekey signing, ECDH, PQ3 Tetra registration, and Keychain persistence all succeed.
+ *   2. Bridges IDSValidationQueue validation-data to local redwood_nacd (op="ids-validation")
+ *      and aligns IDSRegistrationMessage hardware/os/software/deviceName/privateDeviceData
+ *      (dt=1, ap=0, pn=macOS, h=1, m=0, p=0, s=0, t=0, u=platform_uuid) + User-Agent
+ *      to match the Mac14,2 / macOS,27.0.1,26A434 identity.
+ *   3. Disables Pisco (+[IDSValidationSession isSigningSupported] -> NO) and SEP BAA
+ *      (-[FTIDSMessage wantsBAASigning] / -[IDSProfileValidateInvitationContext wantsBAASigning] -> NO)
+ *      whenever nac_signer.conf bridge is armed, and records strictly zero-PII registration
+ *      request/response diagnostics via -[IDSRegistrationMessage handleResponseDictionary:].
+ * ============================================================================ */
+
+static pthread_mutex_t g_ids_hook_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_ids_nac_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_backoff_state_t g_ids_nac_cb = { 0u, 0LL };
+static pthread_mutex_t g_ids_ua_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_ids_ua_buf[128] = RW_IDS_DEFAULT_UA_STR;
+static int64_t g_ids_prewarm_ts_ms = 0LL;
+static volatile int g_ids_in_add_image_reg = 0;
+static volatile int g_ids_all_hooks_done = 0;
+static uint32_t g_ids_diag_lines = 0u;
+static uint32_t g_ids_swkey_log_cnt = 0u;
+static pthread_mutex_t g_ids_seckey_hook_mu = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t g_ids_mp_text_start = 0u;
+static uintptr_t g_ids_mp_text_end = 0u;
+static uint32_t g_ids_seckey_import_log_cnt = 0u;
+static uint32_t g_ids_seckey_attr_log_cnt = 0u;
+static _Thread_local int t_in_ids_seckey_hook = 0;
+
+static void
+rw_ids_diag_line(const char *fmt, ...)
+{
+	if (!g_is_identityservicesd || fmt == NULL) {
+		return;
+	}
+	if (__atomic_fetch_add(&g_ids_diag_lines, 1u, __ATOMIC_RELAXED) >= 96u) {
+		return;
+	}
+	char body[384];
+	va_list ap;
+	va_start(ap, fmt);
+	int bn = vsnprintf(body, sizeof(body), fmt, ap);
+	va_end(ap);
+	if (bn <= 0) {
+		return;
+	}
+	char line[440];
+	int ln = snprintf(line, sizeof(line), "[identityservicesd] %s\n", body);
+	if (ln <= 0) {
+		return;
+	}
+	size_t wlen = (size_t)ln >= sizeof(line) ? (sizeof(line) - 1u) : (size_t)ln;
+	rw_gsa_diag_write_line(line, wlen);
+}
+
+typedef struct {
+	NSData   *validationData;
+	NSString *hwModel;
+	NSString *osVersion;
+	NSString *softwareVersion;
+	NSString *osProductVersion;
+	NSString *deviceUuid;
+} rw_ids_nac_reply_t;
+
+static dispatch_queue_t
+rw_ids_resolve_primary_queue(void)
+{
+	typedef dispatch_queue_t (*im_primary_queue_fn_t)(void);
+	static im_primary_queue_fn_t fn = NULL;
+	static int resolved = 0;
+	if (__atomic_load_n(&resolved, __ATOMIC_ACQUIRE) == 0) {
+		void *sym = dlsym(RTLD_DEFAULT, "im_primary_queue");
+		__atomic_store_n(&fn, (im_primary_queue_fn_t)sym, __ATOMIC_RELEASE);
+		__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+	}
+	im_primary_queue_fn_t f = __atomic_load_n(&fn, __ATOMIC_ACQUIRE);
+	if (f != NULL) {
+		dispatch_queue_t q = f();
+		if (q != nil) {
+			return q;
+		}
+	}
+	return dispatch_get_main_queue();
+}
+
+static bool
+rw_ids_nac_bridge_fetch(const rw_nac_signer_conf_t *conf, rw_ids_nac_reply_t *out)
+{
+	if (out != NULL) {
+		out->validationData = nil;
+		out->hwModel = nil;
+		out->osVersion = nil;
+		out->softwareVersion = nil;
+		out->osProductVersion = nil;
+		out->deviceUuid = nil;
+	}
+	if (conf == NULL || !conf->bridge_enabled || conf->port == 0u || conf->nonce[0] == '\0' || out == NULL) {
+		return false;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return false;
+	}
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		close(fd);
+		return false;
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_len = sizeof(addr);
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(conf->port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	if (rc != 0) {
+		if (errno != EINPROGRESS) {
+			close(fd);
+			return false;
+		}
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLOUT;
+		pfd.revents = 0;
+		int pr;
+		do {
+			pr = poll(&pfd, 1, 2000);
+		} while (pr < 0 && errno == EINTR);
+		int so_err = 0;
+		socklen_t so_len = sizeof(so_err);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			close(fd);
+			return false;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) != 0) {
+		close(fd);
+		return false;
+	}
+	struct timeval snd_tv = { 5, 0 };
+	struct timeval rcv_tv = { 45, 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+
+	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
+	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
+	if (nonceStr == nil) {
+		close(fd);
+		return false;
+	}
+	NSDictionary *reqObj = @{
+		@"op": @"ids-validation",
+		@"nonce": nonceStr,
+		@"request": @(req_id),
+	};
+	NSData *wireReq = [NSJSONSerialization dataWithJSONObject:reqObj options:0 error:nil];
+	if (wireReq == nil || wireReq.length == 0u || wireReq.length > 4096u) {
+		close(fd);
+		return false;
+	}
+	uint32_t reqLenNet = htonl((uint32_t)wireReq.length);
+	if (!rw_nac_write_all(fd, &reqLenNet, sizeof(reqLenNet)) ||
+	    !rw_nac_write_all(fd, wireReq.bytes, wireReq.length)) {
+		close(fd);
+		return false;
+	}
+
+	uint32_t repLenNet = 0u;
+	if (!rw_nac_read_all(fd, &repLenNet, sizeof(repLenNet))) {
+		close(fd);
+		return false;
+	}
+	uint32_t repLen = ntohl(repLenNet);
+	if (repLen == 0u || repLen > RW_NAC_SIGNER_MAX_REPLY_BYTES) {
+		close(fd);
+		return false;
+	}
+	NSMutableData *wireRep = [NSMutableData dataWithLength:repLen];
+	if (wireRep == nil || !rw_nac_read_all(fd, wireRep.mutableBytes, repLen)) {
+		close(fd);
+		return false;
+	}
+	close(fd);
+
+	id parsed = [NSJSONSerialization JSONObjectWithData:wireRep options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
+		return false;
+	}
+	NSDictionary *rep = (NSDictionary *)parsed;
+	id repNonce = rep[@"nonce"];
+	id repReq = rep[@"request"];
+	id repVal = rep[@"validation_data"];
+	if (![repNonce isKindOfClass:[NSString class]] || ![(NSString *)repNonce isEqualToString:nonceStr] ||
+	    ![repReq isKindOfClass:[NSNumber class]] || [(NSNumber *)repReq unsignedLongLongValue] != req_id ||
+	    ![repVal isKindOfClass:[NSString class]] || [(NSString *)repVal length] == 0u) {
+		return false;
+	}
+	NSData *valData = [[NSData alloc] initWithBase64EncodedString:(NSString *)repVal options:0];
+	if (valData == nil || !rw_ids_validation_len_valid((size_t)valData.length)) {
+		return false;
+	}
+
+	const char *hw_c = RW_IDS_DEFAULT_HW_MODEL;
+	const char *os_c = RW_IDS_DEFAULT_OS_VERSION;
+	const char *sw_c = RW_IDS_DEFAULT_SW_VERSION;
+	const char *pv_c = RW_IDS_DEFAULT_OS_PROD_VERSION;
+	NSString *uuidVal = nil;
+	id hwObj = rep[@"hw_model"];
+	id osObj = rep[@"os_version"];
+	id swObj = rep[@"software_version"];
+	id pvObj = rep[@"os_product_version"];
+	id duObj = rep[@"device_uuid"];
+	if ([hwObj isKindOfClass:[NSString class]] && rw_ids_meta_field_safe([(NSString *)hwObj UTF8String], 32u)) {
+		hw_c = [(NSString *)hwObj UTF8String];
+	}
+	if ([osObj isKindOfClass:[NSString class]] && rw_ids_meta_field_safe([(NSString *)osObj UTF8String], 64u)) {
+		os_c = [(NSString *)osObj UTF8String];
+	}
+	if ([swObj isKindOfClass:[NSString class]] && rw_ids_meta_field_safe([(NSString *)swObj UTF8String], 32u)) {
+		sw_c = [(NSString *)swObj UTF8String];
+	}
+	if ([pvObj isKindOfClass:[NSString class]] && rw_ids_meta_field_safe([(NSString *)pvObj UTF8String], 32u)) {
+		pv_c = [(NSString *)pvObj UTF8String];
+	}
+	if ([duObj isKindOfClass:[NSString class]] && rw_ids_uuid_str_valid([(NSString *)duObj UTF8String])) {
+		uuidVal = [(NSString *)duObj uppercaseString];
+	}
+
+	char ua_fmt[128];
+	if (rw_ids_format_user_agent_string(os_c, hw_c, ua_fmt, sizeof(ua_fmt))) {
+		pthread_mutex_lock(&g_ids_ua_mu);
+		strlcpy(g_ids_ua_buf, ua_fmt, sizeof(g_ids_ua_buf));
+		pthread_mutex_unlock(&g_ids_ua_mu);
+	}
+
+	out->validationData = valData;
+	out->hwModel = [NSString stringWithUTF8String:hw_c] ?: @RW_IDS_DEFAULT_HW_MODEL;
+	out->osVersion = [NSString stringWithUTF8String:os_c] ?: @RW_IDS_DEFAULT_OS_VERSION;
+	out->softwareVersion = [NSString stringWithUTF8String:sw_c] ?: @RW_IDS_DEFAULT_SW_VERSION;
+	out->osProductVersion = [NSString stringWithUTF8String:pv_c] ?: @RW_IDS_DEFAULT_OS_PROD_VERSION;
+	out->deviceUuid = uuidVal;
+	return true;
+}
+
+static int
+rw_ids_align_registration_message(id msg, const rw_ids_nac_reply_t *rep)
+{
+	if (msg == nil || rep == nil) {
+		return 0;
+	}
+	SEL setHw = sel_registerName("setHardwareVersion:");
+	if ([msg respondsToSelector:setHw] && rep->hwModel.length > 0) {
+		((void (*)(id, SEL, NSString *))objc_msgSend)(msg, setHw, rep->hwModel);
+	}
+	SEL setOs = sel_registerName("setOsVersion:");
+	if ([msg respondsToSelector:setOs] && rep->osVersion.length > 0) {
+		((void (*)(id, SEL, NSString *))objc_msgSend)(msg, setOs, rep->osVersion);
+	}
+	SEL setSw = sel_registerName("setSoftwareVersion:");
+	if ([msg respondsToSelector:setSw] && rep->softwareVersion.length > 0) {
+		((void (*)(id, SEL, NSString *))objc_msgSend)(msg, setSw, rep->softwareVersion);
+	}
+	SEL getDevName = sel_registerName("deviceName");
+	SEL setDevName = sel_registerName("setDeviceName:");
+	if ([msg respondsToSelector:getDevName] && [msg respondsToSelector:setDevName]) {
+		id dnObj = ((id (*)(id, SEL))objc_msgSend)(msg, getDevName);
+		const char *dn_c = [dnObj isKindOfClass:[NSString class]] ? [(NSString *)dnObj UTF8String] : NULL;
+		if (rw_ids_device_name_needs_align(dn_c)) {
+			((void (*)(id, SEL, NSString *))objc_msgSend)(msg, setDevName, @RW_IDS_DEFAULT_DEVICE_NAME);
+		}
+	}
+	int alignedPdd = 0;
+	SEL getPdd = sel_registerName("privateDeviceData");
+	SEL setPdd = sel_registerName("setPrivateDeviceData:");
+	if ([msg respondsToSelector:getPdd] && [msg respondsToSelector:setPdd]) {
+		id pddObj = ((id (*)(id, SEL))objc_msgSend)(msg, getPdd);
+		NSMutableDictionary *mut = [pddObj isKindOfClass:[NSDictionary class]]
+		    ? [(NSDictionary *)pddObj mutableCopy]
+		    : [NSMutableDictionary dictionaryWithCapacity:14];
+		if (mut != nil) {
+			/* Full macOS private-device-data alignment (matching Mac14,2 + NAC IOPlatformUUID).
+			 * Strip iPhone-only hardware color keys (c/ec) and match native iOS 26.6.2 flag types. */
+			BOOL flagIsNum = [mut[@"h"] isKindOfClass:[NSNumber class]] ||
+			                 [mut[@"v"] isKindOfClass:[NSNumber class]];
+			id v0 = flagIsNum ? (id)@0 : (id)@"0";
+			id v1 = flagIsNum ? (id)@1 : (id)@"1";
+			[mut removeObjectForKey:@"c"];
+			[mut removeObjectForKey:@"ec"];
+			mut[@"ap"] = v0;
+			mut[@"dt"] = @1;
+			mut[@"gt"] = v0;
+			mut[@"h"]  = v1;
+			mut[@"m"]  = v0;
+			mut[@"p"]  = v0;
+			mut[@"pb"] = rep->softwareVersion.length > 0
+			    ? rep->softwareVersion : @RW_IDS_DEFAULT_SW_VERSION;
+			mut[@"pn"] = @"macOS";
+			mut[@"pv"] = rep->osProductVersion.length > 0
+			    ? rep->osProductVersion : @RW_IDS_DEFAULT_OS_PROD_VERSION;
+			mut[@"s"]  = v0;
+			mut[@"t"]  = v0;
+			mut[@"v"]  = v1;
+			if (rep->deviceUuid != nil && rep->deviceUuid.length == 36u) {
+				mut[@"u"] = rep->deviceUuid;
+				alignedPdd = 2;
+			} else {
+				alignedPdd = 1;
+			}
+			((void (*)(id, SEL, NSDictionary *))objc_msgSend)(msg, setPdd, mut);
+		}
+	}
+	return alignedPdd;
+}
+
+/* Strictly zero-PII summary of outgoing IDSRegistrationMessage (structure & NGM key presence only) */
+static void
+rw_ids_diag_outgoing_regmsg(id msg)
+{
+	if (msg == nil) {
+		return;
+	}
+	Class regCls = objc_getClass("IDSRegistrationMessage");
+	if (regCls == Nil || ![msg isKindOfClass:regCls]) {
+		return;
+	}
+	SEL svcsSel = sel_registerName("services");
+	SEL pddSel = sel_registerName("privateDeviceData");
+	id svcsObj = [msg respondsToSelector:svcsSel] ? ((id (*)(id, SEL))objc_msgSend)(msg, svcsSel) : nil;
+	id pddObj = [msg respondsToSelector:pddSel] ? ((id (*)(id, SEL))objc_msgSend)(msg, pddSel) : nil;
+
+	int svcCount = 0;
+	int ngmCnt = 0;
+	int prekeyCnt = 0;
+	int ktCnt = 0;
+	int mailtoCnt = 0;
+	int telCnt = 0;
+	int otherUriCnt = 0;
+	char svcList[128];
+	svcList[0] = '\0';
+	if ([svcsObj isKindOfClass:[NSArray class]]) {
+		NSArray *svcs = (NSArray *)svcsObj;
+		svcCount = (int)svcs.count;
+		for (id sObj in svcs) {
+			if (![sObj isKindOfClass:[NSDictionary class]]) continue;
+			NSDictionary *sd = (NSDictionary *)sObj;
+			id sName = sd[@"service"];
+			if ([sName isKindOfClass:[NSString class]]) {
+				const char *sn = [(NSString *)sName UTF8String];
+				const char *tail = sn != NULL ? strrchr(sn, '.') : NULL;
+				const char *shortName = (tail != NULL && tail[1] != '\0') ? tail + 1 : (sn ?: "?");
+				if (svcList[0] != '\0') strlcat(svcList, ",", sizeof(svcList));
+				strlcat(svcList, shortName, sizeof(svcList));
+			}
+			id usersObj = sd[@"users"];
+			if ([usersObj isKindOfClass:[NSArray class]]) {
+				for (id uObj in (NSArray *)usersObj) {
+					if (![uObj isKindOfClass:[NSDictionary class]]) continue;
+					NSDictionary *ud = (NSDictionary *)uObj;
+					if (ud[@"kt-loggable-data"] != nil) ktCnt++;
+					id cdObj = ud[@"client-data"];
+					if ([cdObj isKindOfClass:[NSDictionary class]]) {
+						NSDictionary *cd = (NSDictionary *)cdObj;
+						if (cd[@"public-message-identity-ngm-version"] != nil) ngmCnt++;
+						if (cd[@"public-message-ngm-device-prekey-data-key"] != nil) prekeyCnt++;
+					}
+					id urisObj = ud[@"uris"];
+					if ([urisObj isKindOfClass:[NSArray class]]) {
+						for (id uriEnt in (NSArray *)urisObj) {
+							NSString *uStr = nil;
+							if ([uriEnt isKindOfClass:[NSDictionary class]]) {
+								id v = ((NSDictionary *)uriEnt)[@"uri"];
+								if ([v isKindOfClass:[NSString class]]) uStr = (NSString *)v;
+							} else if ([uriEnt isKindOfClass:[NSString class]]) {
+								uStr = (NSString *)uriEnt;
+							}
+							const char *tag = rw_ids_uri_scheme_tag(uStr.UTF8String);
+							if (strcmp(tag, "mailto") == 0) mailtoCnt++;
+							else if (strcmp(tag, "tel") == 0) telCnt++;
+							else otherUriCnt++;
+						}
+					}
+				}
+			}
+		}
+	}
+	long pddDt = -1L;
+	int pddKeyCnt = 0;
+	char pddSchema[160];
+	pddSchema[0] = '\0';
+	if ([pddObj isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *pd = (NSDictionary *)pddObj;
+		pddKeyCnt = (int)pd.count;
+		id dtObj = pd[@"dt"];
+		if ([dtObj isKindOfClass:[NSNumber class]]) {
+			pddDt = [(NSNumber *)dtObj longValue];
+		}
+		NSArray *sortedPddKeys = [[pd allKeys] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+			NSString *sa = [a isKindOfClass:[NSString class]] ? (NSString *)a : @"";
+			NSString *sb = [b isKindOfClass:[NSString class]] ? (NSString *)b : @"";
+			return [sa compare:sb];
+		}];
+		for (id k in sortedPddKeys) {
+			if (![k isKindOfClass:[NSString class]]) continue;
+			char kn[16];
+			rw_ids_sanitize_diag_text([(NSString *)k UTF8String], kn, sizeof(kn));
+			if (kn[0] == '\0') continue;
+			id v = pd[k];
+			char t = '?';
+			if ([v isKindOfClass:[NSNumber class]]) t = 'n';
+			else if ([v isKindOfClass:[NSString class]]) t = 's';
+			else if ([v isKindOfClass:[NSData class]]) t = 'd';
+			char tok[20];
+			snprintf(tok, sizeof(tok), "%s:%c", kn, t);
+			if (pddSchema[0] != '\0') strlcat(pddSchema, ",", sizeof(pddSchema));
+			strlcat(pddSchema, tok, sizeof(pddSchema));
+		}
+	}
+	rw_ids_diag_line("OUT reg svcs=%d[%s] ngm=%d prekey=%d kt=%d uri=m:%d,t:%d,o:%d pdd_k=%d dt=%ld pdd=[%s]",
+	    svcCount, svcList, ngmCnt, prekeyCnt, ktCnt, mailtoCnt, telCnt, otherUriCnt, pddKeyCnt, pddDt, pddSchema);
+}
+
+/* Hook 1a: +[SecKeyP256Private compactPrivateKeyWithAccessControl:] -> software compact EC-P256 97B X9.63 */
+static NSData *(*orig_ids_seckey_compact)(id, SEL, id);
+static NSData *
+hook_ids_seckey_compact(id self, SEL _cmd, id accessControl)
+{
+	if (rw_ids_should_use_sw_p256(g_is_identityservicesd)) {
+		NSDictionary *attrs = @{
+			(__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+			(__bridge id)kSecAttrKeySizeInBits : @256,
+			(__bridge id)kSecAttrIsPermanent : @NO,
+		};
+		for (unsigned attempt = 1u; attempt <= 64u; attempt++) {
+			CFErrorRef cfErr = NULL;
+			SecKeyRef priv = SecKeyCreateRandomKey((__bridge CFDictionaryRef)attrs, &cfErr);
+			if (cfErr != NULL) {
+				CFRelease(cfErr);
+				cfErr = NULL;
+			}
+			if (priv == NULL) {
+				break;
+			}
+			CFDataRef extRef = SecKeyCopyExternalRepresentation(priv, &cfErr);
+			CFRelease(priv);
+			if (cfErr != NULL) {
+				CFRelease(cfErr);
+				cfErr = NULL;
+			}
+			if (extRef == NULL) {
+				continue;
+			}
+			NSData *ext = CFBridgingRelease(extRef);
+			if (rw_ids_p256_x963_is_compact((const uint8_t *)ext.bytes, (size_t)ext.length)) {
+				if (__atomic_fetch_add(&g_ids_swkey_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+					rw_ids_diag_line("SecKeyP256 compact sw-key OK bytes=%lu attempts=%u",
+					    (unsigned long)ext.length, attempt);
+					rw_log("redwood_store[identityservicesd]: SecKeyP256 compact sw-key generated (bytes=%lu attempts=%u)\n",
+					    (unsigned long)ext.length, attempt);
+				}
+				return ext;
+			}
+		}
+		rw_ids_diag_line("SecKeyP256 compact sw-key FAIL -> fallback orig");
+	}
+	NSData *(*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ids_seckey_compact, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, accessControl) : nil;
+}
+
+/* Hook 1b: -[SecKeyP256Private getPrivateKeyRefWithError:] -> import 97B X9.63 software EC-P256 SecKeyRef */
+static id (*orig_ids_seckey_get_priv)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_ids_seckey_get_priv(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	if (rw_ids_should_use_sw_p256(g_is_identityservicesd)) {
+		SEL blobSel = sel_registerName("privateKeyBlob");
+		if ([self respondsToSelector:blobSel]) {
+			id blobObj = ((id (*)(id, SEL))objc_msgSend)(self, blobSel);
+			if ([blobObj isKindOfClass:[NSData class]]) {
+				NSData *blob = (NSData *)blobObj;
+				if (rw_ids_p256_x963_is_sw_priv_blob((const uint8_t *)blob.bytes, (size_t)blob.length)) {
+					NSDictionary *attrs = @{
+						(__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+						(__bridge id)kSecAttrKeyClass : (__bridge id)kSecAttrKeyClassPrivate,
+						(__bridge id)kSecAttrKeySizeInBits : @256,
+					};
+					CFErrorRef cfErr = NULL;
+					SecKeyRef sk = SecKeyCreateWithData((__bridge CFDataRef)blob,
+					    (__bridge CFDictionaryRef)attrs, &cfErr);
+					if (sk != NULL) {
+						if (cfErr != NULL) {
+							CFRelease(cfErr);
+						}
+						return CFBridgingRelease(sk);
+					}
+					if (error != NULL && cfErr != NULL) {
+						*error = CFBridgingRelease(cfErr);
+					} else if (cfErr != NULL) {
+						CFRelease(cfErr);
+					}
+					rw_ids_diag_line("SecKeyP256 getPrivateKeyRef sw-import FAIL");
+					return nil;
+				}
+			}
+		}
+	}
+	id (*orig_fn)(id, SEL, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_ids_seckey_get_priv, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, error) : nil;
+}
+
+/*
+ * P2-8c: Record MessageProtection.__TEXT bounds and bridge PQ3 TetraECDHKey's
+ * non-SEP SecKeyCreateWithData (com.apple.setoken:aks + 97B X9.63 software key)
+ * and SecKeyCopyAttributes ("toid" synthesis strictly for MessageProtection callers).
+ */
+static bool
+rw_ids_record_mp_text_bounds_from_hdr(const struct mach_header *hdr, intptr_t slide)
+{
+	if (hdr == NULL || hdr->magic != MH_MAGIC_64) {
+		return false;
+	}
+	const struct mach_header_64 *hdr64 = (const struct mach_header_64 *)hdr;
+	if (!rw_store_macho_header_valid(hdr64->magic, hdr64->ncmds, hdr64->sizeofcmds)) {
+		return false;
+	}
+	const uint8_t *cmds_base = (const uint8_t *)(hdr64 + 1);
+	uint32_t cmds_size = hdr64->sizeofcmds;
+	uint32_t off = 0u;
+	for (uint32_t i = 0; i < hdr64->ncmds && off <= cmds_size; i++) {
+		if (cmds_size - off < sizeof(struct load_command)) {
+			break;
+		}
+		const struct load_command *cmd = (const struct load_command *)(cmds_base + off);
+		if (cmd->cmdsize < sizeof(struct load_command) || cmd->cmdsize > cmds_size - off) {
+			break;
+		}
+		if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(struct segment_command_64)) {
+			const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+			if (strncmp(seg->segname, SEG_TEXT, sizeof(seg->segname)) == 0 && seg->vmsize > 0u) {
+				uintptr_t start = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
+				uintptr_t end = start + (uintptr_t)seg->vmsize;
+				if (start != 0u && end > start) {
+					__atomic_store_n(&g_ids_mp_text_start, start, __ATOMIC_RELEASE);
+					__atomic_store_n(&g_ids_mp_text_end, end, __ATOMIC_RELEASE);
+					return true;
+				}
+			}
+		}
+		off += cmd->cmdsize;
+	}
+	return false;
+}
+
+static bool
+rw_ids_refresh_mp_text_bounds(void)
+{
+	if (__atomic_load_n(&g_ids_mp_text_end, __ATOMIC_ACQUIRE) != 0u) {
+		return true;
+	}
+	uint32_t cnt = _dyld_image_count();
+	for (uint32_t i = 0u; i < cnt; i++) {
+		const char *nm = _dyld_get_image_name(i);
+		if (nm == NULL) {
+			continue;
+		}
+		const char *base = strrchr(nm, '/');
+		base = base != NULL ? base + 1 : nm;
+		if (strcmp(base, "MessageProtection") == 0) {
+			const struct mach_header *hdr = _dyld_get_image_header(i);
+			intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+			if (rw_ids_record_mp_text_bounds_from_hdr(hdr, slide)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+rw_ids_attrs_is_sw_p256_priv(CFDictionaryRef attrs)
+{
+	if (attrs == NULL) {
+		return false;
+	}
+	CFTypeRef kt = CFDictionaryGetValue(attrs, kSecAttrKeyType);
+	if (kt == NULL || !CFEqual(kt, kSecAttrKeyTypeECSECPrimeRandom)) {
+		return false;
+	}
+	CFTypeRef kc = CFDictionaryGetValue(attrs, kSecAttrKeyClass);
+	if (kc == NULL || !CFEqual(kc, kSecAttrKeyClassPrivate)) {
+		return false;
+	}
+	CFTypeRef ks = CFDictionaryGetValue(attrs, kSecAttrKeySizeInBits);
+	if (ks == NULL) {
+		return false;
+	}
+	if (CFGetTypeID(ks) == CFNumberGetTypeID()) {
+		int bits = 0;
+		if (!CFNumberGetValue((CFNumberRef)ks, kCFNumberIntType, &bits) || bits != 256) {
+			return false;
+		}
+	} else if (CFGetTypeID(ks) == CFStringGetTypeID()) {
+		if (!CFEqual(ks, CFSTR("256"))) {
+			return false;
+		}
+	} else {
+		return false;
+	}
+	return true;
+}
+
+static SecKeyRef (*orig_ids_SecKeyCreateWithData)(CFDataRef, CFDictionaryRef, CFErrorRef *);
+static SecKeyRef
+hook_ids_SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef attributes, CFErrorRef *error)
+{
+	SecKeyRef (*orig_fn)(CFDataRef, CFDictionaryRef, CFErrorRef *) =
+	    __atomic_load_n(&orig_ids_SecKeyCreateWithData, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return NULL;
+	}
+	if (g_is_identityservicesd && t_in_ids_seckey_hook == 0 && attributes != NULL) {
+		CFTypeRef tkObj = CFDictionaryGetValue(attributes, kSecAttrTokenID);
+		char tkbuf[64];
+		if (tkObj != NULL && CFGetTypeID(tkObj) == CFStringGetTypeID() &&
+		    rw_cfstring_to_cstr((CFStringRef)tkObj, tkbuf, sizeof(tkbuf))) {
+			const uint8_t *kd_ptr = NULL;
+			size_t kd_len = 0u;
+			if (keyData != NULL && CFGetTypeID(keyData) == CFDataGetTypeID()) {
+				CFIndex l = CFDataGetLength(keyData);
+				if (l > 0) {
+					kd_ptr = CFDataGetBytePtr(keyData);
+					kd_len = (size_t)l;
+				}
+			}
+			CFTypeRef toidObj = CFDictionaryGetValue(attributes, CFSTR("toid"));
+			CFDataRef toidData = (toidObj != NULL && CFGetTypeID(toidObj) == CFDataGetTypeID())
+			    ? (CFDataRef)toidObj : NULL;
+			const uint8_t *td_ptr = NULL;
+			size_t td_len = 0u;
+			if (toidData != NULL) {
+				CFIndex l = CFDataGetLength(toidData);
+				if (l > 0) {
+					td_ptr = CFDataGetBytePtr(toidData);
+					td_len = (size_t)l;
+				}
+			}
+			bool use_toid = false;
+			if (rw_ids_should_sw_import_seckey(g_is_identityservicesd, tkbuf,
+			    kd_ptr, kd_len, td_ptr, td_len, &use_toid)) {
+				CFDataRef swData = use_toid ? toidData : keyData;
+				int bits256 = 256;
+				CFNumberRef szNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bits256);
+				const void *keys[3] = {
+					kSecAttrKeyType,
+					kSecAttrKeyClass,
+					kSecAttrKeySizeInBits,
+				};
+				const void *vals[3] = {
+					kSecAttrKeyTypeECSECPrimeRandom,
+					kSecAttrKeyClassPrivate,
+					szNum,
+				};
+				CFDictionaryRef swAttrs = CFDictionaryCreate(kCFAllocatorDefault,
+				    keys, vals, 3, &kCFTypeDictionaryKeyCallBacks,
+				    &kCFTypeDictionaryValueCallBacks);
+				if (szNum != NULL) {
+					CFRelease(szNum);
+				}
+				if (swAttrs != NULL) {
+					t_in_ids_seckey_hook++;
+					SecKeyRef sk = orig_fn(swData, swAttrs, error);
+					t_in_ids_seckey_hook--;
+					CFRelease(swAttrs);
+					if (__atomic_fetch_add(&g_ids_seckey_import_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+						rw_ids_diag_line("Tetra SecKeyCreateWithData sw-import ok=%d use_toid=%d",
+						    sk != NULL ? 1 : 0, use_toid ? 1 : 0);
+					}
+					return sk;
+				}
+			}
+		}
+	}
+	return orig_fn(keyData, attributes, error);
+}
+
+static CFDictionaryRef (*orig_ids_SecKeyCopyAttributes)(SecKeyRef);
+static CFDictionaryRef
+hook_ids_SecKeyCopyAttributes(SecKeyRef key)
+{
+	void *ra_raw = __builtin_return_address(0);
+#if defined(__has_feature) && __has_feature(ptrauth_calls)
+	uintptr_t ra = (uintptr_t)ptrauth_strip(ra_raw, ptrauth_key_return_address);
+#else
+	uintptr_t ra = (uintptr_t)ra_raw;
+#endif
+	CFDictionaryRef (*orig_fn)(SecKeyRef) =
+	    __atomic_load_n(&orig_ids_SecKeyCopyAttributes, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return NULL;
+	}
+	CFDictionaryRef attrs = orig_fn(key);
+	if (g_is_identityservicesd && t_in_ids_seckey_hook == 0 && attrs != NULL && key != NULL) {
+		uintptr_t mp_end = __atomic_load_n(&g_ids_mp_text_end, __ATOMIC_ACQUIRE);
+		if (mp_end == 0u) {
+			rw_ids_refresh_mp_text_bounds();
+			mp_end = __atomic_load_n(&g_ids_mp_text_end, __ATOMIC_ACQUIRE);
+		}
+		uintptr_t mp_start = __atomic_load_n(&g_ids_mp_text_start, __ATOMIC_ACQUIRE);
+		bool has_toid = CFDictionaryGetValue(attrs, CFSTR("toid")) != NULL;
+		bool has_tkid = CFDictionaryGetValue(attrs, kSecAttrTokenID) != NULL;
+		bool is_p256_priv = rw_ids_attrs_is_sw_p256_priv(attrs);
+		if (rw_ids_should_synthesize_toid_attr(g_is_identityservicesd, ra,
+		    mp_start, mp_end, has_toid, has_tkid, is_p256_priv)) {
+			t_in_ids_seckey_hook++;
+			CFDataRef ext = SecKeyCopyExternalRepresentation(key, NULL);
+			t_in_ids_seckey_hook--;
+			if (ext != NULL) {
+				CFIndex elen = CFDataGetLength(ext);
+				if (elen > 0 && rw_ids_p256_x963_is_sw_priv_blob(
+				    CFDataGetBytePtr(ext), (size_t)elen)) {
+					CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(
+					    kCFAllocatorDefault, 0, attrs);
+					if (m != NULL) {
+						CFDictionarySetValue(m, CFSTR("toid"), ext);
+						CFRelease(ext);
+						CFRelease(attrs);
+						if (__atomic_fetch_add(&g_ids_seckey_attr_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+							rw_ids_diag_line("Tetra SecKeyCopyAttributes MP toid synth OK bytes=%ld",
+							    (long)elen);
+						}
+						return m;
+					}
+				}
+				CFRelease(ext);
+			}
+		}
+	}
+	return attrs;
+}
+
+static void
+install_ids_seckey_hooks(void)
+{
+	static bool sk_done = false;
+	if (!g_is_identityservicesd) {
+		return;
+	}
+	pthread_mutex_lock(&g_ids_seckey_hook_mu);
+	if (sk_done) {
+		pthread_mutex_unlock(&g_ids_seckey_hook_mu);
+		return;
+	}
+	sk_done = true;
+	bool mp_ok = rw_ids_refresh_mp_text_bounds();
+	rw_mshook_fn_t mshook = rw_resolve_mshook();
+	if (mshook == NULL) {
+		pthread_mutex_unlock(&g_ids_seckey_hook_mu);
+		rw_ids_diag_line("install_ids_seckey_hooks skipped (no libsubstrate)");
+		return;
+	}
+	mshook((void *)SecKeyCreateWithData, (void *)hook_ids_SecKeyCreateWithData,
+	    (void **)&orig_ids_SecKeyCreateWithData);
+	mshook((void *)SecKeyCopyAttributes, (void *)hook_ids_SecKeyCopyAttributes,
+	    (void **)&orig_ids_SecKeyCopyAttributes);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	pthread_mutex_unlock(&g_ids_seckey_hook_mu);
+	rw_record_boot_hooks(RW_GRP_KC, 2);
+	rw_ids_diag_line("Tetra SecKey hooks installed (mp_bounds=%d)", mp_ok ? 1 : 0);
+}
+
+/* Hook 7: -[IDSRegistrationMessage handleResponseDictionary:] -> strictly zero-PII response breakdown */
+static void (*orig_ids_regmsg_handle_resp)(id, SEL, NSDictionary *);
+static void
+hook_ids_regmsg_handle_resp(id self, SEL _cmd, NSDictionary *response)
+{
+	void (*orig_fn)(id, SEL, NSDictionary *) =
+	    __atomic_load_n(&orig_ids_regmsg_handle_resp, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, response);
+	}
+	if (!g_is_identityservicesd || ![response isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	@autoreleasepool {
+		long topStatus = -1L;
+		if ([response[@"status"] isKindOfClass:[NSNumber class]]) {
+			topStatus = [(NSNumber *)response[@"status"] longValue];
+		}
+		long hbi = -1L;
+		if ([response[@"next-hbi"] isKindOfClass:[NSNumber class]]) {
+			hbi = [(NSNumber *)response[@"next-hbi"] longValue];
+		}
+		char topKeys[96];
+		topKeys[0] = '\0';
+		NSArray *sortedKeys = [[response allKeys] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+			NSString *sa = [a isKindOfClass:[NSString class]] ? (NSString *)a : @"";
+			NSString *sb = [b isKindOfClass:[NSString class]] ? (NSString *)b : @"";
+			return [sa compare:sb];
+		}];
+		for (id k in sortedKeys) {
+			if (![k isKindOfClass:[NSString class]]) continue;
+			char kn[32];
+			rw_ids_sanitize_diag_text([(NSString *)k UTF8String], kn, sizeof(kn));
+			if (kn[0] == '\0') continue;
+			if (topKeys[0] != '\0') strlcat(topKeys, ",", sizeof(topKeys));
+			strlcat(topKeys, kn, sizeof(topKeys));
+		}
+		char msgClean[80];
+		msgClean[0] = '\0';
+		if ([response[@"message"] isKindOfClass:[NSString class]]) {
+			rw_ids_sanitize_diag_text([(NSString *)response[@"message"] UTF8String],
+			    msgClean, sizeof(msgClean));
+		}
+		char alertClean[128];
+		alertClean[0] = '\0';
+		id topAlert = response[@"alert"];
+		if ([topAlert isKindOfClass:[NSDictionary class]]) {
+			NSDictionary *ad = (NSDictionary *)topAlert;
+			char tBuf[48], bBuf[72];
+			tBuf[0] = '\0';
+			bBuf[0] = '\0';
+			if ([ad[@"title"] isKindOfClass:[NSString class]]) {
+				rw_ids_sanitize_diag_text([(NSString *)ad[@"title"] UTF8String], tBuf, sizeof(tBuf));
+			}
+			if ([ad[@"body"] isKindOfClass:[NSString class]]) {
+				rw_ids_sanitize_diag_text([(NSString *)ad[@"body"] UTF8String], bBuf, sizeof(bBuf));
+			}
+			snprintf(alertClean, sizeof(alertClean), "t=%s|b=%s", tBuf, bBuf);
+		}
+		char svcSummary[128];
+		svcSummary[0] = '\0';
+		int svcCnt = 0;
+		id svcsObj = response[@"services"];
+		if ([svcsObj isKindOfClass:[NSArray class]]) {
+			NSArray *svcs = (NSArray *)svcsObj;
+			svcCnt = (int)svcs.count;
+			for (id sObj in svcs) {
+				if (![sObj isKindOfClass:[NSDictionary class]]) continue;
+				NSDictionary *sd = (NSDictionary *)sObj;
+				const char *sn = [sd[@"service"] isKindOfClass:[NSString class]]
+				    ? [(NSString *)sd[@"service"] UTF8String] : "?";
+				const char *tail = sn != NULL ? strrchr(sn, '.') : NULL;
+				const char *shortName = (tail != NULL && tail[1] != '\0') ? tail + 1 : (sn ?: "?");
+				long sSt = [sd[@"status"] isKindOfClass:[NSNumber class]]
+				    ? [(NSNumber *)sd[@"status"] longValue] : -1L;
+				int uCnt = 0;
+				long firstUSt = -1L;
+				int certCnt = 0;
+				int uAlertCnt = 0;
+				if ([sd[@"users"] isKindOfClass:[NSArray class]]) {
+					NSArray *us = (NSArray *)sd[@"users"];
+					uCnt = (int)us.count;
+					for (id uObj in us) {
+						if (![uObj isKindOfClass:[NSDictionary class]]) continue;
+						NSDictionary *ud = (NSDictionary *)uObj;
+						if (firstUSt == -1L && [ud[@"status"] isKindOfClass:[NSNumber class]]) {
+							firstUSt = [(NSNumber *)ud[@"status"] longValue];
+						}
+						if ([ud[@"cert"] isKindOfClass:[NSData class]] &&
+						    [(NSData *)ud[@"cert"] length] > 0u) {
+							certCnt++;
+						}
+						if ([ud[@"alert"] isKindOfClass:[NSDictionary class]]) {
+							uAlertCnt++;
+							if (alertClean[0] == '\0') {
+								NSDictionary *ad = (NSDictionary *)ud[@"alert"];
+								char tBuf[48], bBuf[72];
+								tBuf[0] = '\0';
+								bBuf[0] = '\0';
+								if ([ad[@"title"] isKindOfClass:[NSString class]]) {
+									rw_ids_sanitize_diag_text([(NSString *)ad[@"title"] UTF8String], tBuf, sizeof(tBuf));
+								}
+								if ([ad[@"body"] isKindOfClass:[NSString class]]) {
+									rw_ids_sanitize_diag_text([(NSString *)ad[@"body"] UTF8String], bBuf, sizeof(bBuf));
+								}
+								snprintf(alertClean, sizeof(alertClean), "u_t=%s|b=%s", tBuf, bBuf);
+							}
+						}
+					}
+				}
+				char ent[48];
+				snprintf(ent, sizeof(ent), "%s:%ld/u%d:%ld/c%d/a%d",
+				    shortName, sSt, uCnt, firstUSt, certCnt, uAlertCnt);
+				if (svcSummary[0] != '\0') strlcat(svcSummary, ",", sizeof(svcSummary));
+				strlcat(svcSummary, ent, sizeof(svcSummary));
+			}
+		}
+		rw_ids_diag_line("RESP st=%ld hbi=%ld keys=[%s] svcs=%d[%s] msg=[%s] alert=[%s]",
+		    topStatus, hbi, topKeys, svcCnt, svcSummary, msgClean, alertClean);
+	}
+}
+
+/* Hook 2: +[IDSValidationSession isSigningSupported] */
+static BOOL (*orig_ids_val_sess_signing_supported)(id, SEL);
+static BOOL
+hook_ids_val_sess_signing_supported(id self, SEL _cmd)
+{
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	if (rw_ids_should_disable_pisco_baa(g_is_identityservicesd, conf.bridge_enabled)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_val_sess_signing_supported, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+/* Hook 3: -[FTIDSMessage wantsBAASigning] */
+static BOOL (*orig_ids_ftids_wants_baa)(id, SEL);
+static BOOL
+hook_ids_ftids_wants_baa(id self, SEL _cmd)
+{
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	if (rw_ids_should_disable_pisco_baa(g_is_identityservicesd, conf.bridge_enabled)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_ftids_wants_baa, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+/* Hook 4: -[IDSProfileValidateInvitationContext wantsBAASigning] */
+static BOOL (*orig_ids_prof_val_wants_baa)(id, SEL);
+static BOOL
+hook_ids_prof_val_wants_baa(id self, SEL _cmd)
+{
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	if (rw_ids_should_disable_pisco_baa(g_is_identityservicesd, conf.bridge_enabled)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_prof_val_wants_baa, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+/* Hook 4b: -[IDSProfileGetDefaultInvitationContext wantsBAASigning] */
+static BOOL (*orig_ids_prof_def_wants_baa)(id, SEL);
+static BOOL
+hook_ids_prof_def_wants_baa(id self, SEL _cmd)
+{
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	if (rw_ids_should_disable_pisco_baa(g_is_identityservicesd, conf.bridge_enabled)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_prof_def_wants_baa, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+/* Hook 4c: -[IDSAuthenticateMessage wantsBAASigning] (id-authenticate-phone-number) */
+static BOOL (*orig_ids_auth_msg_wants_baa)(id, SEL);
+static BOOL
+hook_ids_auth_msg_wants_baa(id self, SEL _cmd)
+{
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	if (rw_ids_should_disable_pisco_baa(g_is_identityservicesd, conf.bridge_enabled)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_auth_msg_wants_baa, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+/* Hook 4d: -[IDSAuthenticateUsersMessage wantsBAASigning] (id-authenticate-multiple-users) */
+static BOOL (*orig_ids_auth_users_wants_baa)(id, SEL);
+static BOOL
+hook_ids_auth_users_wants_baa(id self, SEL _cmd)
+{
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	if (rw_ids_should_disable_pisco_baa(g_is_identityservicesd, conf.bridge_enabled)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_auth_users_wants_baa, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+/* Hook 5: -[FTDeviceSupport userAgentString] -> aligned "[macOS,27.0.1,26A434,Mac14,2]" */
+static NSString *(*orig_ids_ftdev_ua_str)(id, SEL);
+static NSString *
+hook_ids_ftdev_ua_str(id self, SEL _cmd)
+{
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	if (rw_ids_should_disable_pisco_baa(g_is_identityservicesd, conf.bridge_enabled)) {
+		char ua_copy[128];
+		pthread_mutex_lock(&g_ids_ua_mu);
+		strlcpy(ua_copy, g_ids_ua_buf, sizeof(ua_copy));
+		pthread_mutex_unlock(&g_ids_ua_mu);
+		NSString *ua = [NSString stringWithUTF8String:ua_copy];
+		if (ua != nil && ua.length > 0) {
+			return ua;
+		}
+		return @RW_IDS_DEFAULT_UA_STR;
+	}
+	NSString *(*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_ftdev_ua_str, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+}
+
+/* Hook 6: -[IDSValidationQueue queueBuildingValidationDataIfNecessaryForMessage:subsystem:withQueueCompletion:sendBlock:] */
+typedef void (*rw_ids_valq_fn_t)(id, SEL, id, NSInteger, void (^)(BOOL), void (^)(id));
+static rw_ids_valq_fn_t orig_ids_valq_queue_msg = NULL;
+
+static void
+hook_ids_valq_queue_msg(
+    id self,
+    SEL _cmd,
+    id message,
+    NSInteger subsystem,
+    void (^queueCompletion)(BOOL),
+    void (^sendBlock)(id))
+{
+	rw_ids_valq_fn_t orig_fn = __atomic_load_n(&orig_ids_valq_queue_msg, __ATOMIC_ACQUIRE);
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	SEL setValSel = sel_registerName("setValidationData:");
+	bool hasMsg = (message != nil);
+	bool respSetVal = hasMsg && [message respondsToSelector:setValSel];
+	bool cbOpen = rw_cb_is_open(&g_ids_nac_cb_mu, &g_ids_nac_cb);
+
+	if (!rw_ids_should_bridge_validation(g_is_identityservicesd, conf.bridge_enabled, cbOpen, hasMsg, respSetVal)) {
+		if (orig_fn != NULL) {
+			orig_fn(self, _cmd, message, subsystem, queueCompletion, sendBlock);
+		} else if (queueCompletion != nil) {
+			queueCompletion(NO);
+		}
+		return;
+	}
+
+	/* Case A: Pre-warm call from buildValidationCredentialsIfNeededForSubsystem: (message == nil) */
+	if (!hasMsg) {
+		int64_t now_ms = rw_monotonic_ms();
+		int64_t prev_ms = __atomic_load_n(&g_ids_prewarm_ts_ms, __ATOMIC_ACQUIRE);
+		if (prev_ms == 0LL || (now_ms - prev_ms) >= RW_IDS_PREWARM_COOLDOWN_MS) {
+			if (__atomic_compare_exchange_n(&g_ids_prewarm_ts_ms, &prev_ms, now_ms,
+			        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+				rw_nac_signer_conf_t confCopy = conf;
+				dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+					@autoreleasepool {
+						rw_ids_nac_reply_t warmRep;
+						if (rw_ids_nac_bridge_fetch(&confCopy, &warmRep)) {
+							rw_cb_ok(&g_ids_nac_cb_mu, &g_ids_nac_cb);
+							rw_ids_diag_line("prewarm OK bytes=%lu model=%s sw=%s",
+							    (unsigned long)warmRep.validationData.length,
+							    warmRep.hwModel.UTF8String ?: RW_IDS_DEFAULT_HW_MODEL,
+							    warmRep.softwareVersion.UTF8String ?: RW_IDS_DEFAULT_SW_VERSION);
+						} else {
+							rw_cb_fail(&g_ids_nac_cb_mu, &g_ids_nac_cb, 2000LL, 15000LL);
+							rw_ids_diag_line("prewarm FAIL (sub=%ld)", (long)subsystem);
+						}
+					}
+				});
+			}
+		}
+		if (queueCompletion != nil) {
+			queueCompletion(NO);
+		}
+		return;
+	}
+
+	/* Case B: Real message requiring validation-data */
+	if (sendBlock == nil) {
+		if (orig_fn != NULL) {
+			orig_fn(self, _cmd, message, subsystem, queueCompletion, sendBlock);
+		} else if (queueCompletion != nil) {
+			queueCompletion(NO);
+		}
+		return;
+	}
+
+	void (^sb)(id) = [sendBlock copy];
+	id msgKeep = message;
+	id selfKeep = self;
+	rw_nac_signer_conf_t confCopy = conf;
+	if (queueCompletion != nil) {
+		queueCompletion(YES);
+	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			rw_ids_nac_reply_t rep;
+			bool ok = rw_ids_nac_bridge_fetch(&confCopy, &rep);
+			dispatch_queue_t pq = rw_ids_resolve_primary_queue();
+			if (ok && rep.validationData != nil) {
+				rw_cb_ok(&g_ids_nac_cb_mu, &g_ids_nac_cb);
+				NSData *valKeep = rep.validationData;
+				NSString *hwKeep = rep.hwModel;
+				NSString *osKeep = rep.osVersion;
+				NSString *swKeep = rep.softwareVersion;
+				NSString *pvKeep = rep.osProductVersion;
+				NSString *duKeep = rep.deviceUuid;
+				dispatch_async(pq, ^{
+					@autoreleasepool {
+						rw_ids_nac_reply_t r2 = {
+							.validationData = valKeep,
+							.hwModel = hwKeep,
+							.osVersion = osKeep,
+							.softwareVersion = swKeep,
+							.osProductVersion = pvKeep,
+							.deviceUuid = duKeep,
+						};
+						((void (*)(id, SEL, NSData *))objc_msgSend)(msgKeep, setValSel, valKeep);
+						int pdd = rw_ids_align_registration_message(msgKeep, &r2);
+						const char *hw_s = hwKeep.UTF8String ?: RW_IDS_DEFAULT_HW_MODEL;
+						const char *os_s = osKeep.UTF8String ?: RW_IDS_DEFAULT_OS_VERSION;
+						const char *sw_s = swKeep.UTF8String ?: RW_IDS_DEFAULT_SW_VERSION;
+						rw_ids_diag_line("IDS validation OK sub=%ld bytes=%lu model=%s os=%s sw=%s pdd=%d",
+						    (long)subsystem, (unsigned long)valKeep.length, hw_s, os_s, sw_s, pdd);
+						rw_ids_diag_outgoing_regmsg(msgKeep);
+						rw_log("redwood_store[identityservicesd]: IDS validation-data attached (sub=%ld bytes=%lu model=%s sw=%s pdd=%d)\n",
+						    (long)subsystem, (unsigned long)valKeep.length, hw_s, sw_s, pdd);
+						sb(msgKeep);
+					}
+				});
+				return;
+			}
+			rw_cb_fail(&g_ids_nac_cb_mu, &g_ids_nac_cb, 2000LL, 15000LL);
+			rw_ids_diag_line("IDS validation FAIL sub=%ld -> fallback orig", (long)subsystem);
+			rw_log("redwood_store[identityservicesd]: IDS validation-data bridge failed (sub=%ld) -> fallback orig\n",
+			    (long)subsystem);
+			dispatch_async(pq, ^{
+				@autoreleasepool {
+					if (orig_fn != NULL) {
+						orig_fn(selfKeep, _cmd, msgKeep, subsystem, nil, sb);
+					}
+				}
+			});
+		}
+	});
+}
+
+static pthread_mutex_t g_ids_pnr_mode_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_ids_pnr_mode_ts_ms = 0LL;
+static long g_ids_pnr_mode_cached = RW_IDS_PNR_MODE_PASSTHROUGH;
+static uint32_t g_ids_pnr_mode_log_cnt = 0u;
+
+static long
+rw_ids_read_cached_pnr_mode(void)
+{
+	int64_t now_ms = rw_monotonic_ms();
+	pthread_mutex_lock(&g_ids_pnr_mode_mu);
+	if (rw_cache_is_fresh(g_ids_pnr_mode_ts_ms, now_ms, RW_IDS_PNR_MODE_CACHE_TTL_MS)) {
+		long v = g_ids_pnr_mode_cached;
+		pthread_mutex_unlock(&g_ids_pnr_mode_mu);
+		return v;
+	}
+	pthread_mutex_unlock(&g_ids_pnr_mode_mu);
+
+	long mode = RW_IDS_PNR_MODE_PASSTHROUGH;
+	int fd = rw_open_retry(RW_IDS_PNR_MODE_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 &&
+		    rw_ids_pnr_mode_validate_stat((uint32_t)st.st_mode, (uint32_t)st.st_uid, (int64_t)st.st_size)) {
+			char buf[RW_IDS_PNR_MODE_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, buf, (size_t)RW_IDS_PNR_MODE_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n >= 0) {
+				buf[n] = '\0';
+				mode = rw_ids_pnr_mode_parse(buf, (size_t)n);
+			}
+		} else {
+			mode = RW_IDS_PNR_MODE_PASSTHROUGH;
+		}
+		close(fd);
+	}
+	pthread_mutex_lock(&g_ids_pnr_mode_mu);
+	g_ids_pnr_mode_cached = mode;
+	g_ids_pnr_mode_ts_ms = now_ms;
+	pthread_mutex_unlock(&g_ids_pnr_mode_mu);
+	return mode;
+}
+
+/* Hook 8: -[IDSPhoneNumberValidationModeArbiter validationMode] -> prefer free TS.43 SMSLess (4) */
+static long (*orig_ids_pnr_validation_mode)(id, SEL);
+static long
+hook_ids_pnr_validation_mode(id self, SEL _cmd)
+{
+	long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_pnr_validation_mode, __ATOMIC_ACQUIRE);
+	long orig_mode = orig_fn != NULL ? orig_fn(self, _cmd) : RW_IDS_PNR_MODE_PREFLIGHT;
+	long cfg = rw_ids_read_cached_pnr_mode();
+	long resolved = rw_ids_pnr_resolve_validation_mode(g_is_identityservicesd, cfg, orig_mode);
+	if (g_is_identityservicesd &&
+	    __atomic_fetch_add(&g_ids_pnr_mode_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_ids_diag_line("PNR arbiter validationMode orig=%ld cfg=%ld -> %ld",
+		    orig_mode, cfg, resolved);
+	}
+	return resolved;
+}
+
+/* Hook 9: -[IDSPhoneNumberValidationStateMachine PNRResponseReceivedWithResponseData:] (strictly zero-PII) */
+static void (*orig_ids_pnr_resp_received)(id, SEL, id);
+static void
+hook_ids_pnr_resp_received(id self, SEL _cmd, id respData)
+{
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ids_pnr_resp_received, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, respData);
+	}
+	if (!g_is_identityservicesd) {
+		return;
+	}
+	@autoreleasepool {
+		int ok = -1;
+		unsigned long sigLen = 0u;
+		int hasNum = 0;
+		int hasPb = 0;
+		if (respData != nil) {
+			SEL sucSel = sel_registerName("success");
+			SEL sigSel = sel_registerName("signature");
+			SEL numSel = sel_registerName("phoneNumber");
+			SEL pbSel  = sel_registerName("phoneBookNumber");
+			if ([respData respondsToSelector:sucSel]) {
+				ok = ((BOOL (*)(id, SEL))objc_msgSend)(respData, sucSel) ? 1 : 0;
+			}
+			if ([respData respondsToSelector:sigSel]) {
+				id sigObj = ((id (*)(id, SEL))objc_msgSend)(respData, sigSel);
+				if ([sigObj isKindOfClass:[NSData class]]) {
+					sigLen = (unsigned long)[(NSData *)sigObj length];
+				} else if ([sigObj isKindOfClass:[NSString class]]) {
+					sigLen = (unsigned long)[(NSString *)sigObj length];
+				}
+			}
+			if ([respData respondsToSelector:numSel]) {
+				id nObj = ((id (*)(id, SEL))objc_msgSend)(respData, numSel);
+				hasNum = ([nObj isKindOfClass:[NSString class]] && [(NSString *)nObj length] > 0u) ? 1 : 0;
+			}
+			if ([respData respondsToSelector:pbSel]) {
+				id pObj = ((id (*)(id, SEL))objc_msgSend)(respData, pbSel);
+				hasPb = ([pObj isKindOfClass:[NSString class]] && [(NSString *)pObj length] > 0u) ? 1 : 0;
+			}
+		}
+		rw_ids_diag_line("PNR resp ok=%d sig_len=%lu has_num=%d has_pb=%d",
+		    ok, sigLen, hasNum, hasPb);
+	}
+}
+
+/* Hook 10: -[IDSAuthenticateUsersMessage handleResponseDictionary:] (strictly zero-PII) */
+static void (*orig_ids_auth_users_handle_resp)(id, SEL, NSDictionary *);
+static void
+hook_ids_auth_users_handle_resp(id self, SEL _cmd, NSDictionary *response)
+{
+	void (*orig_fn)(id, SEL, NSDictionary *) =
+	    __atomic_load_n(&orig_ids_auth_users_handle_resp, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, response);
+	}
+	if (!g_is_identityservicesd || ![response isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	@autoreleasepool {
+		long topSt = [response[@"status"] isKindOfClass:[NSNumber class]]
+		    ? [(NSNumber *)response[@"status"] longValue] : -1L;
+		int rCnt = 0;
+		long firstSt = -1L;
+		int certCnt = 0;
+		id arr = response[@"authentication-responses"];
+		if ([arr isKindOfClass:[NSArray class]]) {
+			NSArray *resps = (NSArray *)arr;
+			rCnt = (int)resps.count;
+			for (id item in resps) {
+				if (![item isKindOfClass:[NSDictionary class]]) continue;
+				NSDictionary *rd = (NSDictionary *)item;
+				if (firstSt == -1L && [rd[@"status"] isKindOfClass:[NSNumber class]]) {
+					firstSt = [(NSNumber *)rd[@"status"] longValue];
+				}
+				if ([rd[@"cert"] isKindOfClass:[NSData class]] &&
+				    [(NSData *)rd[@"cert"] length] > 0u) {
+					certCnt++;
+				}
+			}
+		}
+		rw_ids_diag_line("AUTH_USERS resp st=%ld cnt=%d first_st=%ld cert=%d",
+		    topSt, rCnt, firstSt, certCnt);
+	}
+}
+
+/* Hook 11: -[IDSPreflightMessage handleResponseDictionary:] (strictly zero-PII: status + allowlisted mechanism types) */
+static void (*orig_ids_preflight_handle_resp)(id, SEL, NSDictionary *);
+static void
+hook_ids_preflight_handle_resp(id self, SEL _cmd, NSDictionary *response)
+{
+	void (*orig_fn)(id, SEL, NSDictionary *) =
+	    __atomic_load_n(&orig_ids_preflight_handle_resp, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, response);
+	}
+	if (!g_is_identityservicesd || ![response isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	@autoreleasepool {
+		long topSt = [response[@"status"] isKindOfClass:[NSNumber class]]
+		    ? [(NSNumber *)response[@"status"] longValue] : -1L;
+		int mCnt = 0;
+		char mList[64];
+		mList[0] = '\0';
+		id arr = response[@"mechanisms"];
+		if ([arr isKindOfClass:[NSArray class]]) {
+			NSArray *mechs = (NSArray *)arr;
+			mCnt = (int)mechs.count;
+			for (id item in mechs) {
+				if (![item isKindOfClass:[NSDictionary class]]) continue;
+				id mObj = ((NSDictionary *)item)[@"mechanism"];
+				const char *tag = "other";
+				if ([mObj isKindOfClass:[NSString class]]) {
+					NSString *ms = (NSString *)mObj;
+					if ([ms isEqualToString:@"SMS"]) tag = "SMS";
+					else if ([ms isEqualToString:@"SMSLess"]) tag = "SMSLess";
+					else if ([ms isEqualToString:@"RCS_PNA"]) tag = "RCS_PNA";
+				}
+				if (mList[0] != '\0') strlcat(mList, ",", sizeof(mList));
+				strlcat(mList, tag, sizeof(mList));
+			}
+		}
+		rw_ids_diag_line("PREFLIGHT resp st=%ld mechs=%d[%s]", topSt, mCnt, mList);
+	}
+}
+
+static bool
+rw_ids_hooks_complete(void)
+{
+	return __atomic_load_n(&orig_ids_seckey_compact, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_seckey_get_priv, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_val_sess_signing_supported, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_ftids_wants_baa, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_prof_val_wants_baa, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_prof_def_wants_baa, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_auth_msg_wants_baa, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_auth_users_wants_baa, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_ftdev_ua_str, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_valq_queue_msg, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_regmsg_handle_resp, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_pnr_validation_mode, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_pnr_resp_received, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_auth_users_handle_resp, __ATOMIC_ACQUIRE) != NULL &&
+	       __atomic_load_n(&orig_ids_preflight_handle_resp, __ATOMIC_ACQUIRE) != NULL;
+}
+
+static void
+install_ids_hooks(void)
+{
+	if (!g_is_identityservicesd) {
+		return;
+	}
+	pthread_mutex_lock(&g_ids_hook_mu);
+	int cnt = 0;
+	if (objc_getClass("SecKeyP256Private") != Nil) {
+		cnt += rw_hook_method("SecKeyP256Private", "compactPrivateKeyWithAccessControl:", true,
+		    (IMP)hook_ids_seckey_compact, (IMP *)&orig_ids_seckey_compact) ? 1 : 0;
+		cnt += rw_hook_method("SecKeyP256Private", "getPrivateKeyRefWithError:", false,
+		    (IMP)hook_ids_seckey_get_priv, (IMP *)&orig_ids_seckey_get_priv) ? 1 : 0;
+	}
+	if (objc_getClass("IDSValidationSession") != Nil) {
+		cnt += rw_hook_method("IDSValidationSession", "isSigningSupported", true,
+		    (IMP)hook_ids_val_sess_signing_supported,
+		    (IMP *)&orig_ids_val_sess_signing_supported) ? 1 : 0;
+	}
+	if (objc_getClass("FTIDSMessage") != Nil) {
+		cnt += rw_hook_method("FTIDSMessage", "wantsBAASigning", false,
+		    (IMP)hook_ids_ftids_wants_baa, (IMP *)&orig_ids_ftids_wants_baa) ? 1 : 0;
+	}
+	if (objc_getClass("IDSProfileValidateInvitationContext") != Nil) {
+		cnt += rw_hook_method("IDSProfileValidateInvitationContext", "wantsBAASigning", false,
+		    (IMP)hook_ids_prof_val_wants_baa, (IMP *)&orig_ids_prof_val_wants_baa) ? 1 : 0;
+	}
+	if (objc_getClass("IDSProfileGetDefaultInvitationContext") != Nil) {
+		cnt += rw_hook_method("IDSProfileGetDefaultInvitationContext", "wantsBAASigning", false,
+		    (IMP)hook_ids_prof_def_wants_baa, (IMP *)&orig_ids_prof_def_wants_baa) ? 1 : 0;
+	}
+	if (objc_getClass("IDSAuthenticateMessage") != Nil) {
+		cnt += rw_hook_method("IDSAuthenticateMessage", "wantsBAASigning", false,
+		    (IMP)hook_ids_auth_msg_wants_baa, (IMP *)&orig_ids_auth_msg_wants_baa) ? 1 : 0;
+	}
+	if (objc_getClass("IDSAuthenticateUsersMessage") != Nil) {
+		cnt += rw_hook_method("IDSAuthenticateUsersMessage", "wantsBAASigning", false,
+		    (IMP)hook_ids_auth_users_wants_baa, (IMP *)&orig_ids_auth_users_wants_baa) ? 1 : 0;
+	}
+	if (objc_getClass("FTDeviceSupport") != Nil) {
+		cnt += rw_hook_method("FTDeviceSupport", "userAgentString", false,
+		    (IMP)hook_ids_ftdev_ua_str, (IMP *)&orig_ids_ftdev_ua_str) ? 1 : 0;
+	}
+	if (objc_getClass("IDSValidationQueue") != Nil) {
+		cnt += rw_hook_method("IDSValidationQueue",
+		    "queueBuildingValidationDataIfNecessaryForMessage:subsystem:withQueueCompletion:sendBlock:",
+		    false, (IMP)hook_ids_valq_queue_msg, (IMP *)&orig_ids_valq_queue_msg) ? 1 : 0;
+	}
+	if (objc_getClass("IDSRegistrationMessage") != Nil) {
+		cnt += rw_hook_method("IDSRegistrationMessage", "handleResponseDictionary:", false,
+		    (IMP)hook_ids_regmsg_handle_resp, (IMP *)&orig_ids_regmsg_handle_resp) ? 1 : 0;
+	}
+	if (objc_getClass("IDSPhoneNumberValidationModeArbiter") != Nil) {
+		cnt += rw_hook_method("IDSPhoneNumberValidationModeArbiter", "validationMode", false,
+		    (IMP)hook_ids_pnr_validation_mode, (IMP *)&orig_ids_pnr_validation_mode) ? 1 : 0;
+	}
+	if (objc_getClass("IDSPhoneNumberValidationStateMachine") != Nil) {
+		cnt += rw_hook_method("IDSPhoneNumberValidationStateMachine",
+		    "PNRResponseReceivedWithResponseData:", false,
+		    (IMP)hook_ids_pnr_resp_received, (IMP *)&orig_ids_pnr_resp_received) ? 1 : 0;
+	}
+	if (objc_getClass("IDSAuthenticateUsersMessage") != Nil) {
+		cnt += rw_hook_method("IDSAuthenticateUsersMessage", "handleResponseDictionary:", false,
+		    (IMP)hook_ids_auth_users_handle_resp, (IMP *)&orig_ids_auth_users_handle_resp) ? 1 : 0;
+	}
+	if (objc_getClass("IDSPreflightMessage") != Nil) {
+		cnt += rw_hook_method("IDSPreflightMessage", "handleResponseDictionary:", false,
+		    (IMP)hook_ids_preflight_handle_resp, (IMP *)&orig_ids_preflight_handle_resp) ? 1 : 0;
+	}
+	if (rw_ids_hooks_complete()) {
+		__atomic_store_n(&g_ids_all_hooks_done, 1, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&g_ids_hook_mu);
+	rw_record_boot_hooks(RW_GRP_AA, cnt);
+}
+
+static void
+rw_ids_image_added(const struct mach_header *hdr, intptr_t slide)
+{
+	if (!g_is_identityservicesd ||
+	    __atomic_load_n(&g_ids_in_add_image_reg, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	bool all_done = __atomic_load_n(&g_ids_all_hooks_done, __ATOMIC_ACQUIRE) != 0;
+	bool mp_done = __atomic_load_n(&g_ids_mp_text_end, __ATOMIC_ACQUIRE) != 0u;
+	if (all_done && mp_done) {
+		return;
+	}
+	if (hdr == NULL || hdr->magic != MH_MAGIC_64) {
+		return;
+	}
+	const struct mach_header_64 *hdr64 = (const struct mach_header_64 *)hdr;
+	if (!rw_store_macho_header_valid(hdr64->magic, hdr64->ncmds, hdr64->sizeofcmds)) {
+		return;
+	}
+	const uint8_t *cmds_base = (const uint8_t *)(hdr64 + 1);
+	uint32_t cmds_size = hdr64->sizeofcmds;
+	uint32_t off = 0u;
+	const char *name = NULL;
+	for (uint32_t i = 0; i < hdr64->ncmds && off <= cmds_size; i++) {
+		if (cmds_size - off < sizeof(struct load_command)) {
+			break;
+		}
+		const struct load_command *cmd = (const struct load_command *)(cmds_base + off);
+		if (cmd->cmdsize < sizeof(struct load_command) || cmd->cmdsize > cmds_size - off) {
+			break;
+		}
+		if (cmd->cmd == LC_ID_DYLIB && cmd->cmdsize >= sizeof(struct dylib_command)) {
+			uint32_t noff = ((const struct dylib_command *)cmd)->dylib.name.offset;
+			if (rw_store_dylib_name_offset_valid(noff, cmd->cmdsize)) {
+				const char *cand = (const char *)cmd + noff;
+				size_t avail = (size_t)(cmd->cmdsize - noff);
+				if (memchr(cand, '\0', avail) != NULL) {
+					name = cand;
+				}
+			}
+			break;
+		}
+		off += cmd->cmdsize;
+	}
+	if (name == NULL) {
+		return;
+	}
+	const char *base = strrchr(name, '/');
+	base = base != NULL ? base + 1 : name;
+	if (!mp_done && strcmp(base, "MessageProtection") == 0) {
+		rw_ids_record_mp_text_bounds_from_hdr(hdr, slide);
+	}
+	if (!all_done && rw_ids_image_wants_rehook(base)) {
+		install_ids_hooks();
+	}
+}
+
+static void
+rw_ids_register_add_image_if_needed(void)
+{
+	if (!g_is_identityservicesd ||
+	    (__atomic_load_n(&g_ids_all_hooks_done, __ATOMIC_ACQUIRE) != 0 &&
+	     __atomic_load_n(&g_ids_mp_text_end, __ATOMIC_ACQUIRE) != 0u)) {
+		return;
+	}
+	__atomic_store_n(&g_ids_in_add_image_reg, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(rw_ids_image_added);
+	__atomic_store_n(&g_ids_in_add_image_reg, 0, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&g_ids_mp_text_end, __ATOMIC_ACQUIRE) == 0u) {
+		rw_ids_refresh_mp_text_bounds();
+	}
+	if (__atomic_load_n(&g_ids_all_hooks_done, __ATOMIC_ACQUIRE) == 0) {
+		install_ids_hooks();
+	}
+}
+
+/* ============================================================================
  * dyld image callback & constructor
  * ============================================================================ */
 
@@ -18265,6 +20443,7 @@ redwood_store26_init(void)
 	g_is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
 	g_is_icloud_kc_only = rw_proc_is_icloud_kc_only(g_proc);
 	g_is_apsd = rw_proc_is_apsd_only(g_proc);
+	g_is_identityservicesd = rw_proc_is_identityservicesd_only(g_proc);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
 	if (g_is_mad) {
 		install_mad_hooks();
@@ -18312,6 +20491,19 @@ redwood_store26_init(void)
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[apsd]: loaded (apsd_standalone=1 kc=1 hooks=%s)\n", hooks_buf);
+		}
+		return;
+	}
+	if (g_is_identityservicesd) {
+		g_needs_kc_compat = true;
+		install_akd_kc_hooks();
+		install_ids_seckey_hooks();
+		install_ids_hooks();
+		rw_ids_register_add_image_if_needed();
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		rw_ids_diag_line("loaded kc=1 hooks=%s", hooks_buf);
+		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
+			rw_log("redwood_store[identityservicesd]: loaded (ids_imessage=1 kc=1 hooks=%s)\n", hooks_buf);
 		}
 		return;
 	}

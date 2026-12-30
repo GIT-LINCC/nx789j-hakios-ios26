@@ -99,6 +99,12 @@ def gate1_static_and_lf() -> None:
     assert '@"X-Apple-MD": otp' in mtxt and '@"X-Apple-MD-M": mid' in mtxt
     assert "verifySignature:forData:error:" in mtxt and "verifyPrimeSignature:error:" in mtxt
     assert "hook_fp_verifySig" in mtxt and "hook_fp_verifyPrime" in mtxt and "rw_fp_should_accept_verify" in mtxt
+    assert "SAPD_PRIME_URL" in mtxt and "SAPD_VERIFY_PRIME_URL" in mtxt and "SAPD_PRIME_SIGN_URL" in mtxt
+    assert "rw_sapd_endpoint_for_op" in mtxt and "rw_sapd_input_len_valid" in mtxt
+    assert "primeSignatureForData:bag:" in mtxt and "primeSignatureForData:bag:error:" in mtxt
+    assert "verifyPrimeSignature:" in mtxt and "primingSignatureForData:error:" in mtxt
+    assert "hook_mescal_session_primeSigBag" in mtxt and "hook_mescal_session_verifyPrime" in mtxt
+    assert "hook_fp_primingSignData" in mtxt and "hook_mescal_session_initType" in mtxt
     assert "rw_kbsync_sanitize_hw_guid" in mtxt and '"AMSDevice"' in mtxt and '"deviceGUID"' in mtxt and "&hw=%s" in mtxt
     # v58 (#883): hook_update_sf returns AMSBinaryPromise promiseWithSuccess, hook_acct_for_media guards local != nil,
     # dead 23G90 hook_after_updating removed, and purchase diag hooks armed.
@@ -261,6 +267,46 @@ def gate1_static_and_lf() -> None:
     assert '"APSKeychainClientIdentityProvider"' in mtxt
     assert '"_copyClientIdentityFromKeychain:"' in mtxt and '"hasUnderlyingIdentityChanged"' in mtxt
     assert "rw_apsd_secure_zero" in mtxt
+    # P2-8: identityservicesd zero-VM iMessage compatibility (strictly g_is_identityservicesd)
+    assert "rw_proc_is_identityservicesd_only" in mtxt and "g_is_identityservicesd" in mtxt
+    assert "rw_ids_should_use_sw_p256" in mtxt and "rw_ids_should_disable_pisco_baa" in mtxt
+    assert "rw_ids_p256_x963_is_sw_priv_blob" in mtxt and "rw_ids_p256_x963_is_compact" in mtxt
+    assert "rw_ids_uuid_str_valid" in mtxt and "rw_ids_device_name_needs_align" in mtxt
+    assert "rw_ids_uri_scheme_tag" in mtxt and "rw_ids_sanitize_diag_text" in mtxt
+    assert "rw_ids_should_bridge_validation" in mtxt and "rw_ids_validation_len_valid" in mtxt
+    assert "rw_ids_meta_field_safe" in mtxt and "rw_ids_format_user_agent_string" in mtxt
+    assert "rw_ids_image_wants_rehook" in mtxt and "install_ids_hooks" in mtxt
+    assert "rw_ids_is_setoken_id" in mtxt and "rw_ids_should_sw_import_seckey" in mtxt
+    assert "rw_ids_addr_in_range" in mtxt and "rw_ids_should_synthesize_toid_attr" in mtxt
+    assert "hook_ids_SecKeyCreateWithData" in mtxt and "hook_ids_SecKeyCopyAttributes" in mtxt
+    assert "install_ids_seckey_hooks" in mtxt
+    assert '"SecKeyP256Private"' in mtxt and '"compactPrivateKeyWithAccessControl:"' in mtxt
+    assert '"getPrivateKeyRefWithError:"' in mtxt and '"IDSRegistrationMessage"' in mtxt
+    assert '"handleResponseDictionary:"' in mtxt
+    assert '"IDSValidationSession"' in mtxt and '"isSigningSupported"' in mtxt
+    assert '"FTIDSMessage"' in mtxt and '"wantsBAASigning"' in mtxt
+    assert '"IDSProfileValidateInvitationContext"' in mtxt and '"FTDeviceSupport"' in mtxt
+    assert '"IDSValidationQueue"' in mtxt and '"queueBuildingValidationDataIfNecessaryForMessage:subsystem:withQueueCompletion:sendBlock:"' in mtxt
+    assert '@"ids-validation"' in mtxt and "im_primary_queue" in mtxt
+    assert '[mut removeObjectForKey:@"c"]' in mtxt and '[mut removeObjectForKey:@"ec"]' in mtxt
+    assert "ids_imessage=1 kc=1" in mtxt
+    # P2-8b: redwood_nacd on-demand zero-Apple-binary IOPower:/ 5x17B proofs + Mac14,2 J413AP parity
+    nacd_txt = (REPO / "userland" / "redwood_nacd.mm").read_text(encoding="utf-8")
+    for tok in (
+        "kernelcache.release.mac14g",
+        "0afedb88484e667f55f59d54596d001e644cd0a09b23ac463f488ea976d4cf27",
+        "COMPRESSION_LZFSE",
+        "iopower_enc.json",
+        "Gq3489ugfi",
+        "Fyp98tpgj",
+        "kbjfrfpoJU",
+        "oycqAZloTNDm",
+        "abKPld1EcMni",
+        "{0x28, 0x00, 0x00, 0x00}",
+        "{0x3c, 0x06, 0x30",
+        "ensure_engine_locked(true",
+    ):
+        assert tok in nacd_txt, f"missing expected P2-8b token in redwood_nacd.mm: {tok}"
     # GSA GsService2 identity alignment & missing AKAnisetteProvisioningDaemonProtocol hooks
     assert 'strcmp(base, "AppleIDAuthSupport") == 0' in mtxt
     assert "rw_url_is_gsa_host" in mtxt and "rw_url_is_gsa_grandslam" in mtxt and "rw_gsa_prov_headers_valid" in mtxt
@@ -320,7 +366,7 @@ def gate1_static_and_lf() -> None:
                 "winBuyGuid", "winBuyURL", "winBuyUA", "effGuid", "sigHdr", "sigB64", "sha20",
                 "xtoken", "secToken", "gsToken", "assetURL", "adsid", "dsidStr", "guidStr",
                 "nonceStr", "bodyEnc", "repSig", "nsTok", "pass_raw", "pass_clean", "p12Pass", "p12_buf",
-                "loginCode", "codeObj",
+                "loginCode", "codeObj", "repVal",
             ):
                 assert bad_tok not in ln, f"Forbidden secret/URL logging ({bad_tok}) in {STORE_M}: {ln!r}"
     ani_h = REPO / "userland/redwood_anisette_util.h"
@@ -969,9 +1015,24 @@ int main(void) {
     assert(rw_ams_anisette_decide(true, 1L) == RW_AMS_ANI_TYPE1_MD);
     assert(rw_ams_anisette_decide(true, 2L) == RW_AMS_ANI_TYPE2_AMD);
 
-    /* 6. AMSMescalFairPlay verifySignature/verifyPrimeSignature stub-only guard */
+    /* 6. AMSMescalFairPlay verifySignature/verifyPrimeSignature stub-only guard & SAP-210 Prime helpers */
     assert(rw_fp_should_accept_verify(true) == true);
     assert(rw_fp_should_accept_verify(false) == false);
+    assert(strcmp(rw_sapd_endpoint_for_op(RW_SAPD_OP_SIGN_200), "http://127.0.0.1:8099/sign") == 0);
+    assert(strcmp(rw_sapd_endpoint_for_op(RW_SAPD_OP_PRIME_210), "http://127.0.0.1:8099/prime") == 0);
+    assert(strcmp(rw_sapd_endpoint_for_op(RW_SAPD_OP_VERIFY_PRIME_210), "http://127.0.0.1:8099/verify-prime") == 0);
+    assert(strcmp(rw_sapd_endpoint_for_op(RW_SAPD_OP_SIGN_210), "http://127.0.0.1:8099/prime-sign") == 0);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_PRIME_210, 0u) == true);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_PRIME_210, 4u * 1024u * 1024u) == true);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_PRIME_210, 4u * 1024u * 1024u + 1u) == false);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_VERIFY_PRIME_210, 0u) == false);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_VERIFY_PRIME_210, 139u) == true);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_VERIFY_PRIME_210, 65536u) == true);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_VERIFY_PRIME_210, 65537u) == false);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_SIGN_200, 0u) == false);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_SIGN_200, 20u) == true);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_SIGN_210, 0u) == false);
+    assert(rw_sapd_input_len_valid(RW_SAPD_OP_SIGN_210, 20u) == true);
 
     /* 7. AMSKeybag kbsync hw= GUID strict hex sanitizer (12 or 40 hex only, zero injection) */
     char hw[41];
@@ -2142,6 +2203,203 @@ int main(void) {
     assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 12345ULL, 129999LL, 10000LL) == false);
     assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 12345ULL, 130000LL, 10000LL) == true);
     assert(rw_fp_should_auto_enroll(true, true, false, 12345ULL, true, 0ULL, 99999ULL, 20000LL, 10000LL) == true);
+
+    /* P2-8: identityservicesd zero-VM iMessage decision, compact P-256 & zero-PII validation */
+    assert(rw_proc_is_identityservicesd_only("identityservicesd") == true);
+    assert(rw_proc_is_identityservicesd_only("apsd") == false);
+    assert(rw_proc_is_identityservicesd_only("akd") == false);
+    assert(rw_proc_is_identityservicesd_only("imagent") == false);
+    assert(rw_proc_is_identityservicesd_only("") == false);
+    assert(rw_proc_is_identityservicesd_only(NULL) == false);
+    assert(rw_ids_should_use_sw_p256(true) == true);
+    assert(rw_ids_should_use_sw_p256(false) == false);
+    {
+        uint8_t kblob[97];
+        memset(kblob, 0, sizeof(kblob));
+        kblob[0] = 0x04u;
+        assert(rw_ids_p256_x963_is_sw_priv_blob(kblob, 97u) == true);
+        assert(rw_ids_p256_x963_is_sw_priv_blob(kblob, 96u) == false);
+        assert(rw_ids_p256_x963_is_sw_priv_blob(kblob, 98u) == false);
+        assert(rw_ids_p256_x963_is_sw_priv_blob(NULL, 97u) == false);
+        assert(rw_ids_p256_x963_is_compact(kblob, 97u) == true); /* Y = 0 <= (p-1)/2 */
+        static const uint8_t half_p[32] = {
+            0x7fu,0xffu,0xffu,0xffu, 0x80u,0x00u,0x00u,0x00u,
+            0x80u,0x00u,0x00u,0x00u, 0x00u,0x00u,0x00u,0x00u,
+            0x00u,0x00u,0x00u,0x00u, 0x7fu,0xffu,0xffu,0xffu,
+            0xffu,0xffu,0xffu,0xffu, 0xffu,0xffu,0xffu,0xffu,
+        };
+        memcpy(kblob + 33u, half_p, 32u);
+        assert(rw_ids_p256_x963_is_compact(kblob, 97u) == true); /* exact boundary Y == (p-1)/2 */
+        /* Y = (p-1)/2 + 1 -> must reject */
+        static const uint8_t half_p_plus1[32] = {
+            0x7fu,0xffu,0xffu,0xffu, 0x80u,0x00u,0x00u,0x00u,
+            0x80u,0x00u,0x00u,0x00u, 0x00u,0x00u,0x00u,0x00u,
+            0x00u,0x00u,0x00u,0x00u, 0x80u,0x00u,0x00u,0x00u,
+            0x00u,0x00u,0x00u,0x00u, 0x00u,0x00u,0x00u,0x00u,
+        };
+        memcpy(kblob + 33u, half_p_plus1, 32u);
+        assert(rw_ids_p256_x963_is_compact(kblob, 97u) == false);
+        kblob[0] = 0x03u;
+        assert(rw_ids_p256_x963_is_sw_priv_blob(kblob, 97u) == false);
+        assert(rw_ids_p256_x963_is_compact(kblob, 97u) == false);
+    }
+    assert(rw_ids_uuid_str_valid("A1B2C3D4-E5F6-4789-ABCD-EF0123456789") == true);
+    assert(rw_ids_uuid_str_valid("a1b2c3d4-e5f6-4789-abcd-ef0123456789") == true);
+    assert(rw_ids_uuid_str_valid("A1B2C3D4-E5F6-4789-ABCD-EF012345678") == false);
+    assert(rw_ids_uuid_str_valid("A1B2C3D4-E5F6-4789-ABCD-EF01234567890") == false);
+    assert(rw_ids_uuid_str_valid("G1B2C3D4-E5F6-4789-ABCD-EF0123456789") == false);
+    assert(rw_ids_uuid_str_valid(NULL) == false);
+    assert(rw_ids_device_name_needs_align("iPhone") == true);
+    assert(rw_ids_device_name_needs_align("User's iPhone 16") == true);
+    assert(rw_ids_device_name_needs_align("My iPad") == true);
+    assert(rw_ids_device_name_needs_align("") == true);
+    assert(rw_ids_device_name_needs_align(NULL) == true);
+    assert(rw_ids_device_name_needs_align("MacBook Air") == false);
+    assert(strcmp(rw_ids_uri_scheme_tag("mailto:a@b.com"), "mailto") == 0);
+    assert(strcmp(rw_ids_uri_scheme_tag("tel:+15551234567"), "tel") == 0);
+    assert(strcmp(rw_ids_uri_scheme_tag("foo:bar"), "other") == 0);
+    assert(strcmp(rw_ids_uri_scheme_tag(NULL), "none") == 0);
+    {
+        char sc[96];
+        rw_ids_sanitize_diag_text("Call Apple Support code 1234-5678-9012 for user@icloud.com at https://apple.co/IMFT-mac", sc, sizeof(sc));
+        assert(strstr(sc, "1234") == NULL && strstr(sc, "5678") == NULL);
+        assert(strstr(sc, "icloud") == NULL && strchr(sc, '@') == NULL);
+        assert(strstr(sc, "https://") == NULL);
+        assert(strstr(sc, "<NUM>") != NULL && strstr(sc, "<EMAIL>") != NULL && strstr(sc, "<URL>") != NULL);
+    }
+    assert(rw_ids_should_disable_pisco_baa(true, true) == true);
+    assert(rw_ids_should_disable_pisco_baa(true, false) == false);
+    assert(rw_ids_should_disable_pisco_baa(false, true) == false);
+    assert(rw_ids_should_bridge_validation(true, true, false, true, true) == true);
+    assert(rw_ids_should_bridge_validation(true, true, false, false, false) == true); /* pre-warm */
+    assert(rw_ids_should_bridge_validation(true, true, false, true, false) == false); /* non-val msg */
+    assert(rw_ids_should_bridge_validation(true, true, true, true, true) == false);   /* CB open */
+    assert(rw_ids_should_bridge_validation(true, false, false, true, true) == false); /* bridge off */
+    assert(rw_ids_should_bridge_validation(false, true, false, true, true) == false); /* non-ids */
+    assert(rw_ids_validation_len_valid(0u) == false);
+    assert(rw_ids_validation_len_valid(31u) == false);
+    assert(rw_ids_validation_len_valid(32u) == true);
+    assert(rw_ids_validation_len_valid(389u) == true);
+    assert(rw_ids_validation_len_valid(8192u) == true);
+    assert(rw_ids_validation_len_valid(8193u) == false);
+    assert(rw_ids_meta_field_safe("Mac14,2", 32u) == true);
+    assert(rw_ids_meta_field_safe("macOS,27.0.1,26A434", 64u) == true);
+    assert(rw_ids_meta_field_safe("26A434", 32u) == true);
+    assert(rw_ids_meta_field_safe("", 32u) == false);
+    assert(rw_ids_meta_field_safe(NULL, 32u) == false);
+    assert(rw_ids_meta_field_safe("Mac14,2\r\nX-Inject: 1", 32u) == false);
+    assert(rw_ids_meta_field_safe("Mac[14,2]", 32u) == false);
+    assert(rw_ids_meta_field_safe("user@icloud.com", 32u) == false);
+    assert(rw_ids_meta_field_safe("abcdef", 5u) == false);
+    {
+        char ua_out[64];
+        assert(rw_ids_format_user_agent_string("macOS,27.0.1,26A434", "Mac14,2", ua_out, sizeof(ua_out)) == true);
+        assert(strcmp(ua_out, "[macOS,27.0.1,26A434,Mac14,2]") == 0);
+        assert(rw_ids_format_user_agent_string("macOS,27.0.1,26A434", "Mac14,2", ua_out, 10u) == false);
+        assert(ua_out[0] == '\0');
+        assert(rw_ids_format_user_agent_string("bad\n", "Mac14,2", ua_out, sizeof(ua_out)) == false);
+        assert(rw_ids_format_user_agent_string("macOS,27.0.1,26A434", "bad]", ua_out, sizeof(ua_out)) == false);
+    }
+    assert(rw_ids_image_wants_rehook("MessageProtection") == true);
+    assert(rw_ids_image_wants_rehook("FTServices") == true);
+    assert(rw_ids_image_wants_rehook("IDSFoundation") == true);
+    assert(rw_ids_image_wants_rehook("CloudKit") == false);
+    assert(rw_ids_image_wants_rehook(NULL) == false);
+
+    /* P2-8c: PQ3 TetraECDHKey SecKeyCreateWithData / SecKeyCopyAttributes helpers */
+    assert(rw_ids_is_setoken_id("com.apple.setoken") == true);
+    assert(rw_ids_is_setoken_id("com.apple.setoken:aks") == true);
+    assert(rw_ids_is_setoken_id("com.apple.setoken:sep") == true);
+    assert(rw_ids_is_setoken_id("com.apple.setoken:") == false);
+    assert(rw_ids_is_setoken_id("com.apple.setoken2") == false);
+    assert(rw_ids_is_setoken_id("com.apple.keychain") == false);
+    assert(rw_ids_is_setoken_id("") == false);
+    assert(rw_ids_is_setoken_id(NULL) == false);
+    {
+        uint8_t sw97[97];
+        uint8_t bad65[65];
+        memset(sw97, 0x11, sizeof(sw97));
+        sw97[0] = 0x04u;
+        memset(bad65, 0x22, sizeof(bad65));
+        bad65[0] = 0x04u;
+        bool use_toid = true;
+        /* keyData is 97B X9.63 -> sw-import via keyData */
+        assert(rw_ids_should_sw_import_seckey(true, "com.apple.setoken:aks",
+            sw97, sizeof(sw97), sw97, sizeof(sw97), &use_toid) == true && use_toid == false);
+        /* keyData empty, toid holds 97B X9.63 -> sw-import via toid */
+        assert(rw_ids_should_sw_import_seckey(true, "com.apple.setoken",
+            NULL, 0u, sw97, sizeof(sw97), &use_toid) == true && use_toid == true);
+        /* Non-ids process or non-setoken token -> never intercept */
+        assert(rw_ids_should_sw_import_seckey(false, "com.apple.setoken:aks",
+            sw97, sizeof(sw97), sw97, sizeof(sw97), &use_toid) == false);
+        assert(rw_ids_should_sw_import_seckey(true, NULL,
+            sw97, sizeof(sw97), sw97, sizeof(sw97), &use_toid) == false);
+        assert(rw_ids_should_sw_import_seckey(true, "com.apple.ctk",
+            sw97, sizeof(sw97), sw97, sizeof(sw97), &use_toid) == false);
+        /* Public key (65B) or non-0x04 blob -> never intercept */
+        assert(rw_ids_should_sw_import_seckey(true, "com.apple.setoken:aks",
+            bad65, sizeof(bad65), bad65, sizeof(bad65), &use_toid) == false);
+        sw97[0] = 0x03u;
+        assert(rw_ids_should_sw_import_seckey(true, "com.apple.setoken:aks",
+            sw97, sizeof(sw97), NULL, 0u, &use_toid) == false);
+    }
+    assert(rw_ids_addr_in_range((uintptr_t)0x23134482cULL, (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL) == true);
+    assert(rw_ids_addr_in_range((uintptr_t)0x2312eb000ULL, (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL) == true);
+    assert(rw_ids_addr_in_range((uintptr_t)0x23139a5a0ULL, (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL) == false);
+    assert(rw_ids_addr_in_range((uintptr_t)0x188ee1744ULL, (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL) == false);
+    assert(rw_ids_addr_in_range((uintptr_t)0x23134482cULL, (uintptr_t)0u, (uintptr_t)0x23139a5a0ULL) == false);
+    assert(rw_ids_addr_in_range((uintptr_t)0x23134482cULL, (uintptr_t)0x23139a5a0ULL, (uintptr_t)0x2312eb000ULL) == false);
+    /* toid synthesis strictly requires identityservicesd + MP return address + software P-256 private without toid/tkid */
+    assert(rw_ids_should_synthesize_toid_attr(true, (uintptr_t)0x23134482cULL,
+        (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL, false, false, true) == true);
+    assert(rw_ids_should_synthesize_toid_attr(false, (uintptr_t)0x23134482cULL,
+        (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL, false, false, true) == false);
+    assert(rw_ids_should_synthesize_toid_attr(true, (uintptr_t)0x188f829c4ULL,
+        (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL, false, false, true) == false);
+    assert(rw_ids_should_synthesize_toid_attr(true, (uintptr_t)0x23134482cULL,
+        (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL, true, false, true) == false);
+    assert(rw_ids_should_synthesize_toid_attr(true, (uintptr_t)0x23134482cULL,
+        (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL, false, true, true) == false);
+    assert(rw_ids_should_synthesize_toid_attr(true, (uintptr_t)0x23134482cULL,
+        (uintptr_t)0x2312eb000ULL, (uintptr_t)0x23139a5a0ULL, false, false, false) == false);
+
+    /* P2-8d: TS.43 HTTP Entitlement PNR (SMSLessMechanism) arbiter override helpers */
+    assert(rw_ids_pnr_mode_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 0u, 0LL) == true);
+    assert(rw_ids_pnr_mode_validate_stat(RW_POSIX_MODE_IFREG | 0600u, 0u, 64LL) == true);
+    assert(rw_ids_pnr_mode_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 501u, 2LL) == false);
+    assert(rw_ids_pnr_mode_validate_stat(RW_POSIX_MODE_IFREG | 0664u, 0u, 2LL) == false);
+    assert(rw_ids_pnr_mode_validate_stat(RW_POSIX_MODE_IFREG | 0646u, 0u, 2LL) == false);
+    assert(rw_ids_pnr_mode_validate_stat(0040000u | 0755u, 0u, 2LL) == false);
+    assert(rw_ids_pnr_mode_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 0u, 65LL) == false);
+    assert(rw_ids_pnr_mode_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 0u, -1LL) == false);
+
+    assert(rw_ids_pnr_mode_parse(NULL, 0u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("", 0u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("   \r\n", 5u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("# default passthrough\n", 22u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("4\n", 2u) == RW_IDS_PNR_MODE_SMSLESS);
+    assert(rw_ids_pnr_mode_parse("  SMSLess \r\n", 12u) == RW_IDS_PNR_MODE_SMSLESS);
+    assert(rw_ids_pnr_mode_parse("entitlement", 11u) == RW_IDS_PNR_MODE_SMSLESS);
+    assert(rw_ids_pnr_mode_parse("ent", 3u) == RW_IDS_PNR_MODE_SMSLESS);
+    assert(rw_ids_pnr_mode_parse("1\n", 2u) == RW_IDS_PNR_MODE_PREFLIGHT);
+    assert(rw_ids_pnr_mode_parse("preflight", 9u) == RW_IDS_PNR_MODE_PREFLIGHT);
+    assert(rw_ids_pnr_mode_parse("3", 1u) == 3L);
+    assert(rw_ids_pnr_mode_parse("0\n", 2u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("off", 3u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("stock", 5u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("default", 7u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("passthrough", 11u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("2", 1u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("5", 1u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("invalid_mode", 12u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+    assert(rw_ids_pnr_mode_parse("4\0evil", 6u) == RW_IDS_PNR_MODE_PASSTHROUGH);
+
+    assert(rw_ids_pnr_resolve_validation_mode(true, RW_IDS_PNR_MODE_SMSLESS, 1L) == 4L);
+    assert(rw_ids_pnr_resolve_validation_mode(true, RW_IDS_PNR_MODE_PREFLIGHT, 4L) == 1L);
+    assert(rw_ids_pnr_resolve_validation_mode(true, 3L, 1L) == 3L);
+    assert(rw_ids_pnr_resolve_validation_mode(true, RW_IDS_PNR_MODE_PASSTHROUGH, 1L) == 1L);
+    assert(rw_ids_pnr_resolve_validation_mode(true, 99L, 1L) == 1L);
+    assert(rw_ids_pnr_resolve_validation_mode(false, RW_IDS_PNR_MODE_SMSLESS, 1L) == 1L);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
@@ -4130,6 +4388,12 @@ def gate3_pack_ast_check() -> None:
     assert srp.JETSAM_DAEMON_UPDATES["com.redwood.nacd"]["ActiveSoftMemoryLimit"] == 192
     assert srp.JETSAM_DAEMON_UPDATES["com.redwood.nacd"]["InactiveHardMemoryLimit"] == 128
     assert srp.JETSAM_DAEMON_UPDATES["com.redwood.nacd"]["EnablePressuredExit"] is False
+    assert srp.JETSAM_DAEMON_UPDATES["com.apple.identityservicesd"]["ActiveSoftMemoryLimit"] == 96
+    assert srp.JETSAM_DAEMON_UPDATES["com.apple.identityservicesd"]["InactiveHardMemoryLimit"] == 72
+    assert srp.JETSAM_DAEMON_UPDATES["com.apple.imagent"]["ActiveSoftMemoryLimit"] == 80
+    assert srp.JETSAM_DAEMON_UPDATES["com.apple.imagent"]["InactiveHardMemoryLimit"] == 64
+    assert srp.JETSAM_DAEMON_UPDATES["com.apple.imcore.imtransferagent"]["ActiveSoftMemoryLimit"] == 64
+    assert srp.JETSAM_DAEMON_UPDATES["com.apple.imcore.imtransferagent"]["InactiveHardMemoryLimit"] == 48
     assert "com.redwood.clashmgr" in srp.JETSAM_DAEMON_UPDATES
     sbd_raw = plistlib.dumps({
         "Label": "com.apple.SecureBackupDaemon",

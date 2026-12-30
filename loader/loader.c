@@ -7668,13 +7668,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);
 	/*
-	 * With cam=5, where MobileGestalt looks for the cameras (IODeviceTree:/arm-io/isp, its still-camera and
-	 * rear-facing-camera, by which SpringBoard shows Camera.app): the iPhone's ISP node, of its
-	 * properties only the camera at the back. Neither a compatible nor a device_type: no driver matches it.
+	 * With cam=5, where MobileGestalt looks for the cameras (IODeviceTree:/arm-io/isp, its still-camera,
+	 * rear-facing-camera and front-facing-camera, by which SpringBoard shows Camera.app and
+	 * FTDeviceSupport exposes supportsFrontFacingCamera for FaceTime). Neither a compatible nor a
+	 * device_type: no driver matches it.
 	 */
 	if (camera_requested) {
 		dt_begin(&w, "isp");
 		dt_prop_u32(&w, "camera-rear", 1);
+		dt_prop_u32(&w, "camera-front", 1);
 		dt_end(&w);
 	}
 	dt_begin(&w, "gic");

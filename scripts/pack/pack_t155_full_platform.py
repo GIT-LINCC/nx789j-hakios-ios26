@@ -1465,6 +1465,11 @@ grep -Fq "com.apple.financed." "$BIN_OUT/libredwood26_store.strings"
 grep -Fq "PDFinanceSyncManager" "$BIN_OUT/libredwood26_store.strings"
 grep -Fq "PDPassSyncCloudStoreContainer" "$BIN_OUT/libredwood26_store.strings"
 grep -Fq "_queue_canInitializeContainer" "$BIN_OUT/libredwood26_store.strings"
+grep -Fq "IDSValidationQueue" "$BIN_OUT/libredwood26_store.strings"
+grep -Fq "SecKeyP256Private" "$BIN_OUT/libredwood26_store.strings"
+grep -Fq "compactPrivateKeyWithAccessControl:" "$BIN_OUT/libredwood26_store.strings"
+grep -Fq "getPrivateKeyRefWithError:" "$BIN_OUT/libredwood26_store.strings"
+grep -Fq "handleResponseDictionary:" "$BIN_OUT/libredwood26_store.strings"
 ! grep -Fqi "annibale" "$BIN_OUT/libredwood26_store.strings"
 rm -f "$BIN_OUT/libredwood26_store.strings"
 echo "  [10f/18] libredwood26_store.dylib (arm64e PAC00 + Weather/VFX/AppStore sapd Mescal + catalog + akd) OK ($(stat -c%s "$BIN_OUT/libredwood26_store.dylib") B)"
@@ -1572,7 +1577,7 @@ fi
   "$USR/redwood_nacd.mm" \
   "$NAC_DEPS/lib/libipa_nac_ios.a" \
   "$NAC_DEPS/lib/libunicorn_arm64.a" \
-  -framework Foundation -framework Security -lz -lpthread \
+  -framework Foundation -framework Security -lz -lcompression -lpthread \
   -o "$BIN_OUT/redwood_nacd"
 "$CODESIGN" -f -s - "$BIN_OUT/redwood_nacd"
 "$CODESIGN" -v "$BIN_OUT/redwood_nacd"
@@ -1581,6 +1586,10 @@ file "$BIN_OUT/redwood_nacd" | grep -q "arm64 executable"
 ! "$OTOOL_BIN" -L "$BIN_OUT/redwood_nacd" | grep -q "PrivateFrameworks"
 grep -qa "qualify/session" "$BIN_OUT/redwood_nacd"
 grep -qa "nac-sign" "$BIN_OUT/redwood_nacd"
+grep -qa "ids-validation" "$BIN_OUT/redwood_nacd"
+grep -qa "Gq3489ugfi" "$BIN_OUT/redwood_nacd"
+grep -qa "kernelcache.release.mac14g" "$BIN_OUT/redwood_nacd"
+grep -qa "initializeValidation" "$BIN_OUT/redwood_nacd"
 grep -qa "deviceActivation?device=MacOS" "$BIN_OUT/redwood_nacd"
 grep -qa "apns_identity.p12" "$BIN_OUT/redwood_nacd"
 grep -qa -- "--mint-apns" "$BIN_OUT/redwood_nacd"
@@ -2312,40 +2321,43 @@ store_entry_w36 = store_entry_w35 + " ind familycircled"
 store_entry_w37 = store_entry_w36 + " syncdefaultsd gamed"
 store_entry_w38 = store_entry_w37 + " icloudmailagent"
 store_entry_w39 = store_entry_w38 + " mstreamd"
+store_entry_w40 = store_entry_w39 + " identityservicesd"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
-if store_entry_w39 not in ic_txt:
-    if store_entry_w38 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w38, store_entry_w39, 1)
+if store_entry_w40 not in ic_txt:
+    if store_entry_w39 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w39, store_entry_w40, 1)
+    elif store_entry_w38 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w38, store_entry_w40, 1)
     elif store_entry_w37 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w37, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w37, store_entry_w40, 1)
     elif store_entry_w36 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w36, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w36, store_entry_w40, 1)
     elif store_entry_w35 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w35, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w35, store_entry_w40, 1)
     elif store_entry_w34 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w34, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w34, store_entry_w40, 1)
     elif store_entry_w33 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w33, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w33, store_entry_w40, 1)
     elif store_entry_w32 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w40, 1)
     elif store_entry_w31 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w40, 1)
     elif store_entry_w22 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w40, 1)
     elif store_entry_w21 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w40, 1)
     elif store_entry in ic_txt:
-        ic_txt = ic_txt.replace(store_entry, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(store_entry, store_entry_w40, 1)
     elif old_store_entry_v2 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w40, 1)
     elif old_store_entry_v1 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w39, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w40, 1)
     else:
-        ic_txt = ic_txt + " ; " + store_entry_w39
+        ic_txt = ic_txt + " ; " + store_entry_w40
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
@@ -2366,6 +2378,7 @@ assert store_entry_w36 in ic_txt
 assert store_entry_w37 in ic_txt
 assert store_entry_w38 in ic_txt
 assert store_entry_w39 in ic_txt
+assert store_entry_w40 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
@@ -2677,6 +2690,12 @@ assert v53["Daemon"]["Override"]["com.apple.sharingd"]["ActiveSoftMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"] == 64
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["ActiveSoftMemoryLimit"] == 48
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["InactiveHardMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.apple.identityservicesd"]["ActiveSoftMemoryLimit"] == 96
+assert v53["Daemon"]["Override"]["com.apple.identityservicesd"]["InactiveHardMemoryLimit"] == 72
+assert v53["Daemon"]["Override"]["com.apple.imagent"]["ActiveSoftMemoryLimit"] == 80
+assert v53["Daemon"]["Override"]["com.apple.imagent"]["InactiveHardMemoryLimit"] == 64
+assert v53["Daemon"]["Override"]["com.apple.imcore.imtransferagent"]["ActiveSoftMemoryLimit"] == 64
+assert v53["Daemon"]["Override"]["com.apple.imcore.imtransferagent"]["InactiveHardMemoryLimit"] == 48
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"] == 64
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"] == 48
 assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 96

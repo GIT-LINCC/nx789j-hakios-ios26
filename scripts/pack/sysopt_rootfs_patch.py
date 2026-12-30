@@ -577,6 +577,21 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 48,
         "InactiveHardMemoryLimit": 32,
     },
+    # P2-8: protect native iMessage daemons from Jetsam SIGKILL on 8 GiB NX789J
+    # (live RSS: identityservicesd ~54.5 MiB vs stock 60/60, imagent ~52.1 MiB vs stock 45/45,
+    # imtransferagent killed -9 at stock 30/30)
+    "com.apple.identityservicesd": {
+        "ActiveSoftMemoryLimit": 96,
+        "InactiveHardMemoryLimit": 72,
+    },
+    "com.apple.imagent": {
+        "ActiveSoftMemoryLimit": 80,
+        "InactiveHardMemoryLimit": 64,
+    },
+    "com.apple.imcore.imtransferagent": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
     # Stage 2C: protect PCS MasterKey (sbd, stock 10/10), ProtectedCloudKeySyncing (stock 12), & ckdiscretionaryd
     "com.apple.SecureBackupDaemon": {
         "ActiveSoftMemoryLimit": 48,
@@ -1857,6 +1872,9 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
         ("com.apple.bird", 48, 32),
         ("com.apple.syncdefaultsd", 48, 32),
         ("com.apple.gamed", 64, 48),
+        ("com.apple.identityservicesd", 96, 72),
+        ("com.apple.imagent", 80, 64),
+        ("com.apple.imcore.imtransferagent", 64, 48),
     ):
         assert _limit_ge(v4_ver["Daemon"]["Override"][dname]["ActiveSoftMemoryLimit"], soft_min)
         assert _limit_ge(v4_ver["Daemon"]["Override"][dname]["InactiveHardMemoryLimit"], hard_min)

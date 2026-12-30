@@ -34,6 +34,8 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <compression.h>
+#include <unicorn/unicorn.h>
 
 #include "assets/apfs.h"
 #include "assets/dyld_export.h"
@@ -46,6 +48,7 @@
 #include "core/error.h"
 #include "core/http.h"
 #include "core/operation.h"
+#include "core/zip.h"
 #include "emu/unicorn_engine.h"
 #include "rw_apns_crypto.h"
 #include "sap/machimage.h"
@@ -87,7 +90,7 @@ namespace {
 using namespace ipa;
 
 #ifndef RW_NACD_VERSION
-#define RW_NACD_VERSION "1.1.0"
+#define RW_NACD_VERSION "1.3.0"
 #endif
 
 constexpr uint16_t kDefaultPort = 19836;
@@ -113,6 +116,16 @@ constexpr const char* kApsdSha256 =
 constexpr uint64_t kApsdSignFnOffset = 0x1287ccULL;
 constexpr uint64_t kApsdLoadBase = 0x0000'0004'0000'0000ULL;
 
+// Pinned macOS 27.0.1 (26A434) Mac14,2 (J413AP) restore kernelcache for on-demand
+// one-time computation of the 5x17B IOPower:/ hardware attestation proofs.
+// Zero Apple binaries are shipped in the repo or boot image; temp files are deleted immediately.
+constexpr const char* kKernelCacheZipName = "kernelcache.release.mac14g";
+constexpr uint64_t kKernelCacheIm4pSize = 33368138ULL;
+constexpr const char* kKernelCacheIm4pSha256 =
+    "0afedb88484e667f55f59d54596d001e644cd0a09b23ac463f488ea976d4cf27";
+constexpr uint64_t kKernelCacheEncryptFnVa = 0xfffffe000c545ac0ULL;
+constexpr uint64_t kKernelCacheStackGuardVa = 0xfffffe000c9d8000ULL;
+
 constexpr const char* kAlbertMacActivationUrl =
     "https://albert.apple.com/deviceservices/deviceActivation?device=MacOS";
 constexpr const char* kApnsP12Primary = "/private/var/hakios_sapd/apns_identity.p12";
@@ -125,6 +138,10 @@ constexpr gid_t kMobileGid = 501;
 
 constexpr const char* kNacCertUrl = "https://setup.icloud.com/setup/qualify/cert?ver=P3.13.0";
 constexpr const char* kNacSessionUrl = "https://setup.icloud.com/setup/qualify/session";
+constexpr const char* kIdsCertUrlHttps = "https://static.ess.apple.com/identity/validation/cert-1.0.plist";
+constexpr const char* kIdsCertUrlHttp = "http://static.ess.apple.com/identity/validation/cert-1.0.plist";
+constexpr const char* kIdsInitValidationUrl =
+    "https://identity.ess.apple.com/WebObjects/TDIdentityService.woa/wa/initializeValidation";
 
 pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 FILE* g_log_fp = nullptr;
@@ -410,6 +427,68 @@ bool sign_albert_digest_with_apsd(const Bytes& apsd_bytes,
   }
 }
 
+bool parse_uuid_16(const std::string& s, std::array<uint8_t, 16>& out) {
+  auto hex_nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  size_t oi = 0;
+  int hi = -1;
+  for (char c : s) {
+    if (c == '-') continue;
+    int v = hex_nibble(c);
+    if (v < 0) return false;
+    if (hi < 0) {
+      hi = v;
+    } else {
+      if (oi >= 16) return false;
+      out[oi++] = static_cast<uint8_t>((hi << 4) | v);
+      hi = -1;
+    }
+  }
+  return oi == 16 && hi < 0;
+}
+
+bool pread_exact(int fd, uint64_t off, void* dst, size_t len) {
+  uint8_t* p = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t r = pread(fd, p + done, len - done, static_cast<off_t>(off + done));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    done += static_cast<size_t>(r);
+  }
+  return true;
+}
+
+bool write_exact_fd(int fd, const void* src, size_t len) {
+  const uint8_t* p = static_cast<const uint8_t*>(src);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t w = write(fd, p + done, len - done);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) return false;
+    done += static_cast<size_t>(w);
+  }
+  return true;
+}
+
+struct ScopedTempFile {
+  std::string path;
+  explicit ScopedTempFile(std::string p) : path(std::move(p)) {}
+  ~ScopedTempFile() {
+    if (!path.empty()) (void)unlink(path.c_str());
+  }
+  void remove_now() {
+    if (!path.empty()) {
+      (void)unlink(path.c_str());
+      path.clear();
+    }
+  }
+};
+
 bool verify_sha256(const uint8_t* data, size_t len, const char* expected_hex, char out_hex[65]) {
   uint8_t digest[CC_SHA256_DIGEST_LENGTH];
   CC_SHA256(data, static_cast<CC_LONG>(len), digest);
@@ -640,10 +719,47 @@ struct SyntheticIdentity {
   std::string boot_uuid = "B2C3D4E5-F6A7-4890-BCDE-F0123456789A";
   std::string serial_number = "C02ZJ123MD";
   std::string mlb = "C0212340000123456";
-  std::array<uint8_t, 4> board_id = {0x04, 0x00, 0x00, 0x00};
-  std::array<uint8_t, 6> wifi_mac = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  // Real Mac14,2 (j413ap, ApChipID 0x8112) ApBoardID = 0x28 from 26A434 BuildManifest.plist
+  std::array<uint8_t, 4> board_id = {0x28, 0x00, 0x00, 0x00};
+  // Genuine Apple Inc. OUI (3C:06:30, unicast + globally unique)
+  std::array<uint8_t, 6> wifi_mac = {0x3c, 0x06, 0x30, 0x33, 0x44, 0x55};
   std::array<uint8_t, 8> ecid_le = {0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00};
   std::string unique_device_id = "00008112-0011223344556677";
+
+  // 5x17-byte IOPower:/ proofs populated on demand from pinned 26A434 kernelcache
+  bool iopower_ready = false;
+  std::array<uint8_t, 17> enc_serial{};         // Gq3489ugfi
+  std::array<uint8_t, 17> enc_platform_uuid{};  // Fyp98tpgj
+  std::array<uint8_t, 17> enc_boot_uuid{};      // kbjfrfpoJU
+  std::array<uint8_t, 17> enc_rom{};            // oycqAZloTNDm
+  std::array<uint8_t, 17> enc_mlb{};            // abKPld1EcMni
+
+  std::string iopower_fingerprint() const {
+    std::string raw;
+    raw.reserve(160);
+    raw += serial_number;
+    raw.push_back('|');
+    raw += platform_uuid;
+    raw.push_back('|');
+    raw += boot_uuid;
+    raw.push_back('|');
+    raw += mlb;
+    raw.push_back('|');
+    for (uint8_t b : ecid_le) {
+      char hx[3];
+      snprintf(hx, sizeof(hx), "%02x", b);
+      raw += hx;
+    }
+    uint8_t dig[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(raw.data(), static_cast<CC_LONG>(raw.size()), dig);
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+      out[static_cast<size_t>(i * 2)] = kHex[(dig[i] >> 4) & 0xf];
+      out[static_cast<size_t>(i * 2 + 1)] = kHex[dig[i] & 0xf];
+    }
+    return out;
+  }
 
   static std::string format_uuid_v4(const uint8_t b[16]) {
     uint8_t u[16];
@@ -740,7 +856,7 @@ struct SyntheticIdentity {
       mlb_buf[17] = '\0';
       out_id.mlb = mlb_buf;
 
-      out_id.wifi_mac = {0x02, d2[14], d2[15], d2[16], d2[17], d2[18]};
+      out_id.wifi_mac = {0x3c, 0x06, 0x30, d2[16], d2[17], d2[18]};
 
       uint64_t ecid = 0;
       for (int i = 0; i < 7; ++i) {
@@ -757,6 +873,425 @@ struct SyntheticIdentity {
     }
   }
 };
+
+// On-demand zero-Apple-binary computation of the 5x17B IOPower:/ hardware proofs.
+// Downloads pinned 26A434 Mac14,2 kernelcache via HTTP Range once, verifies SHA-256,
+// stream-decompresses LZFSE using public libcompression, extracts ONLY __KLD,__text (45 KB)
+// + rebased __KLDDATA (~64 KB), runs ephemeral Unicorn ARM64 5x, caches 85 bytes to JSON,
+// and deletes all temp files immediately.
+bool compute_iopower_from_pinned_kc(const std::string& state_dir, SyntheticIdentity& ident,
+                                    std::string* err_out) {
+  int64_t t0 = monotonic_ms();
+  uint64_t b0 = assets::detail::fetched_bytes();
+  uint64_t r0 = assets::detail::range_requests();
+  ScopedTempFile tmp_im4p(state_dir + "/.kc_im4p.tmp");
+  ScopedTempFile tmp_macho(state_dir + "/.kc_macho.tmp");
+
+  try {
+    // 1. Stream pinned kernelcache.release.mac14g IM4P to disk while computing SHA-256
+    auto remote = assets::detail::RemoteFile::open_pinned();
+    zip::Archive archive(remote);
+    auto idx_opt = archive.find(kKernelCacheZipName);
+    if (!idx_opt) {
+      if (err_out) *err_out = "pinned restore missing kernelcache.release.mac14g";
+      return false;
+    }
+    const auto& ent = archive.entry(*idx_opt);
+    if (ent.size != kKernelCacheIm4pSize) {
+      if (err_out) *err_out = "kernelcache size mismatch: " + std::to_string(ent.size);
+      return false;
+    }
+
+    int im4p_fd = open(tmp_im4p.path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (im4p_fd < 0) {
+      if (err_out) *err_out = "failed to create temp im4p (errno=" + std::to_string(errno) + ")";
+      return false;
+    }
+    auto reader = archive.open(*idx_opt);
+    std::vector<uint8_t> chunk(256 * 1024);
+    CC_SHA256_CTX sha_ctx;
+    CC_SHA256_Init(&sha_ctx);
+    uint64_t total_read = 0;
+    while (true) {
+      size_t n = reader->read(chunk.data(), chunk.size());
+      if (n == 0) break;
+      CC_SHA256_Update(&sha_ctx, chunk.data(), static_cast<CC_LONG>(n));
+      if (!write_exact_fd(im4p_fd, chunk.data(), n)) {
+        close(im4p_fd);
+        if (err_out) *err_out = "failed writing temp im4p";
+        return false;
+      }
+      total_read += n;
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &sha_ctx);
+    static const char kHex[] = "0123456789abcdef";
+    char sha_hex[65];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+      sha_hex[i * 2] = kHex[(digest[i] >> 4) & 0xf];
+      sha_hex[i * 2 + 1] = kHex[digest[i] & 0xf];
+    }
+    sha_hex[64] = '\0';
+    if (total_read != kKernelCacheIm4pSize || strcasecmp(sha_hex, kKernelCacheIm4pSha256) != 0) {
+      close(im4p_fd);
+      if (err_out) *err_out = std::string("kernelcache SHA-256 mismatch: ") + sha_hex;
+      return false;
+    }
+
+    // 2. Locate bvx2 LZFSE payload inside IM4P header and stream-decompress to temp Mach-O
+    uint8_t hdr_probe[256] = {};
+    if (!pread_exact(im4p_fd, 0, hdr_probe, sizeof(hdr_probe))) {
+      close(im4p_fd);
+      if (err_out) *err_out = "failed reading IM4P header";
+      return false;
+    }
+    size_t lzfse_off = 0;
+    for (size_t i = 0; i + 4 <= sizeof(hdr_probe); ++i) {
+      if (hdr_probe[i] == 'b' && hdr_probe[i + 1] == 'v' &&
+          hdr_probe[i + 2] == 'x' && hdr_probe[i + 3] == '2') {
+        lzfse_off = i;
+        break;
+      }
+    }
+    if (lzfse_off == 0) {
+      close(im4p_fd);
+      if (err_out) *err_out = "IM4P missing bvx2 LZFSE magic";
+      return false;
+    }
+
+    int macho_fd = open(tmp_macho.path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (macho_fd < 0) {
+      close(im4p_fd);
+      if (err_out) *err_out = "failed to create temp macho (errno=" + std::to_string(errno) + ")";
+      return false;
+    }
+
+    compression_stream cstream{};
+    if (compression_stream_init(&cstream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) != COMPRESSION_STATUS_OK) {
+      close(macho_fd);
+      close(im4p_fd);
+      if (err_out) *err_out = "compression_stream_init(LZFSE) failed";
+      return false;
+    }
+    std::vector<uint8_t> out_chunk(256 * 1024);
+    uint64_t in_pos = lzfse_off;
+    cstream.src_ptr = chunk.data();
+    cstream.src_size = 0;
+    bool decomp_ok = false;
+    while (true) {
+      if (cstream.src_size == 0 && in_pos < total_read) {
+        size_t want = static_cast<size_t>(std::min<uint64_t>(chunk.size(), total_read - in_pos));
+        if (!pread_exact(im4p_fd, in_pos, chunk.data(), want)) break;
+        in_pos += want;
+        cstream.src_ptr = chunk.data();
+        cstream.src_size = want;
+      }
+      int flags = (in_pos >= total_read) ? COMPRESSION_STREAM_FINALIZE : 0;
+      cstream.dst_ptr = out_chunk.data();
+      cstream.dst_size = out_chunk.size();
+      compression_status st = compression_stream_process(&cstream, flags);
+      size_t produced = out_chunk.size() - cstream.dst_size;
+      if (produced > 0 && !write_exact_fd(macho_fd, out_chunk.data(), produced)) {
+        break;
+      }
+      if (st == COMPRESSION_STATUS_END) {
+        decomp_ok = true;
+        break;
+      }
+      if (st != COMPRESSION_STATUS_OK) break;
+    }
+    compression_stream_destroy(&cstream);
+    close(im4p_fd);
+    tmp_im4p.remove_now();
+    if (!decomp_ok) {
+      close(macho_fd);
+      if (err_out) *err_out = "LZFSE decompression of kernelcache failed";
+      return false;
+    }
+
+    // 3. Parse top-level MH_FILESET Mach-O via pread (zero 120 MB RAM load)
+    uint8_t mh[32] = {};
+    if (!pread_exact(macho_fd, 0, mh, sizeof(mh))) {
+      close(macho_fd);
+      if (err_out) *err_out = "failed reading kernelcache Mach-O header";
+      return false;
+    }
+    uint32_t magic = le32(mh + 0);
+    uint32_t ncmds = le32(mh + 16);
+    uint32_t sizeofcmds = le32(mh + 20);
+    if (magic != 0xfeedfacfu || sizeofcmds == 0 || sizeofcmds > 1024 * 1024) {
+      close(macho_fd);
+      if (err_out) *err_out = "invalid kernelcache Mach-O header";
+      return false;
+    }
+    Bytes top_cmds(sizeofcmds);
+    if (!pread_exact(macho_fd, 32, top_cmds.data(), top_cmds.size())) {
+      close(macho_fd);
+      if (err_out) *err_out = "failed reading kernelcache load commands";
+      return false;
+    }
+
+    uint64_t base_vm = 0;
+    uint32_t fixups_off = 0;
+    uint32_t fixups_sz = 0;
+    uint64_t kernel_foff = 0;
+    bool found_kernel = false;
+    size_t cmd_pos = 0;
+    for (uint32_t i = 0; i < ncmds && cmd_pos + 8 <= top_cmds.size(); ++i) {
+      uint32_t cmd = le32(top_cmds.data() + cmd_pos);
+      uint32_t csz = le32(top_cmds.data() + cmd_pos + 4);
+      if (csz < 8 || cmd_pos + csz > top_cmds.size()) break;
+      if (cmd == 0x19u && csz >= 56) {  // LC_SEGMENT_64
+        std::string sname(reinterpret_cast<const char*>(top_cmds.data() + cmd_pos + 8),
+                          strnlen(reinterpret_cast<const char*>(top_cmds.data() + cmd_pos + 8), 16));
+        if (sname == "__TEXT") base_vm = le64(top_cmds.data() + cmd_pos + 24);
+      } else if (cmd == 0x80000034u && csz >= 16) {  // LC_DYLD_CHAINED_FIXUPS
+        fixups_off = le32(top_cmds.data() + cmd_pos + 8);
+        fixups_sz = le32(top_cmds.data() + cmd_pos + 12);
+      } else if (cmd == 0x80000035u && csz >= 32) {  // LC_FILESET_ENTRY
+        uint64_t foff = le64(top_cmds.data() + cmd_pos + 16);
+        uint32_t str_off = le32(top_cmds.data() + cmd_pos + 24);
+        if (str_off < csz) {
+          std::string eid(reinterpret_cast<const char*>(top_cmds.data() + cmd_pos + str_off),
+                          strnlen(reinterpret_cast<const char*>(top_cmds.data() + cmd_pos + str_off),
+                                  csz - str_off));
+          if (eid == "com.apple.kernel") {
+            kernel_foff = foff;
+            found_kernel = true;
+          }
+        }
+      }
+      cmd_pos += csz;
+    }
+    if (base_vm == 0 || fixups_off == 0 || fixups_sz == 0 || fixups_sz > 256 * 1024 || !found_kernel) {
+      close(macho_fd);
+      if (err_out) *err_out = "kernelcache missing __TEXT, fixups, or com.apple.kernel";
+      return false;
+    }
+
+    // 4. Parse com.apple.kernel to locate __KLD,__text and __KLDDATA,__const
+    uint8_t kmh[32] = {};
+    if (!pread_exact(macho_fd, kernel_foff, kmh, sizeof(kmh))) {
+      close(macho_fd);
+      if (err_out) *err_out = "failed reading com.apple.kernel header";
+      return false;
+    }
+    uint32_t k_ncmds = le32(kmh + 16);
+    uint32_t k_sizeofcmds = le32(kmh + 20);
+    if (le32(kmh) != 0xfeedfacfu || k_sizeofcmds == 0 || k_sizeofcmds > 1024 * 1024) {
+      close(macho_fd);
+      if (err_out) *err_out = "invalid com.apple.kernel header";
+      return false;
+    }
+    Bytes k_cmds(k_sizeofcmds);
+    if (!pread_exact(macho_fd, kernel_foff + 32, k_cmds.data(), k_cmds.size())) {
+      close(macho_fd);
+      if (err_out) *err_out = "failed reading com.apple.kernel commands";
+      return false;
+    }
+
+    uint64_t kld_vm = 0, kld_sz = 0, kld_foff = 0;
+    uint64_t kdata_vm = 0, kdata_sz = 0, kdata_foff = 0;
+    size_t kpos = 0;
+    for (uint32_t i = 0; i < k_ncmds && kpos + 8 <= k_cmds.size(); ++i) {
+      uint32_t cmd = le32(k_cmds.data() + kpos);
+      uint32_t csz = le32(k_cmds.data() + kpos + 4);
+      if (csz < 8 || kpos + csz > k_cmds.size()) break;
+      if (cmd == 0x19u && csz >= 72) {
+        std::string segname(reinterpret_cast<const char*>(k_cmds.data() + kpos + 8),
+                            strnlen(reinterpret_cast<const char*>(k_cmds.data() + kpos + 8), 16));
+        uint32_t nsects = le32(k_cmds.data() + kpos + 64);
+        size_t spos = kpos + 72;
+        for (uint32_t s = 0; s < nsects && spos + 80 <= kpos + csz; ++s) {
+          std::string sectname(reinterpret_cast<const char*>(k_cmds.data() + spos),
+                               strnlen(reinterpret_cast<const char*>(k_cmds.data() + spos), 16));
+          uint64_t svm = le64(k_cmds.data() + spos + 32);
+          uint64_t ssz = le64(k_cmds.data() + spos + 40);
+          uint32_t sfo = le32(k_cmds.data() + spos + 48);
+          if (segname == "__KLD" && sectname == "__text") {
+            kld_vm = svm;
+            kld_sz = ssz;
+            kld_foff = sfo;
+          } else if (segname == "__KLDDATA" && sectname == "__const") {
+            kdata_vm = svm;
+            kdata_sz = ssz;
+            kdata_foff = sfo;
+          }
+          spos += 80;
+        }
+      }
+      kpos += csz;
+    }
+    if (kld_vm == 0 || kld_sz == 0 || kld_sz > 256 * 1024 ||
+        kdata_vm == 0 || kdata_sz == 0 || kdata_sz > 256 * 1024 ||
+        kKernelCacheEncryptFnVa < kld_vm || kKernelCacheEncryptFnVa >= kld_vm + kld_sz) {
+      close(macho_fd);
+      if (err_out) *err_out = "kernelcache __KLD/__KLDDATA bounds invalid";
+      return false;
+    }
+
+    // Page-align __KLDDATA to 16 KiB so chained fixup page starts align cleanly
+    uint64_t kdata_pg_vm = kdata_vm & ~0x3fffULL;
+    uint64_t kdata_delta = kdata_vm - kdata_pg_vm;
+    if (kdata_foff < kdata_delta) {
+      close(macho_fd);
+      if (err_out) *err_out = "invalid __KLDDATA file offset";
+      return false;
+    }
+    uint64_t kdata_pg_foff = kdata_foff - kdata_delta;
+    uint64_t kdata_pg_sz = ((kdata_delta + kdata_sz) + 0x3fffULL) & ~0x3fffULL;
+    uint64_t kld_pg_sz = (kld_sz + 0x3fffULL) & ~0x3fffULL;
+
+    Bytes kld_code(static_cast<size_t>(kld_sz));
+    Bytes kdata_buf(static_cast<size_t>(kdata_pg_sz));
+    Bytes fixups(fixups_sz);
+    bool r1 = pread_exact(macho_fd, kld_foff, kld_code.data(), kld_code.size());
+    bool r2 = pread_exact(macho_fd, kdata_pg_foff, kdata_buf.data(), kdata_buf.size());
+    bool r3 = pread_exact(macho_fd, fixups_off, fixups.data(), fixups.size());
+    close(macho_fd);
+    tmp_macho.remove_now();
+    if (!r1 || !r2 || !r3) {
+      if (err_out) *err_out = "failed reading __KLD/__KLDDATA/fixups slices";
+      return false;
+    }
+
+    // 5. Rebase DYLD_CHAINED_PTR_ARM64E_KERNEL (ptr_fmt=8) pointers inside __KLDDATA
+    if (fixups.size() < 28) {
+      if (err_out) *err_out = "chained fixups truncated";
+      return false;
+    }
+    uint32_t starts_off = le32(fixups.data() + 4);
+    if (starts_off + 4 > fixups.size()) {
+      if (err_out) *err_out = "chained fixups starts_off OOB";
+      return false;
+    }
+    uint32_t seg_count = le32(fixups.data() + starts_off);
+    uint32_t rebased = 0;
+    for (uint32_t si = 0; si < seg_count && starts_off + 4 + (si + 1) * 4 <= fixups.size(); ++si) {
+      uint32_t sio = le32(fixups.data() + starts_off + 4 + si * 4);
+      if (sio == 0) continue;
+      size_t p = static_cast<size_t>(starts_off) + sio;
+      if (p + 22 > fixups.size()) continue;
+      uint16_t page_size = le16(fixups.data() + p + 4);
+      uint16_t ptr_fmt = le16(fixups.data() + p + 6);
+      uint64_t seg_off = le64(fixups.data() + p + 8);
+      uint16_t page_count = le16(fixups.data() + p + 20);
+      if (ptr_fmt != 8 || page_size == 0) continue;
+      for (uint16_t pg = 0; pg < page_count && p + 22 + (pg + 1) * 2 <= fixups.size(); ++pg) {
+        uint16_t ps = le16(fixups.data() + p + 22 + pg * 2);
+        if (ps == 0xffffu) continue;
+        uint64_t pg_base = seg_off + static_cast<uint64_t>(pg) * page_size;
+        if (pg_base < kdata_pg_foff || pg_base >= kdata_pg_foff + kdata_pg_sz) continue;
+        uint64_t cur = pg_base + ps;
+        uint32_t guard = 0;
+        while (cur >= kdata_pg_foff && cur + 8 <= kdata_pg_foff + kdata_pg_sz && guard++ < 4096) {
+          size_t rel = static_cast<size_t>(cur - kdata_pg_foff);
+          uint64_t val = le64(kdata_buf.data() + rel);
+          store_le64(kdata_buf.data() + rel, base_vm + (val & 0x3fffffffULL));
+          ++rebased;
+          uint64_t nxt = (val >> 51) & 0xfffULL;
+          if (nxt == 0) break;
+          cur += nxt * 4ULL;
+        }
+      }
+    }
+    if (rebased == 0) {
+      if (err_out) *err_out = "rebased 0 pointers in __KLDDATA";
+      return false;
+    }
+
+    // 6. Strip ARM64e PAC/BTI instructions inside 45 KB __KLD,__text
+    for (size_t i = 0; i + 4 <= kld_code.size(); i += 4) {
+      uint32_t w = le32(kld_code.data() + i);
+      if (w == 0xd503237fu || w == 0xd503233fu || w == 0xd503245fu ||
+          w == 0xd503241fu || w == 0xd503249fu || w == 0xd50324dfu) {
+        store_le32(kld_code.data() + i, 0xd503201fu);  // nop
+      } else if (w == 0xd65f0bffu || w == 0xd65f0fffu) {
+        store_le32(kld_code.data() + i, 0xd65f03c0u);  // ret
+      } else if ((w & 0xfffffc00u) == 0xd73f0800u || (w & 0xfffffc00u) == 0xd73f0c00u ||
+                 (w & 0xfffffc1fu) == 0xd63f081fu || (w & 0xfffffc1fu) == 0xd63f0c1fu) {
+        uint32_t rn = (w >> 5) & 0x1fu;
+        store_le32(kld_code.data() + i, 0xd63f0000u | (rn << 5));  // blr Xn
+      } else if ((w & 0xfffffc00u) == 0xd71f0800u || (w & 0xfffffc00u) == 0xd71f0c00u ||
+                 (w & 0xfffffc1fu) == 0xd61f081fu || (w & 0xfffffc1fu) == 0xd61f0c1fu) {
+        uint32_t rn = (w >> 5) & 0x1fu;
+        store_le32(kld_code.data() + i, 0xd61f0000u | (rn << 5));  // br Xn
+      }
+    }
+
+    // 7. Run ephemeral Unicorn ARM64 W^X instance 5x at kKernelCacheEncryptFnVa
+    auto eng = emu::Engine::arm64();
+    eng->mem_map(kld_vm, static_cast<size_t>(kld_pg_sz));
+    eng->mem_write(kld_vm, kld_code);
+    eng->mem_map(kdata_pg_vm, static_cast<size_t>(kdata_pg_sz));
+    eng->mem_write(kdata_pg_vm, kdata_buf);
+    eng->mem_map(kKernelCacheStackGuardVa, 0x4000);
+    {
+      uint8_t guard_q[8];
+      store_le64(guard_q, 0xdeadbeefcafebabeULL);
+      eng->mem_write(kKernelCacheStackGuardVa, BytesView(guard_q, 8));
+    }
+    constexpr uint64_t kStack = 0xfffffe0020000000ULL;
+    constexpr uint64_t kIoBuf = 0xfffffe0021000000ULL;
+    constexpr uint64_t kRet = 0xfffffe001fff0000ULL;
+    eng->mem_map(kStack, 0x40000);
+    eng->mem_map(kIoBuf, 0x4000);
+    eng->mem_map(kRet, 0x4000);
+    eng->reg_write(UC_ARM64_REG_CPACR_EL1,
+                   eng->reg_read(UC_ARM64_REG_CPACR_EL1) | (3ULL << 20));
+
+    auto run_one = [&](const uint8_t* in_ptr, size_t in_len, std::array<uint8_t, 17>& out17) {
+      if (in_len == 0 || in_len > 256) bail("invalid encrypt_io_data input length");
+      Bytes pad_in(in_ptr, in_ptr + in_len);
+      pad_in.resize(in_len + 16, 0);
+      Bytes zout(32, 0);
+      eng->mem_write(kIoBuf, pad_in);
+      eng->mem_write(kIoBuf + 0x100, zout);
+      eng->reg_write(emu::REG_SP, kStack + 0x30000);
+      eng->reg_write(emu::REG_X30, kRet);
+      eng->reg_write(emu::REG_X0, kIoBuf);
+      eng->reg_write(emu::REG_X1, in_len);
+      eng->reg_write(emu::REG_X0 + 2, kIoBuf + 0x100);
+      eng->start_bounded(kKernelCacheEncryptFnVa, kRet, std::chrono::milliseconds(5000), 5000000);
+      Bytes res = eng->mem_read(kIoBuf + 0x100, 17);
+      memcpy(out17.data(), res.data(), 17);
+    };
+
+    std::array<uint8_t, 16> plat_uuid_raw{};
+    std::array<uint8_t, 16> boot_uuid_raw{};
+    if (!parse_uuid_16(ident.platform_uuid, plat_uuid_raw) ||
+        !parse_uuid_16(ident.boot_uuid, boot_uuid_raw)) {
+      if (err_out) *err_out = "failed parsing platform/boot UUID";
+      return false;
+    }
+    uint8_t ecid_sha[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(ident.ecid_le.data(), static_cast<CC_LONG>(ident.ecid_le.size()), ecid_sha);
+
+    std::string mlb_trimmed = ident.mlb;
+    while (!mlb_trimmed.empty() && mlb_trimmed.back() == '\0') mlb_trimmed.pop_back();
+
+    run_one(reinterpret_cast<const uint8_t*>(ident.serial_number.data()),
+            ident.serial_number.size(), ident.enc_serial);
+    run_one(plat_uuid_raw.data(), plat_uuid_raw.size(), ident.enc_platform_uuid);
+    run_one(boot_uuid_raw.data(), boot_uuid_raw.size(), ident.enc_boot_uuid);
+    run_one(ecid_sha + 26, 6, ident.enc_rom);
+    run_one(reinterpret_cast<const uint8_t*>(mlb_trimmed.data()),
+            mlb_trimmed.size(), ident.enc_mlb);
+
+    ident.iopower_ready = true;
+    int64_t elapsed = monotonic_ms() - t0;
+    double dl_mb = static_cast<double>(assets::detail::fetched_bytes() - b0) / 1e6;
+    uint64_t reqs = assets::detail::range_requests() - r0;
+    logf("IOPWR  computed 5x17B proofs from verified %s (rebased=%u dl=%.2fMB reqs=%llu in %lldms)",
+         kKernelCacheZipName, rebased, dl_mb, static_cast<unsigned long long>(reqs),
+         static_cast<long long>(elapsed));
+    return true;
+  } catch (const std::exception& e) {
+    if (err_out) *err_out = std::string("IOPower extraction exception: ") + e.what();
+    logf("ERROR  IOPWR %s", err_out ? err_out->c_str() : e.what());
+    return false;
+  }
+}
 
 // --- Extra shims for macOS 27 AppleAccount.framework NAC inside Unicorn ARM64 ---
 
@@ -1030,6 +1565,16 @@ class Arm64NacEngine {
         ctx.reg_write(emu::REG_X0, make_cf_data(Bytes(identity_.ecid_le.begin(), identity_.ecid_le.end())));
       } else if (kname == "board-id") {
         ctx.reg_write(emu::REG_X0, make_cf_data(Bytes(identity_.board_id.begin(), identity_.board_id.end())));
+      } else if (kname == "Gq3489ugfi" && identity_.iopower_ready) {
+        ctx.reg_write(emu::REG_X0, make_cf_data(Bytes(identity_.enc_serial.begin(), identity_.enc_serial.end())));
+      } else if (kname == "Fyp98tpgj" && identity_.iopower_ready) {
+        ctx.reg_write(emu::REG_X0, make_cf_data(Bytes(identity_.enc_platform_uuid.begin(), identity_.enc_platform_uuid.end())));
+      } else if (kname == "kbjfrfpoJU" && identity_.iopower_ready) {
+        ctx.reg_write(emu::REG_X0, make_cf_data(Bytes(identity_.enc_boot_uuid.begin(), identity_.enc_boot_uuid.end())));
+      } else if (kname == "oycqAZloTNDm" && identity_.iopower_ready) {
+        ctx.reg_write(emu::REG_X0, make_cf_data(Bytes(identity_.enc_rom.begin(), identity_.enc_rom.end())));
+      } else if (kname == "abKPld1EcMni" && identity_.iopower_ready) {
+        ctx.reg_write(emu::REG_X0, make_cf_data(Bytes(identity_.enc_mlb.begin(), identity_.enc_mlb.end())));
       } else {
         ctx.reg_write(emu::REG_X0, 0);
       }
@@ -1267,7 +1812,7 @@ class Arm64NacEngine {
   int32_t sign(uint64_t ctx, BytesView data, Bytes& sig_out) {
     sig_out.clear();
     machine_.begin_call();
-    uint64_t g_in = machine_.scratch(data, std::max<size_t>(data.size(), 1));
+    uint64_t g_in = data.empty() ? 0ULL : machine_.scratch(data, data.size());
     uint64_t g_sig = machine_.scratch({}, 8);
     uint64_t g_len = machine_.scratch({}, 4);
     int32_t rc = static_cast<int32_t>(
@@ -1380,8 +1925,35 @@ class NacDaemon {
     bool ok = sign_locked(data, len, sig_out, err_out);
     if (!ok && engine_) {
       logf("NAC    retrying sign with fresh session...");
-      teardown_session_locked();
+      teardown_icloud_session_locked();
       ok = sign_locked(data, len, sig_out, err_out);
+    }
+    if (engine_) {
+      last_used_ms_ = monotonic_ms();
+      pthread_cond_signal(&idle_cv_);
+    }
+    pthread_mutex_unlock(&mu_);
+    return ok;
+  }
+
+  struct IdsValidationResult {
+    Bytes validation_data;
+    std::string hw_model;
+    std::string os_product_version = "27.0.1";
+    std::string os_build;
+    std::string os_version;
+    std::string serial_number;
+    std::string device_uuid;
+  };
+
+  bool sign_ids_validation(IdsValidationResult& out, std::string* err_out) {
+    out = {};
+    pthread_mutex_lock(&mu_);
+    bool ok = sign_ids_locked(out, err_out);
+    if (!ok && engine_) {
+      logf("IDS    retrying ESS validation sign with fresh session...");
+      teardown_ids_session_locked();
+      ok = sign_ids_locked(out, err_out);
     }
     if (engine_) {
       last_used_ms_ = monotonic_ms();
@@ -1496,25 +2068,36 @@ class NacDaemon {
   NSDictionary* health() {
     ApnsStatus apns = inspect_apns_status();
     pthread_mutex_lock(&mu_);
+    int64_t now = monotonic_ms();
     bool cached = (access(image_cache_path().c_str(), R_OK) == 0);
+    bool iopwr_cached = (access(iopower_cache_path().c_str(), R_OK) == 0);
+    bool iopwr_ready = (engine_ != nullptr && engine_->identity().iopower_ready);
     bool eng = (engine_ != nullptr);
-    bool sess = (nac_ctx_ != 0 && (monotonic_ms() - nac_established_ms_) < kSessionTtlMs);
+    bool sess = (nac_ctx_ != 0 && (now - nac_established_ms_) < kSessionTtlMs);
+    bool ids_sess = (ids_nac_ctx_ != 0 && (now - ids_nac_established_ms_) < ids_session_ttl_ms_);
     uint64_t hs = handshakes_;
     uint64_t sc = signed_count_;
+    uint64_t ihs = ids_handshakes_;
+    uint64_t isc = ids_signed_count_;
     uint64_t td = idle_teardowns_;
     pthread_mutex_unlock(&mu_);
     return @{
       @"ok": @YES,
       @"version": @RW_NACD_VERSION,
-      @"signer": @"redwood_nacd (Unicorn ARM64 W^X + macOS 26A434 NAC & Zero-VM APNs)",
+      @"signer": @"redwood_nacd (Unicorn ARM64 W^X + macOS 26A434 NAC, IDS ESS, IOPower & Zero-VM APNs)",
       @"appleaccount_cached": @(cached),
+      @"iopower_cached": @(iopwr_cached),
+      @"iopower_ready": @(iopwr_ready),
       @"apsd_cached": @(apns.apsd_cached),
       @"apns_ready": @(apns.valid),
       @"apns_days_remaining": @(static_cast<long long>(apns.days_remaining)),
       @"engine_ready": @(eng),
       @"session_ready": @(sess),
+      @"ids_session_ready": @(ids_sess),
       @"handshakes": @(hs),
       @"signed_count": @(sc),
+      @"ids_handshakes": @(ihs),
+      @"ids_signed_count": @(isc),
       @"idle_teardowns": @(td),
     };
   }
@@ -1522,6 +2105,83 @@ class NacDaemon {
  private:
   std::string image_cache_path() const { return state_dir_ + "/AppleAccount_26A434"; }
   std::string apsd_cache_path() const { return state_dir_ + "/apsd_26A434"; }
+  std::string iopower_cache_path() const { return state_dir_ + "/iopower_enc.json"; }
+
+  bool load_iopower_cache_locked(SyntheticIdentity& ident) {
+    Bytes raw;
+    if (!read_file_bytes(iopower_cache_path(), 16384, raw)) return false;
+    @autoreleasepool {
+      NSData* data = [NSData dataWithBytes:raw.data() length:raw.size()];
+      id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+      if (![obj isKindOfClass:[NSDictionary class]]) return false;
+      NSDictionary* d = (NSDictionary*)obj;
+      if (![d[@"version"] isKindOfClass:[NSNumber class]] || [d[@"version"] intValue] != 1) return false;
+      NSString* kcSha = [d[@"kc_sha256"] isKindOfClass:[NSString class]] ? d[@"kc_sha256"] : nil;
+      NSString* fp = [d[@"identity_fp"] isKindOfClass:[NSString class]] ? d[@"identity_fp"] : nil;
+      if (!kcSha.UTF8String || strcasecmp(kcSha.UTF8String, kKernelCacheIm4pSha256) != 0) return false;
+      if (!fp.UTF8String || ident.iopower_fingerprint() != fp.UTF8String) return false;
+
+      auto decode17 = [&](NSString* key, std::array<uint8_t, 17>& out) -> bool {
+        id v = d[key];
+        if (![v isKindOfClass:[NSString class]]) return false;
+        NSData* dec = [[NSData alloc] initWithBase64EncodedString:(NSString*)v options:0];
+        if (!dec || dec.length != 17) return false;
+        memcpy(out.data(), dec.bytes, 17);
+        return true;
+      };
+      if (!decode17(@"Gq3489ugfi", ident.enc_serial) ||
+          !decode17(@"Fyp98tpgj", ident.enc_platform_uuid) ||
+          !decode17(@"kbjfrfpoJU", ident.enc_boot_uuid) ||
+          !decode17(@"oycqAZloTNDm", ident.enc_rom) ||
+          !decode17(@"abKPld1EcMni", ident.enc_mlb)) {
+        return false;
+      }
+      ident.iopower_ready = true;
+      return true;
+    }
+  }
+
+  void save_iopower_cache_locked(const SyntheticIdentity& ident) {
+    if (!ident.iopower_ready) return;
+    @autoreleasepool {
+      auto b64_17 = [](const std::array<uint8_t, 17>& a) -> NSString* {
+        return [[NSData dataWithBytes:a.data() length:a.size()] base64EncodedStringWithOptions:0] ?: @"";
+      };
+      std::string fp = ident.iopower_fingerprint();
+      NSDictionary* d = @{
+        @"version": @1,
+        @"kc_sha256": [NSString stringWithUTF8String:kKernelCacheIm4pSha256] ?: @"",
+        @"identity_fp": [NSString stringWithUTF8String:fp.c_str()] ?: @"",
+        @"Gq3489ugfi": b64_17(ident.enc_serial),
+        @"Fyp98tpgj": b64_17(ident.enc_platform_uuid),
+        @"kbjfrfpoJU": b64_17(ident.enc_boot_uuid),
+        @"oycqAZloTNDm": b64_17(ident.enc_rom),
+        @"abKPld1EcMni": b64_17(ident.enc_mlb),
+      };
+      NSData* j = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+      if (j && j.length > 0) {
+        if (write_file_atomic(iopower_cache_path(), j.bytes, j.length, 0600)) {
+          logf("IOPWR  cached 5x17B proofs -> %s (%lu B)",
+               iopower_cache_path().c_str(), static_cast<unsigned long>(j.length));
+        } else {
+          logf("WARN   failed writing %s (errno=%d)", iopower_cache_path().c_str(), errno);
+        }
+      }
+    }
+  }
+
+  bool ensure_iopower_locked(SyntheticIdentity& ident, std::string* err_out) {
+    if (ident.iopower_ready) return true;
+    if (load_iopower_cache_locked(ident)) return true;
+    // Must not overlap two 32 MiB Unicorn JIT buffers
+    if (engine_) {
+      teardown_session_locked();
+      engine_.reset();
+    }
+    if (!compute_iopower_from_pinned_kc(state_dir_, ident, err_out)) return false;
+    save_iopower_cache_locked(ident);
+    return true;
+  }
 
   bool load_or_fetch_apsd_locked(Bytes& buf, std::string& err_out) {
     char sha_hex[65] = {0};
@@ -1886,8 +2546,12 @@ class NacDaemon {
     }
   }
 
-  bool ensure_engine_locked(std::string* err_out) {
-    if (engine_) return true;
+  bool ensure_engine_locked(bool require_iopower, std::string* err_out) {
+    if (engine_) {
+      if (!require_iopower || engine_->identity().iopower_ready) return true;
+      teardown_session_locked();
+      engine_.reset();
+    }
     Bytes buf;
     if (!load_or_fetch_image_locked(buf)) {
       if (err_out) *err_out = "AppleAccount_26A434 unavailable";
@@ -1895,11 +2559,21 @@ class NacDaemon {
     }
     try {
       SyntheticIdentity ident = SyntheticIdentity::load_or_create(state_dir_);
+      std::string iop_err;
+      if (!ensure_iopower_locked(ident, &iop_err)) {
+        if (require_iopower) {
+          if (err_out) *err_out = iop_err.empty() ? "IOPower 5x17B proofs unavailable" : iop_err;
+          return false;
+        }
+        logf("WARN   IOPWR unavailable for iCloud NAC (%s); continuing without IOPower proofs",
+             iop_err.c_str());
+      }
       engine_ = std::make_unique<Arm64NacEngine>(buf, std::move(ident));
       last_used_ms_ = monotonic_ms();
-      logf("ENGINE Unicorn ARM64 NAC ready (AppleAccount=%zu B model=%s os=%s)",
+      logf("ENGINE Unicorn ARM64 NAC ready (AppleAccount=%zu B model=%s os=%s iopower=%d)",
            buf.size(), engine_->identity().hw_model.c_str(),
-           engine_->identity().os_version.c_str());
+           engine_->identity().os_version.c_str(),
+           engine_->identity().iopower_ready ? 1 : 0);
       return true;
     } catch (const std::exception& e) {
       engine_.reset();
@@ -1909,7 +2583,7 @@ class NacDaemon {
     }
   }
 
-  void teardown_session_locked() {
+  void teardown_icloud_session_locked() {
     if (nac_ctx_ != 0 && engine_) {
       engine_->dispose(nac_ctx_);
     }
@@ -1917,11 +2591,24 @@ class NacDaemon {
     nac_established_ms_ = 0;
   }
 
+  void teardown_ids_session_locked() {
+    if (ids_nac_ctx_ != 0 && engine_) {
+      engine_->dispose(ids_nac_ctx_);
+    }
+    ids_nac_ctx_ = 0;
+    ids_nac_established_ms_ = 0;
+  }
+
+  void teardown_session_locked() {
+    teardown_icloud_session_locked();
+    teardown_ids_session_locked();
+  }
+
   bool ensure_session_locked(std::string* err_out) {
-    if (!ensure_engine_locked(err_out)) return false;
+    if (!ensure_engine_locked(false, err_out)) return false;
     int64_t now = monotonic_ms();
     if (nac_ctx_ != 0 && (now - nac_established_ms_) < kSessionTtlMs) return true;
-    teardown_session_locked();
+    teardown_icloud_session_locked();
 
     int64_t t0 = monotonic_ms();
     try {
@@ -2034,6 +2721,195 @@ class NacDaemon {
     }
   }
 
+  bool ensure_ids_session_locked(std::string* err_out) {
+    if (!ensure_engine_locked(true, err_out)) return false;
+    int64_t now = monotonic_ms();
+    if (ids_nac_ctx_ != 0 && (now - ids_nac_established_ms_) < ids_session_ttl_ms_) return true;
+    teardown_ids_session_locked();
+
+    int64_t t0 = monotonic_ms();
+    try {
+      if (ids_cached_cert_.empty()) {
+        http::Response resp;
+        try {
+          resp = http::send(http::Request::get(kIdsCertUrlHttps), 1 << 20);
+        } catch (...) {
+          resp.status = 0;
+        }
+        if (resp.status != 200 || resp.body.size() < 200) {
+          resp = http::send(http::Request::get(kIdsCertUrlHttp), 1 << 20);
+        }
+        if (resp.status != 200 || resp.body.size() < 200) {
+          std::string msg = "ESS cert-1.0.plist failed HTTP " + std::to_string(resp.status);
+          logf("ERROR  IDS %s", msg.c_str());
+          if (err_out) *err_out = msg;
+          return false;
+        }
+        @autoreleasepool {
+          NSData* raw = [NSData dataWithBytes:resp.body.data() length:resp.body.size()];
+          id pl = [NSPropertyListSerialization propertyListWithData:raw
+                                                            options:NSPropertyListImmutable
+                                                             format:nullptr
+                                                              error:nil];
+          NSData* cdata = [pl isKindOfClass:[NSDictionary class]] ? ((NSDictionary*)pl)[@"cert"] : nil;
+          if ([cdata isKindOfClass:[NSData class]] && cdata.length >= 200) {
+            const uint8_t* p = static_cast<const uint8_t*>(cdata.bytes);
+            ids_cached_cert_.assign(p, p + cdata.length);
+          }
+        }
+        if (ids_cached_cert_.empty()) {
+          std::string msg = "ESS cert-1.0.plist missing cert bytes";
+          logf("ERROR  IDS %s", msg.c_str());
+          if (err_out) *err_out = msg;
+          return false;
+        }
+        logf("IDS    ESS cert-1.0.plist OK (%zu bytes)", ids_cached_cert_.size());
+      }
+
+      uint64_t ctx = 0;
+      Bytes req_bytes;
+      int32_t rc = engine_->init(ids_cached_cert_, ctx, req_bytes);
+      if (rc != 0 || ctx == 0 || req_bytes.empty()) {
+        ids_cached_cert_.clear();
+        std::string msg = "IDS NACInit failed rc=" + std::to_string(rc);
+        logf("ERROR  %s", msg.c_str());
+        if (err_out) *err_out = msg;
+        return false;
+      }
+
+      Bytes body_xml;
+      std::string ua = "com.apple.invitation-registration [macOS,27.0.1," +
+                       engine_->identity().os_version + "," + engine_->identity().hw_model + "]";
+      @autoreleasepool {
+        NSDictionary* reqDict = @{
+          @"session-info-request": [NSData dataWithBytes:req_bytes.data() length:req_bytes.size()],
+        };
+        NSData* xmlData = [NSPropertyListSerialization
+            dataWithPropertyList:reqDict
+                          format:NSPropertyListXMLFormat_v1_0
+                         options:0
+                           error:nil];
+        if (xmlData && xmlData.length > 0) {
+          const uint8_t* p = static_cast<const uint8_t*>(xmlData.bytes);
+          body_xml.assign(p, p + xmlData.length);
+        }
+      }
+      if (body_xml.empty()) {
+        engine_->dispose(ctx);
+        if (err_out) *err_out = "IDS session-info-request plist serialization failed";
+        return false;
+      }
+
+      http::Request sreq;
+      sreq.method = "POST";
+      sreq.url = kIdsInitValidationUrl;
+      sreq.headers.set("Content-Type", "application/x-apple-plist");
+      sreq.headers.set("User-Agent", ua);
+      sreq.headers.set("x-protocol-version", "1640");
+      sreq.body = std::move(body_xml);
+
+      auto sresp = http::send(sreq, 1 << 20);
+      if (sresp.status != 200 || sresp.body.empty()) {
+        engine_->dispose(ctx);
+        std::string msg = "IDS initializeValidation failed HTTP " + std::to_string(sresp.status);
+        logf("ERROR  %s", msg.c_str());
+        if (err_out) *err_out = msg;
+        return false;
+      }
+
+      Bytes sess_info;
+      int64_t plist_status = 0;
+      int64_t ttl_sec = kSessionTtlMs / 1000LL;
+      @autoreleasepool {
+        NSData* raw = [NSData dataWithBytes:sresp.body.data() length:sresp.body.size()];
+        id pl = [NSPropertyListSerialization propertyListWithData:raw
+                                                          options:NSPropertyListImmutable
+                                                           format:nullptr
+                                                            error:nil];
+        if ([pl isKindOfClass:[NSDictionary class]]) {
+          NSDictionary* d = (NSDictionary*)pl;
+          if ([d[@"status"] isKindOfClass:[NSNumber class]]) {
+            plist_status = [d[@"status"] longLongValue];
+          }
+          if ([d[@"ttl"] isKindOfClass:[NSNumber class]]) {
+            int64_t v = [d[@"ttl"] longLongValue];
+            if (v >= 60 && v <= 3600) ttl_sec = std::min<int64_t>(v - 30, kSessionTtlMs / 1000LL);
+          }
+          NSData* si = d[@"session-info"];
+          if ([si isKindOfClass:[NSData class]] && si.length > 0) {
+            const uint8_t* p = static_cast<const uint8_t*>(si.bytes);
+            sess_info.assign(p, p + si.length);
+          }
+        }
+      }
+      if (plist_status != 0 || sess_info.empty()) {
+        engine_->dispose(ctx);
+        std::string msg = "IDS initializeValidation bad response status=" +
+                          std::to_string(plist_status) + " sess=" + std::to_string(sess_info.size());
+        logf("ERROR  %s", msg.c_str());
+        if (err_out) *err_out = msg;
+        return false;
+      }
+
+      rc = engine_->key_establishment(ctx, sess_info);
+      if (rc != 0) {
+        engine_->dispose(ctx);
+        ids_cached_cert_.clear();
+        std::string msg = "IDS NACKeyEstablishment failed rc=" + std::to_string(rc);
+        logf("ERROR  %s", msg.c_str());
+        if (err_out) *err_out = msg;
+        return false;
+      }
+
+      ids_nac_ctx_ = ctx;
+      ids_nac_established_ms_ = monotonic_ms();
+      ids_session_ttl_ms_ = std::max<int64_t>(60LL * 1000LL, ttl_sec * 1000LL);
+      ++ids_handshakes_;
+      logf("IDS    ESS NAC session established #%llu in %lldms (cert=%zu req=%zu sess=%zu ttl=%llds)",
+           static_cast<unsigned long long>(ids_handshakes_),
+           static_cast<long long>(ids_nac_established_ms_ - t0),
+           ids_cached_cert_.size(), req_bytes.size(), sess_info.size(),
+           static_cast<long long>(ids_session_ttl_ms_ / 1000LL));
+      return true;
+    } catch (const std::exception& e) {
+      std::string msg = std::string("IDS NAC handshake exception: ") + e.what();
+      logf("ERROR  %s", msg.c_str());
+      if (err_out) *err_out = msg;
+      return false;
+    }
+  }
+
+  bool sign_ids_locked(IdsValidationResult& out, std::string* err_out) {
+    out.validation_data.clear();
+    if (!ensure_ids_session_locked(err_out)) return false;
+    try {
+      int32_t rc = engine_->sign(ids_nac_ctx_, BytesView{}, out.validation_data);
+      if (rc != 0 || out.validation_data.empty()) {
+        std::string msg = "IDS NACSign(NULL,0) failed rc=" + std::to_string(rc);
+        logf("ERROR  %s", msg.c_str());
+        if (err_out) *err_out = msg;
+        return false;
+      }
+      const auto& id = engine_->identity();
+      out.hw_model = id.hw_model;
+      out.os_product_version = "27.0.1";
+      out.os_build = id.os_version;
+      out.os_version = "macOS,27.0.1," + id.os_version;
+      out.serial_number = id.serial_number;
+      out.device_uuid = id.platform_uuid;
+      ++ids_signed_count_;
+      logf("IDS    ESS validation-data #%llu -> %zu B (model=%s os=%s)",
+           static_cast<unsigned long long>(ids_signed_count_), out.validation_data.size(),
+           out.hw_model.c_str(), out.os_build.c_str());
+      return true;
+    } catch (const std::exception& e) {
+      std::string msg = std::string("IDS NACSign exception: ") + e.what();
+      logf("ERROR  %s", msg.c_str());
+      if (err_out) *err_out = msg;
+      return false;
+    }
+  }
+
   std::string state_dir_;
   pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t idle_cv_{};
@@ -2043,10 +2919,16 @@ class NacDaemon {
   std::unique_ptr<Arm64NacEngine> engine_;
   uint64_t nac_ctx_ = 0;
   int64_t nac_established_ms_ = 0;
+  uint64_t ids_nac_ctx_ = 0;
+  int64_t ids_nac_established_ms_ = 0;
+  int64_t ids_session_ttl_ms_ = kSessionTtlMs;
   int64_t last_used_ms_ = 0;
   Bytes cached_cert_;
+  Bytes ids_cached_cert_;
   uint64_t handshakes_ = 0;
   uint64_t signed_count_ = 0;
+  uint64_t ids_handshakes_ = 0;
+  uint64_t ids_signed_count_ = 0;
   uint64_t idle_teardowns_ = 0;
   uint64_t apns_minted_count_ = 0;
   std::string apns_last_error_;
@@ -2118,11 +3000,41 @@ void handle_framed_json(int fd, uint32_t req_len) {
   NSNumber* reqId = [req[@"request"] isKindOfClass:[NSNumber class]] ? req[@"request"] : nil;
   NSString* bodyB64 = [req[@"body"] isKindOfClass:[NSString class]] ? req[@"body"] : nil;
 
-  if (!op || ![op isEqualToString:@"nac-sign"] || !nonce || !reqId || !bodyB64) return;
+  if (!op || !nonce || !reqId) return;
   if (!g_shared_nonce.empty() && !ct_str_equal(nonce.UTF8String ?: "", g_shared_nonce)) {
-    logf("WARN   framed nac-sign rejected bad nonce");
+    logf("WARN   framed %s rejected bad nonce", op.UTF8String ?: "?");
     return;
   }
+
+  if ([op isEqualToString:@"ids-validation"]) {
+    NacDaemon::IdsValidationResult res;
+    std::string err;
+    if (!g_daemon->sign_ids_validation(res, &err) || res.validation_data.empty()) {
+      return;
+    }
+    NSString* valB64 = [[NSData dataWithBytes:res.validation_data.data()
+                                       length:res.validation_data.size()]
+        base64EncodedStringWithOptions:0];
+    if (!valB64) return;
+    NSDictionary* rep = @{
+      @"nonce": nonce,
+      @"request": reqId,
+      @"validation_data": valB64,
+      @"hw_model": [NSString stringWithUTF8String:res.hw_model.c_str()] ?: @"Mac14,2",
+      @"os_version": [NSString stringWithUTF8String:res.os_version.c_str()] ?: @"macOS,27.0.1,26A434",
+      @"software_version": [NSString stringWithUTF8String:res.os_build.c_str()] ?: @"26A434",
+      @"os_product_version": [NSString stringWithUTF8String:res.os_product_version.c_str()] ?: @"27.0.1",
+      @"device_uuid": [NSString stringWithUTF8String:res.device_uuid.c_str()] ?: @"",
+    };
+    NSData* wire = [NSJSONSerialization dataWithJSONObject:rep options:0 error:nil];
+    if (!wire || wire.length == 0 || wire.length > 32768u) return;
+    uint32_t net_len = htonl(static_cast<uint32_t>(wire.length));
+    (void)io_write_all(fd, &net_len, sizeof(net_len));
+    (void)io_write_all(fd, wire.bytes, wire.length);
+    return;
+  }
+
+  if (![op isEqualToString:@"nac-sign"] || !bodyB64) return;
 
   NSData* bodyData = [[NSData alloc] initWithBase64EncodedString:bodyB64
                                                          options:NSDataBase64DecodingIgnoreUnknownCharacters];
@@ -2228,6 +3140,26 @@ void handle_http(int fd, const uint8_t prefix[4]) {
         @"error": [NSString stringWithUTF8String:res.error.c_str()] ?: @"mint_failed",
       });
     }
+  } else if (method == "POST" && path == "/v1/ids/validation") {
+    NacDaemon::IdsValidationResult res;
+    std::string err;
+    if (g_daemon->sign_ids_validation(res, &err) && !res.validation_data.empty()) {
+      NSString* valB64 = [[NSData dataWithBytes:res.validation_data.data()
+                                         length:res.validation_data.size()]
+          base64EncodedStringWithOptions:0];
+      write_json_http(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"validation_data_bytes": @(res.validation_data.size()),
+        @"validation_data": valB64 ?: @"",
+        @"hw_model": [NSString stringWithUTF8String:res.hw_model.c_str()] ?: @"",
+        @"os_version": [NSString stringWithUTF8String:res.os_version.c_str()] ?: @"",
+        @"software_version": [NSString stringWithUTF8String:res.os_build.c_str()] ?: @"",
+        @"device_uuid": [NSString stringWithUTF8String:res.device_uuid.c_str()] ?: @"",
+      });
+    } else {
+      write_json_http(fd, 503, "Service Unavailable",
+                      @{@"ok": @NO, @"error": [NSString stringWithUTF8String:err.c_str()]});
+    }
   } else if (method == "POST" && (path == "/absinthe-sign" || path == "/absinthe")) {
     const uint8_t* bptr =
         (buf.size() > hdr_end) ? (buf.data() + hdr_end) : reinterpret_cast<const uint8_t*>("");
@@ -2281,6 +3213,7 @@ int main(int argc, char** argv) {
     uint16_t port = kDefaultPort;
     std::string state_dir = kDefaultStateDir;
     bool test_once = false;
+    bool test_ids_validation = false;
     bool fetch_only = false;
     bool mint_apns = false;
     bool force_apns = false;
@@ -2294,6 +3227,8 @@ int main(int argc, char** argv) {
         state_dir = argv[++i];
       } else if (strcmp(argv[i], "--test-once") == 0) {
         test_once = true;
+      } else if (strcmp(argv[i], "--test-ids-validation") == 0) {
+        test_ids_validation = true;
       } else if (strcmp(argv[i], "--fetch-only") == 0) {
         fetch_only = true;
       } else if (strcmp(argv[i], "--mint-apns") == 0) {
@@ -2313,7 +3248,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    g_log_stderr = (test_once || fetch_only || mint_apns);
+    g_log_stderr = (test_once || test_ids_validation || fetch_only || mint_apns);
     log_open();
     if (!apns_status) {
       logf("START  redwood_nacd v%s pid=%d state=%s port=%u (Unicorn ARM64 W^X)",
@@ -2352,6 +3287,18 @@ int main(int argc, char** argv) {
 
     if (fetch_only) {
       return daemon.ensure_image_cached() ? 0 : 1;
+    }
+
+    if (test_ids_validation) {
+      NacDaemon::IdsValidationResult res;
+      std::string err;
+      if (!daemon.sign_ids_validation(res, &err) || res.validation_data.empty()) {
+        logf("TEST   IDS ESS validation FAILED: %s", err.c_str());
+        return 1;
+      }
+      logf("TEST   IDS ESS validation OK: validation_data=%zu B model=%s os=%s",
+           res.validation_data.size(), res.hw_model.c_str(), res.os_version.c_str());
+      return 0;
     }
 
     if (test_once) {

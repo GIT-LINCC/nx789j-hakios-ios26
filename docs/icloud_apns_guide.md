@@ -252,6 +252,11 @@ NX789J 实测参考基准（`t155-v59-zero-vm-ab-r3` + `t155-w70-zero-vm-apns-r1
   - 手机 **设置 → Apple 账户 → 登录与安全性 → 双重认证 → 当前设备** 显示**「此设备为受信任设备，可以接收 Apple 账户验证码。」**；
   - **苹果生产网页实测通过**：使用浏览器登录 `account.apple.com`，本机弹出原生「允许 / 不允许」地图弹窗并生成 6 位验证码，在网页输入后**苹果生产服务器直接校验通过完成登录**，全程零崩溃、零日志泄露明文验证码。
 
+- **零虚拟机原生 iMessage（PQ3/Tetra 双向加密同步）与原生 FaceTime 音视频（Stage 5，`t155-w86f-imessage-ft-final`）**：
+  - **端侧 IDS `validation-data` 与 PQ3/Tetra 软密钥**：`redwood_nacd` 新增 `op="ids-validation"` 在本机 Unicorn ARM64 W^X 中签发 IDS `validation-data`；`inject_store26.m`（`g_is_identityservicesd`）补齐 `SecKeyP256Private` 紧凑软件 EC-P256 密钥、`IDSValidationQueue` 桥接、`Mac14,2` 元数据对齐、全量 5 类 `wantsBAASigning` 豁免（`FTIDSMessage` / `IDSProfileValidateInvitationContext` / `IDSProfileGetDefaultInvitationContext` / `IDSAuthenticateMessage` / `IDSAuthenticateUsersMessage`），以及非 SEP PQ3/Tetra `SecKeyCreateWithData` + 仅限 `MessageProtection.__TEXT` 调用方的 `toid` 属性合成；真机实测 `PQ3_TETRA_UNSEAL_PASS`、`registeredNGM: YES (v13)`、`IDSIDQuery(com.apple.madrid) = 1`，**跨设备收发 iMessage 实时同步送达**；
+  - **原生 FaceTime 音视频**：`loader/loader.c` 在 `arm-io/isp` 补齐 `camera-front = 1` 使 `MG[front-facing-camera]` 与 `FTDeviceSupport.supportsFrontFacingCamera` 均为 `1`，经原生 `CNFRegController` 激活后 Apple 生产返回 `RESP st=0` 签发 `ess`/`ac`/`multi`/`madrid` 证书，`TUCallCapabilities` 与 `FTCServiceAvailability` 全 `1`，可正常创建/加入 FaceTime 房间链接，前置 OV16A1Q 经 `avconferenced` 实测 `1080×1920 NV12 @ 28.2 FPS`（0 丢帧）；
+  - **SIM 手机号注册（`tel:` / `P:` 域，待办 `P3-8c`）**：默认保持原厂 `Preflight` 透传（`/private/var/hakios_sapd/ids_pnr_mode.txt` 为按需调试覆盖开关，绝无后台短信循环）；实测联通 `46001` TS.43 免短信服务端返回 `6002 STATUS_DISALLOWED_ACTION`、原厂 `id-preflight` 因 `Mac14,2` 机型头返回 `st=6001`、VoLTE IMS 直发 `+44` 激活短信虽获运营商 `RP-ACK` 但未收到境外 `REG-RESP` 回传，因此当前推荐以 Apple ID 邮箱使用 iMessage 与 FaceTime。
+
 ### 5.2 端到端实时推送与 2FA 实测方法
 
 1. **最快肉眼验证（第三方 App 通知横幅）**：在 App Store 安装免费开源 **Bark** → 允许通知 → 生成专属推送链接即证明 App 拿到真实 APNs Device Token → 锁屏后用电脑访问 `https://api.day.app/<Key>/标题/内容`，1～2 秒内亮屏弹原生横幅。
