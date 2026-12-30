@@ -103,22 +103,26 @@ static bool rw_rewrite_heic_swift_string_core(uint64_t *pw0, uint64_t *pw1, rw_s
 }
 
 /*
- * v20 P0-3b + v57 Watchdog-Loop Widget Guard:
- * Suppress deterministic 4x30s ChronodWidgetExtensionWatchdog (0x3e9) loops in chronod
- * for background widget extensions whose backing Apple-only cloud/SE/Watch stacks are
- * unavailable on NX789J (verified in v56-all live tracev3):
+ * v20 P0-3b + v57 + w77 Watchdog/Timeout-Loop Widget Guard:
+ * Suppress deterministic ChronodWidgetExtensionWatchdog (0x3e9) & DescriptorIntentResolver
+ * timeout stalls in chronod for background widget extensions whose backing Apple-only
+ * cloud/HomeKit/SE/Watch stacks are unavailable on NX789J (verified in live tracev3):
  *   - com.apple.Home.HomeWidget                     (v20: HomeKit/homed offline)
+ *   - com.apple.Home.HomeWidget.Interactive         (w77: 2x DescriptorIntentResolver.Errors.timedOut)
+ *   - com.apple.Home.HomeEnergyWidgets              (w77: 3x DescriptorIntentResolver.Errors.timedOut -> 3-4 min white widgets)
  *   - com.apple.Health.Sleep.SleepWidgetExtension   (v57: 4x 0x3e9 + 13s/123.9% CPU burst)
  *   - com.apple.Health.HealthBalanceWidgetExtension (v57: 4x 0x3e9 BalanceWidgetTimelineProvider)
  *   - com.apple.Passbook.PassbookWidgets            (v57: 4x 0x3e9 pruned passd.library)
  * Strictly exact-match inside chronod only; leaves Clock.app, mobiletimerd, WorldClockWidget,
- * Health.app, other 4 Health widgets, HomeWidget.Interactive, HomeEnergyWidgets, Weather,
- * Calendar, Photos, Maps, AppStore, Control Center, and all other 50 widgets 100% untouched.
+ * Health.app, other 4 Health widgets, Home.app, Weather, Calendar, Photos, Maps, AppStore,
+ * Control Center, and all other 48+ widgets 100% untouched.
  * Opt-outs:
- *   - REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN=1  (restores com.apple.Home.HomeWidget)
+ *   - REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN=1  (restores HomeKit widgets: HomeWidget/Interactive/Energy)
  *   - REDWOOD_CHRONO_ALLOW_WATCHDOG_WIDGETS=1 (restores v57 Sleep/HealthBalance/Passbook widgets)
  */
 #define RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID "com.apple.Home.HomeWidget"
+#define RW_CHRONO_BLOCKED_HOME_INTERACTIVE_BID "com.apple.Home.HomeWidget.Interactive"
+#define RW_CHRONO_BLOCKED_HOME_ENERGY_BID "com.apple.Home.HomeEnergyWidgets"
 #define RW_CHRONO_BLOCKED_SLEEP_WIDGET_BID "com.apple.Health.Sleep.SleepWidgetExtension"
 #define RW_CHRONO_BLOCKED_HEALTH_BAL_WIDGET_BID "com.apple.Health.HealthBalanceWidgetExtension"
 #define RW_CHRONO_BLOCKED_PASSBOOK_WIDGET_BID "com.apple.Passbook.PassbookWidgets"
@@ -129,8 +133,17 @@ rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_h
     if (!bundle_id) {
         return NULL;
     }
-    if (!allow_home && strcmp(bundle_id, RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID) == 0) {
-        return RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID;
+    if (!allow_home) {
+        static const char *const kHomeWidgets[] = {
+            RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID,
+            RW_CHRONO_BLOCKED_HOME_INTERACTIVE_BID,
+            RW_CHRONO_BLOCKED_HOME_ENERGY_BID,
+        };
+        for (size_t i = 0; i < sizeof(kHomeWidgets) / sizeof(kHomeWidgets[0]); i++) {
+            if (strcmp(bundle_id, kHomeWidgets[i]) == 0) {
+                return kHomeWidgets[i];
+            }
+        }
     }
     if (!allow_watchdog_widgets) {
         static const char *const kWatchdogWidgets[] = {

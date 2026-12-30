@@ -118,6 +118,14 @@ test_3a1_gallery_whitelist_and_cap(void)
 	assert(rw_poster_is_safe_gallery_extension(NULL) == false);
 	assert(rw_poster_is_safe_gallery_extension("") == false);
 
+	/* Must reject any safe extension whose LSApplicationExtensionRecord has nil URL (prevents NSBundle initWithURL:nil crash loop) */
+	assert(rw_poster_should_keep_gallery_ext("com.apple.GradientPoster.GradientPosterExtension", true) == true);
+	assert(rw_poster_should_keep_gallery_ext("com.apple.GradientPoster.GradientPosterExtension", false) == false);
+	assert(rw_poster_should_keep_gallery_ext("com.apple.PhotosUIPrivate.PhotosPosterProvider", true) == true);
+	assert(rw_poster_should_keep_gallery_ext("com.apple.PhotosUIPrivate.PhotosPosterProvider", false) == false);
+	assert(rw_poster_should_keep_gallery_ext("com.apple.AegirPoster", true) == false);
+	assert(rw_poster_should_keep_gallery_ext(NULL, true) == false);
+
 	/* Per-extension preview cap */
 	assert(rw_poster_gallery_cap_count(0) == 0);
 	assert(rw_poster_gallery_cap_count(1) == 1);

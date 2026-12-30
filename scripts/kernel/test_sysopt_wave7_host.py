@@ -203,15 +203,17 @@ static void test_p0_2_wifi_180s_touch_coalesce(void) {{
 }}
 
 static void test_p0_3b_home_widget_filter(void) {{
-    /* Exact target blocked by default */
+    /* Exact offline HomeKit targets blocked by default (v20 + w77 cold-boot timeout fix) */
     assert(rw_chrono_should_block_widget_bundle_id("com.apple.Home.HomeWidget", false) == true);
-    /* Opt-out env restores HomeWidgetLockScreen */
+    assert(rw_chrono_should_block_widget_bundle_id("com.apple.Home.HomeWidget.Interactive", false) == true);
+    assert(rw_chrono_should_block_widget_bundle_id("com.apple.Home.HomeEnergyWidgets", false) == true);
+    /* Opt-out env restores offline HomeKit widgets */
     assert(rw_chrono_should_block_widget_bundle_id("com.apple.Home.HomeWidget", true) == false);
-    /* All sibling Home widgets, Home.app, and other 13 system widgets MUST pass untouched */
+    assert(rw_chrono_should_block_widget_bundle_id("com.apple.Home.HomeWidget.Interactive", true) == false);
+    assert(rw_chrono_should_block_widget_bundle_id("com.apple.Home.HomeEnergyWidgets", true) == false);
+    /* Home.app and all healthy system widgets MUST pass untouched */
     const char *allowed[] = {{
         "com.apple.Home",
-        "com.apple.Home.HomeWidget.Interactive",
-        "com.apple.Home.HomeEnergyWidgets",
         "com.apple.Home.HomeWidgetExtra",
         "com.apple.weather.widget",
         "com.apple.mobilecal.CalendarWidgetExtension",

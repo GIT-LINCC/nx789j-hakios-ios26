@@ -124,6 +124,18 @@ rw_poster_is_safe_gallery_extension(const char *ext_bundle_id)
 	return false;
 }
 
+/*
+ * 23G90 -[PBFBasicPosterGalleryLayoutProvider fetchGalleryLayoutWithCompletion:] (+0xa3e20..+0xa3e58)
+ * calls [[NSBundle alloc] _initUniqueWithURL:[[LSApplicationExtensionRecord alloc] initWithBundleIdentifier:bid error:nil].URL]
+ * without a nil check, raising NSInvalidArgumentException in a tight crash loop if any extension
+ * has no resolvable LSApplicationExtensionRecord or nil URL. Require BOTH whitelist & non-nil URL.
+ */
+static inline bool
+rw_poster_should_keep_gallery_ext(const char *ext_bundle_id, bool has_record_url)
+{
+	return rw_poster_is_safe_gallery_extension(ext_bundle_id) && has_record_url;
+}
+
 static inline size_t
 rw_poster_gallery_cap_count(size_t count)
 {
@@ -437,6 +449,7 @@ static volatile uint32_t g_face_xpc_blocked = 0;
 static IMP g_orig_gallery_init = NULL;
 static IMP g_orig_basic_handle_desc = NULL;
 static IMP g_orig_basic_set_desc = NULL;
+static IMP g_orig_basic_fetch_layout = NULL;
 static IMP g_orig_initial_posters = NULL;
 static IMP g_orig_switcher_cfg = NULL;
 static IMP g_orig_xpc_init_mach = NULL;
@@ -642,6 +655,44 @@ rw_poster_purge_stale_gallery_cache_once(id cache_url)
 	}
 }
 
+static bool
+rw_poster_ext_has_bundle_url(id bundle_id_nsstr)
+{
+	Class ls_cls;
+	id allocd, rec, url, err = nil;
+	bool ok = false;
+	void *pool;
+
+	if (bundle_id_nsstr == nil) {
+		return false;
+	}
+	ls_cls = objc_getClass("LSApplicationExtensionRecord");
+	if (ls_cls == Nil) {
+		return true;
+	}
+	pool = objc_autoreleasePoolPush();
+	allocd = ((id (*)(id, SEL))objc_msgSend)((id)ls_cls, sel_registerName("alloc"));
+	if (allocd != nil) {
+		SEL s_init = sel_registerName("initWithBundleIdentifier:error:");
+		if (rw_poster_responds(allocd, s_init)) {
+			rec = ((id (*)(id, SEL, id, id *))objc_msgSend)(allocd, s_init, bundle_id_nsstr, &err);
+			if (rec != nil) {
+				SEL s_url = sel_registerName("URL");
+				if (rw_poster_responds(rec, s_url)) {
+					url = ((id (*)(id, SEL))objc_msgSend)(rec, s_url);
+					ok = (url != nil);
+				}
+				((void (*)(id, SEL))objc_msgSend)(rec, sel_registerName("release"));
+			}
+		} else {
+			((void (*)(id, SEL))objc_msgSend)(allocd, sel_registerName("release"));
+			ok = true;
+		}
+	}
+	objc_autoreleasePoolPop(pool);
+	return ok;
+}
+
 static id
 rw_poster_filter_descriptors_dict(id desc_dict)
 {
@@ -675,7 +726,7 @@ rw_poster_filter_descriptors_dict(id desc_dict)
 		id key = ((id (*)(id, SEL, unsigned long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i);
 		id val;
 		if (!rw_poster_nsstr_cstr(key, key_buf, sizeof(key_buf)) ||
-		    !rw_poster_is_safe_gallery_extension(key_buf)) {
+		    !rw_poster_should_keep_gallery_ext(key_buf, rw_poster_ext_has_bundle_url(key))) {
 			continue;
 		}
 		val = ((id (*)(id, SEL, id))objc_msgSend)(desc_dict, sel_registerName("objectForKey:"), key);
@@ -731,6 +782,35 @@ rw_pbf_basic_set_desc(id self, SEL _cmd, id desc_dict)
 
 	if (orig_fn != NULL) {
 		((fn_t)orig_fn)(self, _cmd, filtered);
+	}
+}
+
+static void
+rw_pbf_basic_fetch_layout(id self, SEL _cmd, id completion)
+{
+	typedef void (*fn_t)(id, SEL, id);
+	typedef void (*set_fn_t)(id, SEL, id);
+	IMP orig_fn = __atomic_load_n(&g_orig_basic_fetch_layout, __ATOMIC_ACQUIRE);
+	IMP orig_set = __atomic_load_n(&g_orig_basic_set_desc, __ATOMIC_ACQUIRE);
+
+	if (g_v29_poster_fix && g_is_posterboard && self != nil && orig_set != NULL) {
+		SEL s_get = sel_registerName("posterDescriptorsByExtensionBundleIdentifier");
+		if (rw_poster_responds(self, s_get)) {
+			void *pool = objc_autoreleasePoolPush();
+			id cur = ((id (*)(id, SEL))objc_msgSend)(self, s_get);
+			if (cur != nil) {
+				id filtered = rw_poster_filter_descriptors_dict(cur);
+				if (filtered != nil && filtered != cur) {
+					((set_fn_t)orig_set)(self,
+					    sel_registerName("setPosterDescriptorsByExtensionBundleIdentifier:"),
+					    filtered);
+				}
+			}
+			objc_autoreleasePoolPop(pool);
+		}
+	}
+	if (orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd, completion);
 	}
 }
 
@@ -1077,6 +1157,7 @@ rw_try_patch_all(void)
 			if (c != Nil) {
 				Method m1 = class_getInstanceMethod(c, sel_registerName("handlePosterDescriptorsDidChange:withCompletion:"));
 				Method m2 = class_getInstanceMethod(c, sel_registerName("setPosterDescriptorsByExtensionBundleIdentifier:"));
+				Method m3 = class_getInstanceMethod(c, sel_registerName("fetchGalleryLayoutWithCompletion:"));
 				int ok = 0;
 				if (m1 != NULL) {
 					IMP cur = method_getImplementation(m1);
@@ -1091,6 +1172,14 @@ rw_try_patch_all(void)
 					if (cur != (IMP)rw_pbf_basic_set_desc) {
 						__atomic_store_n(&g_orig_basic_set_desc, cur, __ATOMIC_RELEASE);
 						method_setImplementation(m2, (IMP)rw_pbf_basic_set_desc);
+					}
+					ok++;
+				}
+				if (m3 != NULL) {
+					IMP cur = method_getImplementation(m3);
+					if (cur != (IMP)rw_pbf_basic_fetch_layout) {
+						__atomic_store_n(&g_orig_basic_fetch_layout, cur, __ATOMIC_RELEASE);
+						method_setImplementation(m3, (IMP)rw_pbf_basic_fetch_layout);
 					}
 					ok++;
 				}

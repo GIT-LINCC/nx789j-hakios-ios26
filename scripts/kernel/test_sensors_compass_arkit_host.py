@@ -856,6 +856,68 @@ int main(void) {
             assert(fires > 30u);
             assert(rw_sensors_imu_rearm_step(&rem, true) == false && rem == 0u);
         }
+        /* Wave 77: Bright-screen SPU stationary coalescing & exact rate decimation */
+        {
+            /* 1. Strict client gating: ONLY <=50 Hz accel/fusion (no mag, no raw gyro, no >50 Hz ARKit/Measure) */
+            assert(rw_sensors_allow_stationary_coalesce(50u, 0u, 0u, 0u) == true);
+            assert(rw_sensors_allow_stationary_coalesce(0u, 0u, 0u, 50u) == true);
+            assert(rw_sensors_allow_stationary_coalesce(50u, 0u, 0u, 50u) == true);
+            assert(rw_sensors_allow_stationary_coalesce(20u, 0u, 0u, 0u) == true);
+            assert(rw_sensors_allow_stationary_coalesce(0u, 0u, 0u, 0u) == false);
+            assert(rw_sensors_allow_stationary_coalesce(100u, 0u, 0u, 0u) == false); /* ARKit/Measure accel */
+            assert(rw_sensors_allow_stationary_coalesce(0u, 0u, 0u, 100u) == false); /* ARKit/Measure fusion */
+            assert(rw_sensors_allow_stationary_coalesce(50u, 50u, 0u, 0u) == false); /* direct raw gyro */
+            assert(rw_sensors_allow_stationary_coalesce(50u, 0u, 10u, 0u) == false); /* Compass mag */
+
+            /* 2. Stationary FSM: enters after 2.0 s desk noise, exits on first >55 mg or >45 mrad/s sample */
+            struct rw_imu_still_state st;
+            rw_sensors_still_reset(&st);
+            assert(rw_sensors_still_observe_accel(&st, -25, 31, -1005) == false);
+            assert(st.has_ref && !st.stationary);
+            for (int t = 0; t < 99; t++) {
+                assert(rw_sensors_still_observe_accel(&st, -25 + (t % 7) - 3, 31 + (t % 5) - 2, -1005 + (t % 9) - 4) == false);
+                assert(rw_sensors_still_observe_gyro(&st, 2, -1, 1) == false);
+                assert(rw_sensors_still_advance(&st, 20u, false) == false);
+            }
+            /* 100th 20ms step reaches 2000 ms -> stationary == true */
+            assert(rw_sensors_still_advance(&st, 20u, false) == true);
+            assert(st.stationary == true);
+            assert(rw_sensors_active_poll_us(50u, true) == RW_IMU_POLL_STATIONARY_US);
+            assert(rw_sensors_active_poll_us(50u, false) == RW_IMU_POLL_LOW_RATE_US);
+            assert(rw_sensors_active_poll_us(100u, false) == RW_IMU_POLL_ACTIVE_US);
+            /* Slight pickup tilt (>55 mg L1) immediately breaks stationary! */
+            assert(rw_sensors_still_observe_accel(&st, 40, 31, -1005) == true);
+            assert(st.stationary == false && st.still_ms == 0u);
+            /* Gyro twist (>45 mrad/s L1) breaks stationary! */
+            st.stationary = true; st.still_ms = RW_IMU_STILL_ENTER_MS;
+            assert(rw_sensors_still_observe_gyro(&st, 20, -20, 10) == true);
+            assert(st.stationary == false && st.still_ms == 0u);
+            /* Extreme INT32_MIN/INT32_MAX overflow safety under strict UBSan */
+            assert(rw_sensors_still_observe_accel(&st, INT32_MIN, INT32_MAX, INT32_MIN) == true);
+            assert(rw_sensors_still_observe_gyro(&st, INT32_MIN, INT32_MAX, 0) == true);
+
+            /* 3. Exact rate decimation: 200 Hz HW stream decimated to 50 Hz (~50/s, not 200/s) */
+            uint64_t last_d = 0ULL;
+            uint32_t sent_50 = 0u;
+            for (uint64_t step = 0; step < 200ULL; step++) {
+                /* 24 MHz timer: 5 ms = 120000 ticks, numer=125, denom=3 */
+                uint64_t ts = 1000000ULL + step * 120000ULL;
+                if (rw_sensors_dispatch_due(ts, &last_d, 50u, 125u, 3u)) {
+                    sent_50++;
+                }
+            }
+            assert(sent_50 >= 48u && sent_50 <= 53u);
+            /* 200 Hz client passes 100% of samples untouched */
+            last_d = 0ULL;
+            uint32_t sent_200 = 0u;
+            for (uint64_t step = 0; step < 200ULL; step++) {
+                uint64_t ts = 1000000ULL + step * 120000ULL;
+                if (rw_sensors_dispatch_due(ts, &last_d, 200u, 125u, 3u)) {
+                    sent_200++;
+                }
+            }
+            assert(sent_200 == 200u);
+        }
         /* Wave 10: Strict per-slot monotonic timestamp guard, bounded burst catch-up & 208 Hz batched 90-deg VIO */
         {
             uint64_t last_ts = 0ULL;

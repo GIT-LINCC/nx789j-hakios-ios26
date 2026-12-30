@@ -298,6 +298,12 @@ static int runWorker(const Options &opt) {
             logLine("worker failed: MTLCreateSystemDefaultDevice() returned nil");
             return 10;
         }
+        NSString *clsName = NSStringFromClass([device class]);
+        if (clsName && ![clsName isEqualToString:@"NativeAdrenoMetalDevice"]) {
+            logLine("NativeMetal backend active (device=%s); m2v shader primer not needed, exiting 0",
+                    clsName.UTF8String);
+            return 0;
+        }
         void *handle = dlopen("/redwood/lib/RedwoodMetal.bundle/RedwoodMetal", RTLD_NOW | RTLD_NOLOAD);
         if (!handle) {
             handle = dlopen("/redwood/lib/RedwoodMetal.bundle/RedwoodMetal", RTLD_NOW | RTLD_LOCAL);
@@ -322,6 +328,79 @@ static int runWorker(const Options &opt) {
     return 0;
 }
 
+static bool nativeMetalDefaultActiveForPrimer(const std::string &bargs) {
+    const char *envBackend = getenv("NX_GPU_BACKEND");
+    if (envBackend && envBackend[0]) {
+        if (!strcmp(envBackend, "m2v") || !strcmp(envBackend, "turnip") || !strcmp(envBackend, "0")) {
+            return false;
+        }
+        if (!strcmp(envBackend, "native") || !strcmp(envBackend, "nativemetal") || !strcmp(envBackend, "1")) {
+            return true;
+        }
+    }
+    if (bootArgTokenMatch(bargs, "nativemetal=0") || bootArgTokenMatch(bargs, "nativemetal=1")) {
+        return false;
+    }
+    static const char *const kNmLibs[] = {
+        "/private/var/redwood-hot/libNativeMetalA830.dylib",
+        "/private/var/mobile/Library/Caches/RedwoodMetal/libNativeMetalA830.dylib",
+        "/var/jb/usr/lib/libNativeMetalA830.dylib",
+        "/redwood/lib/RedwoodMetal.bundle/libNativeMetalA830.dylib",
+        nullptr,
+    };
+    bool hasNmLib = false;
+    for (unsigned i = 0; kNmLibs[i]; ++i) {
+        if (access(kNmLibs[i], R_OK) == 0) {
+            hasNmLib = true;
+            break;
+        }
+    }
+    if (!hasNmLib) {
+        return false;
+    }
+    static const char *const kConfs[] = {
+        "/private/var/mobile/Library/Caches/RedwoodMetal/nx_nativemetal.conf",
+        "/var/jb/usr/lib/nx_nativemetal.conf",
+        "/var/jb/etc/nx_nativemetal.conf",
+        "/private/var/redwood-hot/nx_nativemetal.conf",
+        "/redwood/lib/RedwoodMetal.bundle/nx_nativemetal.conf",
+        nullptr,
+    };
+    for (unsigned i = 0; kConfs[i]; ++i) {
+        FILE *f = fopen(kConfs[i], "rb");
+        if (!f) continue;
+        char buf[4096];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        int verdict = 0;
+        const char *p = buf;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+            if (!*p) break;
+            const char *ls = p;
+            while (*p && *p != '\r' && *p != '\n') ++p;
+            const char *le = p;
+            while (le > ls && (le[-1] == ' ' || le[-1] == '\t')) --le;
+            if (ls >= le || *ls == '#') continue;
+            bool neg = (*ls == '!');
+            if (neg) ++ls;
+            size_t len = (size_t)(le - ls);
+            if (len == 1 && ls[0] == '*') {
+                if (verdict == 0) verdict = neg ? -1 : 1;
+            } else if (len == strlen("redwood-metal-primer") &&
+                       memcmp(ls, "redwood-metal-primer", len) == 0) {
+                verdict = neg ? -1 : 1;
+                break;
+            }
+        }
+        if (verdict != 0) {
+            return verdict > 0;
+        }
+    }
+    return true;
+}
+
 static int runSupervisor(Options opt) {
     signal(SIGTERM, handleStopSignal);
     signal(SIGINT, handleStopSignal);
@@ -335,6 +414,10 @@ static int runSupervisor(Options opt) {
         }
         if (bootArgTokenMatch(bargs, "gpu-prime-inproc=1")) {
             logLine("disabled by boot-arg gpu-prime-inproc=1 (legacy in-proc mode); exiting");
+            return 0;
+        }
+        if (nativeMetalDefaultActiveForPrimer(bargs)) {
+            logLine("NativeMetal A830 active; m2v shader primer standing down cleanly");
             return 0;
         }
         if (!opt.hasExplicitDelay) {

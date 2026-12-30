@@ -65,6 +65,8 @@ def test_static_invariants() -> None:
     # Gap A.1: inject_chrono26.c wiring & backward compatibility
     for tok in (
         'RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID "com.apple.Home.HomeWidget"',
+        'RW_CHRONO_BLOCKED_HOME_INTERACTIVE_BID "com.apple.Home.HomeWidget.Interactive"',
+        'RW_CHRONO_BLOCKED_HOME_ENERGY_BID "com.apple.Home.HomeEnergyWidgets"',
         'RW_CHRONO_BLOCKED_SLEEP_WIDGET_BID "com.apple.Health.Sleep.SleepWidgetExtension"',
         'RW_CHRONO_BLOCKED_HEALTH_BAL_WIDGET_BID "com.apple.Health.HealthBalanceWidgetExtension"',
         'RW_CHRONO_BLOCKED_PASSBOOK_WIDGET_BID "com.apple.Passbook.PassbookWidgets"',
@@ -189,17 +191,25 @@ static void test_chrono_v57_widget_guard(void) {{
         assert(rw_chrono_match_blocked_widget_bundle_id_v57(blocked_wd[i], false, true) == NULL);
         assert(rw_chrono_should_block_widget_bundle_id(blocked_wd[i], true) == false);
     }}
-    /* Independent opt-out for HomeWidget */
-    assert(rw_chrono_match_blocked_widget_bundle_id_v57("com.apple.Home.HomeWidget", true, false) == NULL);
-    assert(rw_chrono_match_blocked_widget_bundle_id_v57("com.apple.Home.HomeWidget", false, true) != NULL);
+    /* Independent opt-out for all 3 offline HomeKit widgets (v20 + w77 cold-boot timeout fix) */
+    const char *blocked_home[] = {{
+        "com.apple.Home.HomeWidget",
+        "com.apple.Home.HomeWidget.Interactive",
+        "com.apple.Home.HomeEnergyWidgets",
+    }};
+    for (size_t i = 0; i < sizeof(blocked_home) / sizeof(blocked_home[0]); i++) {{
+        const char *m = rw_chrono_match_blocked_widget_bundle_id_v57(blocked_home[i], false, false);
+        assert(m != NULL && strcmp(m, blocked_home[i]) == 0);
+        assert(rw_chrono_match_blocked_widget_bundle_id_v57(blocked_home[i], true, false) == NULL);
+        assert(rw_chrono_match_blocked_widget_bundle_id_v57(blocked_home[i], false, true) != NULL);
+    }}
 
-    /* 2. All foreground apps, Clock/Alarms, AppStore, Apple ID, Health.app & 50 healthy widgets MUST pass */
+    /* 2. All foreground apps, Clock/Alarms, AppStore, Apple ID, Health.app & 48+ healthy widgets MUST pass */
     const char *allowed[] = {{
         NULL,
         "",
         "com.apple.Home",
-        "com.apple.Home.HomeWidget.Interactive",
-        "com.apple.Home.HomeEnergyWidgets",
+        "com.apple.Home.HomeWidgetExtra",
         "com.apple.Health",
         "com.apple.Health.Sleep",
         "com.apple.Health.HealthChecklistWidgetExtension",

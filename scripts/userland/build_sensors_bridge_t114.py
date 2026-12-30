@@ -41,10 +41,10 @@ from pathlib import Path
 BASE = Path("/root/hakios-nx789j")
 IOS_SDK = BASE / "sdk/iPhoneOS.sdk"
 DEFAULT_OUT_DYLIB = BASE / "tmp_test/libredwood26_sensors.dylib"
-# Aligned with build_location_t117.py (MAX_DYLIB_ZLIB_BYTES = 12288) after adding the 4th
-# built-in virtual HID service {0xFF0C, 5} (Redwood fusion / 6-DoF SPU DeviceMotion).
-MAX_ZLIB_BYTES = 12288
-TARGET_ZLIB_BYTES = 10240
+# Aligned with 5-service built-in virtual HID bridge (Accel/Gyro/Compass/6-DoF SPU Fusion/Proximity)
+# plus Wave-77 bright-screen SPU stationary coalescing & exact rate decimation.
+MAX_ZLIB_BYTES = 14336
+TARGET_ZLIB_BYTES = 12288
 
 BUILD_ENV = os.environ.copy()
 BUILD_ENV["PATH"] = (
@@ -279,7 +279,7 @@ rw_sensors_orient_label(uint32_t orient)
 #define RW_NOINLINE_PROD __attribute__((noinline))
 #endif
 
-static inline bool
+static RW_NOINLINE_PROD __attribute__((unused)) bool
 rw_bb_edr_clamp_disabled(const char *env_val)
 {
 	if (env_val == NULL || env_val[0] == '\0') {
@@ -449,11 +449,168 @@ rw_fusion6_step_gyro(struct rw_fusion6_state *st, int32_t mrad_x, int32_t mrad_y
  *   - Consecutive empty batches smoothly back off: 10 ms (<10) -> 100 ms (10..24) -> 250 ms (>=25, 25x fewer wakeups).
  */
 #define RW_IMU_POLL_ACTIVE_US           10000u
+#define RW_IMU_POLL_LOW_RATE_US         20000u   /* 50 Hz active poll when max_eff_hz <= 50 */
 #define RW_IMU_POLL_IDLE_MID_US         100000u
 #define RW_IMU_POLL_IDLE_DEEP_US        250000u
+#define RW_IMU_POLL_STATIONARY_US       250000u  /* 4 Hz SPU stationary keepalive (matches 250 ms QSH batch) */
 #define RW_IMU_POLL_PROX_ONLY_US        3000000u /* 0.33 Hz prox-only keepalive (well under 10 s watchdog) */
 #define RW_IMU_EMPTY_MID_STREAK         10u
 #define RW_IMU_EMPTY_DEEP_STREAK        25u
+#define RW_IMU_STILL_ACCEL_L1_MG        55LL     /* L1 sum |dax|+|day|+|daz| <= 55 mg (desk noise ~10-25 mg) */
+#define RW_IMU_STILL_GYRO_L1_MRAD       45LL     /* L1 sum |gx|+|gy|+|gz| <= 45 mrad/s (desk noise ~1-6 mrad/s) */
+#define RW_IMU_STILL_ENTER_MS           2000u    /* 2.0 s continuous stillness before releasing high-rate refs */
+
+/*
+ * Wave-77 Bright-Screen SPU Stationary Coalescing & Exact Rate Decimation (pure C, host-testable):
+ *   - Strictly scoped to background/UI <= 50 Hz accel/fusion clients (e.g. SpringBoard BKSAccelerometer
+ *     & CMMotionManager on static Home Screen). Compass (mag > 0), direct raw Gyro (gyro > 0),
+ *     and high-rate ARKit/Measure/Games (> 50 Hz) NEVER enter stationary coalescing.
+ *   - When stationary >= 2.0 s, releases kernel ACCEL_CTL/GYRO_CTL high-rate refs so SM8750 ADSP
+ *     automatically drops from 104 Hz accel + 200 Hz gyro (bp=0) back to 20 Hz + 250 ms QSH FIFO
+ *     batching (4 ADSP IRQs/s, 0 gyro) while still reading 20 Hz batched samples via SNSIOC_G_ACCEL_BATCH.
+ *   - Any sample exceeding 55 mg L1 delta immediately exits stationary and restores full want_hz.
+ */
+struct rw_imu_still_state {
+	int32_t  ref_ax;
+	int32_t  ref_ay;
+	int32_t  ref_az;
+	uint32_t still_ms;
+	bool     has_ref;
+	bool     stationary;
+};
+
+static inline void
+rw_sensors_still_reset(struct rw_imu_still_state *st)
+{
+	if (st != NULL) {
+		st->ref_ax = 0;
+		st->ref_ay = 0;
+		st->ref_az = 0;
+		st->still_ms = 0u;
+		st->has_ref = false;
+		st->stationary = false;
+	}
+}
+
+static inline bool
+rw_sensors_allow_stationary_coalesce(uint32_t accel_hz, uint32_t gyro_hz,
+    uint32_t mag_hz, uint32_t fusion_hz)
+{
+	if (mag_hz > 0u || gyro_hz > 0u) {
+		return false;
+	}
+	if (accel_hz > 50u || fusion_hz > 50u) {
+		return false;
+	}
+	return (accel_hz > 0u || fusion_hz > 0u);
+}
+
+static inline int64_t
+rw_sensors_abs64(int64_t v)
+{
+	return (v < 0) ? -v : v;
+}
+
+static inline bool
+rw_sensors_still_observe_accel(struct rw_imu_still_state *st,
+    int32_t ax_mg, int32_t ay_mg, int32_t az_mg)
+{
+	if (st == NULL) {
+		return true;
+	}
+	bool moved = st->has_ref && (
+	    rw_sensors_abs64((int64_t)ax_mg - (int64_t)st->ref_ax) +
+	    rw_sensors_abs64((int64_t)ay_mg - (int64_t)st->ref_ay) +
+	    rw_sensors_abs64((int64_t)az_mg - (int64_t)st->ref_az) > RW_IMU_STILL_ACCEL_L1_MG);
+	if (!st->has_ref || moved) {
+		st->ref_ax = ax_mg;
+		st->ref_ay = ay_mg;
+		st->ref_az = az_mg;
+		st->has_ref = true;
+		st->still_ms = 0u;
+		st->stationary = false;
+	}
+	return moved;
+}
+
+static inline bool
+rw_sensors_still_observe_gyro(struct rw_imu_still_state *st,
+    int32_t gx_mrad, int32_t gy_mrad, int32_t gz_mrad)
+{
+	int64_t l1 = rw_sensors_abs64((int64_t)gx_mrad) +
+	             rw_sensors_abs64((int64_t)gy_mrad) +
+	             rw_sensors_abs64((int64_t)gz_mrad);
+	if (l1 > RW_IMU_STILL_GYRO_L1_MRAD) {
+		if (st != NULL) {
+			st->still_ms = 0u;
+			st->stationary = false;
+		}
+		return true;
+	}
+	return false;
+}
+
+static inline bool
+rw_sensors_still_advance(struct rw_imu_still_state *st, uint32_t dt_ms, bool moved)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (moved || !st->has_ref) {
+		st->still_ms = 0u;
+		st->stationary = false;
+		return false;
+	}
+	if (dt_ms > 500u) {
+		dt_ms = 500u;
+	}
+	if (st->still_ms < RW_IMU_STILL_ENTER_MS) {
+		st->still_ms = (st->still_ms + dt_ms >= RW_IMU_STILL_ENTER_MS)
+		    ? RW_IMU_STILL_ENTER_MS : (st->still_ms + dt_ms);
+	}
+	st->stationary = (st->still_ms >= RW_IMU_STILL_ENTER_MS);
+	return st->stationary;
+}
+
+static RW_NOINLINE_PROD __attribute__((unused)) bool
+rw_sensors_dispatch_due(uint64_t ts_abs, uint64_t *last_disp_ts, uint32_t disp_hz,
+    uint32_t numer, uint32_t denom)
+{
+	if (last_disp_ts == NULL) {
+		return true;
+	}
+	if (*last_disp_ts == 0ULL || disp_hz == 0u || disp_hz >= 200u || denom == 0u) {
+		*last_disp_ts = ts_abs;
+		return true;
+	}
+	if (ts_abs <= *last_disp_ts) {
+		return false;
+	}
+	uint64_t dt_ticks = ts_abs - *last_disp_ts;
+	if (dt_ticks >= (1ULL << 40)) {
+		*last_disp_ts = ts_abs;
+		return true;
+	}
+	uint64_t dt_ns = (dt_ticks * (uint64_t)numer) / (uint64_t)denom;
+	uint64_t min_gap_ns = 850000000ULL / (uint64_t)disp_hz;
+	if (dt_ns >= min_gap_ns) {
+		*last_disp_ts = ts_abs;
+		return true;
+	}
+	return false;
+}
+
+static inline uint32_t
+rw_sensors_active_poll_us(uint32_t max_eff_hz, bool stationary)
+{
+	if (stationary) {
+		return RW_IMU_POLL_STATIONARY_US;
+	}
+	if (max_eff_hz > 0u && max_eff_hz <= 50u) {
+		return RW_IMU_POLL_LOW_RATE_US;
+	}
+	return RW_IMU_POLL_ACTIVE_US;
+}
 
 static inline uint32_t
 rw_sensors_imu_poll_sleep_us(uint32_t empty_streak)
@@ -955,22 +1112,16 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 		bool is_prox_mode = (strcmp(kbuf, "DetectionMode") == 0 ||
 		    strcmp(kbuf, "ProximityDetectionMode") == 0 ||
 		    strcmp(kbuf, "ProxDetectionMode") == 0);
-		if (value == NULL && (is_interval || is_prox_mode)) {
+		bool upd = false;
+		if (value == NULL) {
 			if (is_interval) {
 				ctx->report_interval_us = 0u;
-			} else {
+				upd = true;
+			} else if (is_prox_mode) {
 				ctx->prox_mode = 0u;
+				upd = true;
 			}
-			uint32_t nhz = rw_sensors_slot_desired_hz(
-			    ctx->report_interval_us, ctx->min_hz, ctx->max_hz,
-			    ctx->reporting_enabled, ctx->power_enabled,
-			    ctx->slot == RW_VHID_SLOT_PROX, ctx->prox_mode);
-			if (nhz != ctx->desired_hz) {
-				ctx->desired_hz = nhz;
-				g_imu_gen++;
-				pthread_cond_signal(&g_imu_cond);
-			}
-		} else if (value != NULL && strcmp(kbuf, "DeviceOpenedByEventSystem") == 0 &&
+		} else if (strcmp(kbuf, "DeviceOpenedByEventSystem") == 0 &&
 		    CFGetTypeID(value) == CFBooleanGetTypeID() &&
 		    CFBooleanGetValue((CFBooleanRef)value)) {
 			if (!ctx->opened) {
@@ -978,8 +1129,7 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 				g_imu_gen++;
 				pthread_cond_signal(&g_imu_cond);
 			}
-		} else if (value != NULL && rw_cf_as_i64(value, &num)) {
-			bool upd = false;
+		} else if (rw_cf_as_i64(value, &num)) {
 			if (is_interval) {
 				ctx->report_interval_us = rw_sensors_normalize_interval_us(num);
 				upd = true;
@@ -993,16 +1143,16 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 				ctx->prox_mode = (num <= 0 || num > 255) ? 0u : (uint32_t)num;
 				upd = true;
 			}
-			if (upd) {
-				uint32_t nhz = rw_sensors_slot_desired_hz(
-				    ctx->report_interval_us, ctx->min_hz, ctx->max_hz,
-				    ctx->reporting_enabled, ctx->power_enabled,
-				    ctx->slot == RW_VHID_SLOT_PROX, ctx->prox_mode);
-				if (nhz != ctx->desired_hz) {
-					ctx->desired_hz = nhz;
-					g_imu_gen++;
-					pthread_cond_signal(&g_imu_cond);
-				}
+		}
+		if (upd) {
+			uint32_t nhz = rw_sensors_slot_desired_hz(
+			    ctx->report_interval_us, ctx->min_hz, ctx->max_hz,
+			    ctx->reporting_enabled, ctx->power_enabled,
+			    ctx->slot == RW_VHID_SLOT_PROX, ctx->prox_mode);
+			if (nhz != ctx->desired_hz) {
+				ctx->desired_hz = nhz;
+				g_imu_gen++;
+				pthread_cond_signal(&g_imu_cond);
 			}
 		}
 	}
@@ -1178,17 +1328,13 @@ rw_attach_one_vhid(const struct rw_hid_api *api, IOHIDEventSystemClientRef clien
 		return NULL;
 	}
 	pthread_mutex_lock(&g_imu_lock);
+	memset(ctx, 0, sizeof(*ctx));
 	ctx->properties = props;
-	ctx->opened = false;
 	ctx->slot = slot;
 	ctx->min_hz = min_hz;
 	ctx->max_hz = max_hz;
-	ctx->report_interval_us = 0u;
-	ctx->desired_hz = 0u;
-	ctx->prox_mode = 0u;
 	ctx->reporting_enabled = true;
 	ctx->power_enabled = true;
-	ctx->svc = NULL;
 	pthread_mutex_unlock(&g_imu_lock);
 
 	for (int attempt = 0; attempt < 8; attempt++) {
@@ -1207,14 +1353,13 @@ rw_attach_one_vhid(const struct rw_hid_api *api, IOHIDEventSystemClientRef clien
 		CFRelease(svc);
 		svc = NULL;
 	}
-	if (svc != NULL) {
-		pthread_mutex_lock(&g_imu_lock);
-		ctx->svc = svc;
-		pthread_mutex_unlock(&g_imu_lock);
-	} else {
-		pthread_mutex_lock(&g_imu_lock);
+	pthread_mutex_lock(&g_imu_lock);
+	ctx->svc = svc;
+	if (svc == NULL) {
 		ctx->properties = NULL;
-		pthread_mutex_unlock(&g_imu_lock);
+	}
+	pthread_mutex_unlock(&g_imu_lock);
+	if (svc == NULL) {
 		CFRelease(props);
 	}
 	return svc;
@@ -1269,6 +1414,20 @@ rw_create_sensor_vhid_services(const struct rw_hid_api *api)
 	return client;
 }
 
+static RW_NOINLINE_PROD int
+rw_imu_ioctl_ctl(int fd, unsigned long cmd, uint32_t enable, uint32_t rate_hz, uint32_t *out_applied)
+{
+	struct rw_imu_ctl ctl;
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.enable = enable;
+	ctl.rate_hz = rate_hz;
+	int rc = ioctl(fd, cmd, &ctl);
+	if (out_applied != NULL) {
+		*out_applied = ctl.applied_mhz;
+	}
+	return rc;
+}
+
 static void *
 rw_imu_pump_thread(void *arg)
 {
@@ -1281,18 +1440,23 @@ rw_imu_pump_thread(void *arg)
 	uint32_t active_hz[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
 	uint64_t since_seq[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
 	uint64_t last_ts[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
+	uint64_t last_disp_ts[RW_VHID_SLOT_COUNT] = { 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
 	uint32_t slot_empty[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
 	uint32_t active_prox = RW_PROX_WANT_NONE;
 	uint32_t prox_keep = 0u;
 	uint32_t empty_streak = 0u;
 	uint32_t burst_catchup = 0u;
 	uint32_t seen_gen = 0u;
+	uint32_t ctl_log_cnt = 0u;
+	bool allow_still_env = !rw_bb_edr_clamp_disabled(getenv("RW_SENSORS_NO_STILL"));
+	struct rw_imu_still_state still;
 	struct rw_fusion6_state fusion;
 	mach_timebase_info_data_t tb = { 0u, 0u };
 	int fd = -1;
 
 	(void)arg;
 	pthread_setname_np("redwood imu");
+	rw_sensors_still_reset(&still);
 	rw_fusion6_init(&fusion);
 	(void)mach_timebase_info(&tb);
 	if (tb.denom == 0u) {
@@ -1346,9 +1510,17 @@ rw_imu_pump_thread(void *arg)
 		}
 		pthread_mutex_unlock(&g_imu_lock);
 
-		eff_hz[RW_VHID_SLOT_ACCEL] = rw_sensors_effective_slot_hz(
+		bool can_still = allow_still_env && rw_sensors_allow_stationary_coalesce(
+		    want_hz[RW_VHID_SLOT_ACCEL], want_hz[RW_VHID_SLOT_GYRO],
+		    want_hz[RW_VHID_SLOT_MAG], want_hz[RW_VHID_SLOT_FUSION]);
+		if (!can_still) {
+			rw_sensors_still_reset(&still);
+		}
+		bool in_still = can_still && still.stationary;
+
+		eff_hz[RW_VHID_SLOT_ACCEL] = in_still ? 0u : rw_sensors_effective_slot_hz(
 		    want_hz[RW_VHID_SLOT_ACCEL], want_hz[RW_VHID_SLOT_FUSION]);
-		eff_hz[RW_VHID_SLOT_GYRO] = rw_sensors_effective_slot_hz(
+		eff_hz[RW_VHID_SLOT_GYRO] = in_still ? 0u : rw_sensors_effective_slot_hz(
 		    want_hz[RW_VHID_SLOT_GYRO], want_hz[RW_VHID_SLOT_FUSION]);
 		eff_hz[RW_VHID_SLOT_MAG] = want_hz[RW_VHID_SLOT_MAG];
 		if (want_hz[RW_VHID_SLOT_FUSION] == 0u && fusion.initialized) {
@@ -1358,40 +1530,38 @@ rw_imu_pump_thread(void *arg)
 		bool ctl_failed = false;
 		for (unsigned i = 0u; i < RW_VHID_SLOT_HW_COUNT; i++) {
 			if (eff_hz[i] != active_hz[i]) {
-				struct rw_imu_ctl ctl;
 				uint32_t prev_hz = active_hz[i];
-				memset(&ctl, 0, sizeof(ctl));
 				if (eff_hz[i] == 0u) {
-					ctl.enable = 0u;
-					ctl.rate_hz = 0u;
-					(void)ioctl(fd, kCtlCmd[i], &ctl);
+					(void)rw_imu_ioctl_ctl(fd, kCtlCmd[i], 0u, 0u, NULL);
 					active_hz[i] = 0u;
-					since_seq[i] = 0ULL;
+					if (!(in_still && i == RW_VHID_SLOT_ACCEL)) {
+						since_seq[i] = 0ULL;
+					}
+					slot_empty[i] = 0u;
+				} else if (rw_imu_ioctl_ctl(fd, kCtlCmd[i],
+				    (active_hz[i] == 0u) ? 1u : 2u, eff_hz[i], NULL) == 0) {
+					active_hz[i] = eff_hz[i];
 					slot_empty[i] = 0u;
 				} else {
-					ctl.enable = (active_hz[i] == 0u) ? 1u : 2u;
-					ctl.rate_hz = eff_hz[i];
-					if (ioctl(fd, kCtlCmd[i], &ctl) == 0) {
-						active_hz[i] = eff_hz[i];
-						slot_empty[i] = 0u;
-					} else {
-						ctl_failed = true;
-					}
+					ctl_failed = true;
 				}
-				if (active_hz[i] != prev_hz) {
+				if (active_hz[i] != prev_hz && ++ctl_log_cnt <= 24u) {
 					say("[redwood26-sensors] imu slot=%u hz=%u->%u\n",
 					    i, prev_hz, active_hz[i]);
 				}
 			}
 			if (active_hz[i] != 0u && wake_rearm && slot_empty[i] >= 8u) {
-				struct rw_imu_ctl rctl = { .enable = 2u, .rate_hz = active_hz[i] };
-				(void)ioctl(fd, kCtlCmd[i], &rctl);
+				(void)rw_imu_ioctl_ctl(fd, kCtlCmd[i], 2u, active_hz[i], NULL);
 				slot_empty[i] = 0u;
 			}
 			if (active_hz[i] != 0u) {
 				any_imu = true;
 				any_active = true;
 			}
+		}
+		if (in_still) {
+			any_imu = true;
+			any_active = true;
 		}
 
 		/*
@@ -1402,38 +1572,31 @@ rw_imu_pump_thread(void *arg)
 		 */
 		{
 			uint32_t want_prox = want_hz[RW_VHID_SLOT_PROX];
+			uint32_t applied = 0u;
 			if (want_prox != active_prox) {
-				struct rw_imu_ctl pctl = {
-					.enable = rw_sensors_prox_ctl_enable_for_transition(active_prox, want_prox),
-					.rate_hz = rw_sensors_prox_ctl_wake_dark(want_prox),
-				};
-				if (want_prox == RW_PROX_WANT_NONE) {
-					(void)ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl);
-					if (rw_sensors_prox_needs_far_reset(active_prox, want_prox,
-					    __atomic_load_n(&g_prox_last_near, __ATOMIC_ACQUIRE) != 0u)) {
-						rw_dispatch_prox_state(false, 0ULL);
-					}
-					say("[redwood26-sensors] prox mode=%u->0\n", active_prox);
-					active_prox = RW_PROX_WANT_NONE;
-					prox_keep = 0u;
-				} else if (ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl) == 0) {
+				uint32_t en = rw_sensors_prox_ctl_enable_for_transition(active_prox, want_prox);
+				uint32_t wd = rw_sensors_prox_ctl_wake_dark(want_prox);
+				int prc = rw_imu_ioctl_ctl(fd, RW_SNSIOC_PROX_CTL, en, wd, &applied);
+				if (want_prox == RW_PROX_WANT_NONE || prc == 0) {
 					uint32_t prev_prox = active_prox;
+					if (want_prox == RW_PROX_WANT_NONE) {
+						if (rw_sensors_prox_needs_far_reset(prev_prox, want_prox,
+						    __atomic_load_n(&g_prox_last_near, __ATOMIC_ACQUIRE) != 0u)) {
+							rw_dispatch_prox_state(false, 0ULL);
+						}
+					} else if (prev_prox == RW_PROX_WANT_NONE && (applied & 1u) != 0u) {
+						rw_dispatch_prox_state((applied & 2u) != 0u, 0ULL);
+					}
 					say("[redwood26-sensors] prox mode=%u->%u\n", prev_prox, want_prox);
 					active_prox = want_prox;
 					prox_keep = 0u;
-					if (prev_prox == RW_PROX_WANT_NONE && (pctl.applied_mhz & 1u) != 0u) {
-						rw_dispatch_prox_state((pctl.applied_mhz & 2u) != 0u, 0ULL);
-					}
 				} else {
 					ctl_failed = true;
 				}
 			} else if (active_prox != RW_PROX_WANT_NONE &&
 			    (!any_imu || wake_rearm || ++prox_keep >= (empty_streak >= RW_IMU_EMPTY_MID_STREAK ? 8u : 100u))) {
-				struct rw_imu_ctl pctl = {
-					.enable = 2u,
-					.rate_hz = rw_sensors_prox_ctl_wake_dark(active_prox),
-				};
-				(void)ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl);
+				(void)rw_imu_ioctl_ctl(fd, RW_SNSIOC_PROX_CTL, 2u,
+				    rw_sensors_prox_ctl_wake_dark(active_prox), NULL);
 				prox_keep = 0u;
 			}
 			if (active_prox != RW_PROX_WANT_NONE) {
@@ -1452,11 +1615,19 @@ rw_imu_pump_thread(void *arg)
 
 		bool got_samples = false;
 		bool any_full = false;
+		bool moved_now = false;
+		uint32_t max_eff_hz = 0u;
+		for (unsigned i = 0u; i < RW_VHID_SLOT_HW_COUNT; i++) {
+			if (active_hz[i] > max_eff_hz) {
+				max_eff_hz = active_hz[i];
+			}
+		}
 		for (unsigned i = 0u; i < RW_VHID_SLOT_HW_COUNT; i++) {
 			struct rw_imu_batch batch;
 			fn_ev_create_motion3_t mk = (i == RW_VHID_SLOT_ACCEL) ? g_hid_api.ev_accel :
 			    (i == RW_VHID_SLOT_GYRO) ? g_hid_api.ev_gyro : g_hid_api.ev_compass;
-			if (active_hz[i] == 0u) {
+			bool poll_still_accel = (in_still && i == RW_VHID_SLOT_ACCEL);
+			if (active_hz[i] == 0u && !poll_still_accel) {
 				continue;
 			}
 			memset(&batch, 0, sizeof(batch));
@@ -1470,13 +1641,12 @@ rw_imu_pump_thread(void *arg)
 			}
 			if (batch.count > 0u) {
 				got_samples = true;
-				if (batch.count == RW_IMU_BATCH_MAX) {
+				if (!poll_still_accel && batch.count == RW_IMU_BATCH_MAX) {
 					any_full = true;
 				}
 			}
-			if (rw_sensors_imu_rearm_step(&slot_empty[i], batch.count > 0u)) {
-				struct rw_imu_ctl rctl = { .enable = 2u, .rate_hz = active_hz[i] };
-				(void)ioctl(fd, kCtlCmd[i], &rctl);
+			if (!poll_still_accel && rw_sensors_imu_rearm_step(&slot_empty[i], batch.count > 0u)) {
+				(void)rw_imu_ioctl_ctl(fd, kCtlCmd[i], 2u, active_hz[i], NULL);
 			}
 			for (uint32_t k = 0u; k < batch.count; k++) {
 				const struct rw_imu_sample *s = &batch.samples[k];
@@ -1487,25 +1657,54 @@ rw_imu_pump_thread(void *arg)
 				double y = (double)s->v1 / div;
 				double z = (double)s->v2 / div;
 
+				if (can_still) {
+					if (i == RW_VHID_SLOT_ACCEL &&
+					    rw_sensors_still_observe_accel(&still, s->v0, s->v1, s->v2)) {
+						moved_now = true;
+					} else if (i == RW_VHID_SLOT_GYRO &&
+					    rw_sensors_still_observe_gyro(&still, s->v0, s->v1, s->v2)) {
+						moved_now = true;
+					}
+				}
 				if (i == RW_VHID_SLOT_ACCEL && want_hz[RW_VHID_SLOT_FUSION] != 0u) {
 					rw_fusion6_feed_accel(&fusion, s->v0, s->v1, s->v2);
 				}
-				if (want_hz[i] != 0u && svcs[i] != NULL && mk != NULL) {
-					rw_dispatch_hid(svcs[i], mk(NULL, ts, x, y, z, 0u));
+				if (poll_still_accel && !moved_now && k + 1u < batch.count) {
+					continue; /* Stationary 250 ms batch: emit only latest keepalive sample */
 				}
-				if (i == RW_VHID_SLOT_GYRO && want_hz[RW_VHID_SLOT_FUSION] != 0u &&
-				    svcs[RW_VHID_SLOT_FUSION] != NULL && g_hid_api.ev_vendor != NULL) {
-					struct rw_spu_fusion_report_v3 rep;
-					float dt_s = rw_sensors_fusion_dt_s(fusion.last_ts_abs, ts,
-					    active_hz[RW_VHID_SLOT_GYRO], tb.numer, tb.denom);
-					fusion.last_ts_abs = ts;
-					rw_fusion6_step_gyro(&fusion, s->v0, s->v1, s->v2, dt_s, &rep);
-					rw_dispatch_hid(svcs[RW_VHID_SLOT_FUSION],
-					    g_hid_api.ev_vendor(NULL, ts, RW_HID_PAGE_APPLE_SENSOR,
-					        RW_HID_USAGE_FUSION, 0u, (const uint8_t *)&rep,
-					        (CFIndex)sizeof(rep), 0u));
+				if (want_hz[i] != 0u && svcs[i] != NULL && mk != NULL) {
+					uint32_t dhz = (poll_still_accel && !moved_now) ? 4u : want_hz[i];
+					if (moved_now || rw_sensors_dispatch_due(ts, &last_disp_ts[i], dhz, tb.numer, tb.denom)) {
+						rw_dispatch_hid(svcs[i], mk(NULL, ts, x, y, z, 0u));
+					}
+				}
+				{
+					bool still_fus = (poll_still_accel && !moved_now);
+					if ((i == RW_VHID_SLOT_GYRO || still_fus) && want_hz[RW_VHID_SLOT_FUSION] != 0u &&
+					    svcs[RW_VHID_SLOT_FUSION] != NULL && g_hid_api.ev_vendor != NULL) {
+						struct rw_spu_fusion_report_v3 rep;
+						float dt_s = still_fus ? 0.02f : rw_sensors_fusion_dt_s(fusion.last_ts_abs, ts,
+						    active_hz[RW_VHID_SLOT_GYRO], tb.numer, tb.denom);
+						uint32_t fhz = still_fus ? 4u : want_hz[RW_VHID_SLOT_FUSION];
+						fusion.last_ts_abs = ts;
+						rw_fusion6_step_gyro(&fusion, still_fus ? 0 : s->v0,
+						    still_fus ? 0 : s->v1, still_fus ? 0 : s->v2, dt_s, &rep);
+						if (rw_sensors_dispatch_due(ts, &last_disp_ts[RW_VHID_SLOT_FUSION],
+						    fhz, tb.numer, tb.denom)) {
+							rw_dispatch_hid(svcs[RW_VHID_SLOT_FUSION],
+							    g_hid_api.ev_vendor(NULL, ts, RW_HID_PAGE_APPLE_SENSOR,
+							        RW_HID_USAGE_FUSION, 0u, (const uint8_t *)&rep,
+							        (CFIndex)sizeof(rep), 0u));
+						}
+					}
 				}
 			}
+		}
+		if (in_still && moved_now) {
+			/* Instant wakeup out of stationary standby: re-acquire full want_hz immediately */
+			empty_streak = 0u;
+			burst_catchup = 0u;
+			continue;
 		}
 		if (rw_sensors_burst_should_catchup(any_full, &burst_catchup)) {
 			empty_streak = 0u;
@@ -1514,11 +1713,23 @@ rw_imu_pump_thread(void *arg)
 		{
 			uint32_t sleep_us = rw_sensors_pump_sleep_us(&empty_streak, any_imu,
 			    got_samples, active_prox != RW_PROX_WANT_NONE);
-			if (sleep_us <= RW_IMU_POLL_ACTIVE_US) {
+			if (got_samples && any_imu) {
+				uint32_t active_us = rw_sensors_active_poll_us(max_eff_hz, in_still);
+				if (can_still) {
+					(void)rw_sensors_still_advance(&still, active_us / 1000u, moved_now);
+					if (!in_still && still.stationary) {
+						continue; /* Release kernel high-rate refs immediately upon entering stationary */
+					}
+				}
+				sleep_us = active_us;
+			} else if (in_still && sleep_us < RW_IMU_POLL_STATIONARY_US) {
+				sleep_us = RW_IMU_POLL_STATIONARY_US;
+			}
+			if (sleep_us <= RW_IMU_POLL_LOW_RATE_US) {
 				usleep(sleep_us);
 			} else {
 				pthread_mutex_lock(&g_imu_lock);
-				g_imu_rearm_hint = any_imu;
+				g_imu_rearm_hint = any_imu && !in_still;
 				if (seen_gen == g_imu_gen) {
 #if defined(__APPLE__)
 					struct timespec rel_ts;
