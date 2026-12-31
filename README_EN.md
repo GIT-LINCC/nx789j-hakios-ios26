@@ -13,22 +13,22 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 ## 1. Status & Highlights
 
-Latest pre-built Release: **[`v78`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** (`2026-12-27`). On `main` (buildable from source), highlights include **NativeMetal A830 default-ON, 100% zero-VM iMessage / FaceTime bidirectional A/V & Call History, multi-region App Store hot-switcher (`RedwoodStoreSwitch`), clean-room non-SEP Self-2FA, landscape Liquid Glass / rotation freeze fixes, and 3rd-party neural IME stability**. Full engineering logs live in [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md).
+Latest pre-built Release: **[`v78`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** (`2026-12-27`). On `main` (buildable from source), highlights include **`12.69 GiB` usable RAM, NativeMetal A830 default-ON, on-demand full CPU headroom, 100% zero-VM iMessage / FaceTime bidirectional A/V & Call History, multi-region App Store hot-switcher (`RedwoodStoreSwitch`) & native squircle icons, clean-room non-SEP Self-2FA, Wi-Fi firmware crash auto-recovery, landscape Liquid Glass / rotation freeze fixes, and 3rd-party neural IME stability**. Full engineering logs live in [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md).
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
 | Display & Touch | Working | 1216×2688 @ 120 Hz zero-copy DPU scanout, flicker-free `120/60/30 Hz` drop, outdoor HBM, smooth dimming & 0-nit sleep; GT9916 20 MHz GSI DMA + stock THP (~449 Hz); landscape Liquid Glass & rotation half-black fixes |
 | GPU (Adreno 830) | Working | Up to 1100 MHz; `main` defaults to pure native **NativeMetal A830** (zero-reflash Turnip fallback), OpenGL ES video supported; Wuthering Waves 60 FPS / RE4 30+ FPS; GB5 Compute ~24,200 / GB7 GPU ~20,100 |
 | Hardware Video Codec | Working | System-wide Iris VPU v3.5 (`libredwood-vt.dylib`), H.264/HEVC 4K & 10-bit P010/HLG |
-| CPU, Fan & Charging | Working | 3 Oryon profiles + 6-tier smooth thermal slew + PWM smart fan; 2S PD/PPS thermal FCC, charge cap & RedMagic gaming bypass charging |
+| CPU, RAM & Charging | Working | **`12.69 GiB` usable RAM** (64 GiB dedicated kernel heap); 7-core Oryon on-demand full headroom (GB7 SC ~2,450 / MC ~8,250) + 6-tier smooth thermal slew & PWM fan; 2S PD/PPS thermal FCC, charge cap & RedMagic gaming bypass charging |
 | 5G/LTE & Calls | Working | 5G/LTE data, VoLTE calls, SMS, earpiece + voice mic; `LUN 5` permanently read-only |
-| Wi-Fi 7 & Bluetooth 5.4 | Working | WCN7860 80 MHz 2SS (HW checksum offload, L1.1 power saving, instant toggle/scan, 5G failover), QCC2072 BT & BT audio |
+| Wi-Fi 7 & Bluetooth 5.4 | Working | WCN7860 80 MHz 2SS (HW checksum offload, L1.1 power saving, instant toggle/scan, firmware RDDM hot-reset auto-recovery), QCC2072 BT & BT audio |
 | Storage & Persistence | Working | Native 31-slot UFSHCI 4.0; RO APFS `/` + writable HFSX `/private/var` (dynamic single/dual partition & lossless online expansion, FPFS / `clonefile`) + full `/private/var/mobile` USB MTP |
 | Audio, Haptics & Sensors | Working | Dual 1115K SmartPA acoustic parity & auto low-latency game audio, AW86927 haptics (CoreHaptics sharpness), ADSP sensors, L1+L5 GNSS, ST21NFC, mute slider |
-| Apple Services (Zero-VM) | Working (non-ADP) | Zero Mac / zero VM: Apple ID sign-in, App Store & in-kernel FairPlay page decryption, **`RedwoodStoreSwitch` multi-region switcher**, iCloud / Drive, standalone APNs, **Self-2FA trusted device**, **iMessage (Apple ID email) & FaceTime bidirectional A/V + Recents** ([App Store Guide](docs/fairplay_appstore_guide.md) · [iCloud/APNs/2FA Guide](docs/icloud_apns_guide.md)) |
+| Apple Services (Zero-VM) | Working (non-ADP) | Zero Mac / zero VM: Apple ID sign-in, App Store native squircle icons & in-kernel FairPlay page decryption, **`RedwoodStoreSwitch` multi-region switcher**, iCloud / Drive, standalone APNs, **Self-2FA trusted device**, **iMessage (Apple ID email) & FaceTime bidirectional A/V + Recents** ([App Store Guide](docs/fairplay_appstore_guide.md) · [iCloud/APNs/2FA Guide](docs/icloud_apns_guide.md)) |
 | Jailbreak & USB Debug | Working | `/var/jb` rootless jailbreak (Procursus / Sileo / OpenSSH), Dual-CDC console + `hotd` high-speed tunnel & DWC3 USB self-heal, 512 MiB budget for 3rd-party neural keyboards (e.g. WeType) |
 | Multi-Camera (4 Lenses) | Usable (Tuning) | Main / UW / 2x ISZ / Front UDC running stock MFNR/HDR libs; outdoor backlit & extreme low-light still differ from stock Android |
-| Limits & TODOs | Limited / Open | No Face ID / Touch ID, iCloud ADP (no SEP), or Apple Intelligence (no ANE); SIM phone-number iMessage PNR (`P3-8c`), shoulder triggers (`P3-8`), and close-proximity dual-phone howling tuning (`P3-8f`) remain open |
+| Limits & TODOs | Limited / Open | No Face ID / Touch ID, iCloud ADP (no SEP), or Apple Intelligence (no ANE); SIM phone-number iMessage PNR (`P3-8c`), shoulder triggers (`P3-8`), close-proximity dual-phone howling tuning (`P3-8f`), and full 8-core boot (`P3-8g`, long-term) remain open |
 
 ---
 
