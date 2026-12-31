@@ -425,13 +425,12 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.biomesyncd.sync",
     "com.apple.coreduetd.people",
     "com.apple.photoanalysisd",
-    # Tier 3: 2x absent daemons (20 hits)
+    # Tier 3: 2x absent daemons (18 hits; com.apple.CallHistorySyncHelper restored on-demand in Wave 93 for FaceTime/Phone Recents DB)
     "com.apple.audioanalyticsd",
     "com.apple.CarPlayApp.non-launching-service",
     "com.apple.icloud.searchpartyd.beaconmanager",
     "com.apple.ScreenTimeAgent.private",
     "com.apple.sirittsd",
-    "com.apple.CallHistorySyncHelper",
     "com.apple.mediaanalysisd.analysis",
     "com.apple.proactive.appDirectory",
     "com.apple.pairedsyncd.syncstate",
@@ -498,6 +497,7 @@ XPC_SINK_FORBIDDEN_EXACT = frozenset({
     "com.apple.coremedia.endpointmanager.xpc",
     "com.apple.gpsd",
     "com.apple.proactive.FaceSuggestions.xpc",
+    "com.apple.CallHistorySyncHelper",
 })
 XPC_SINK_FORBIDDEN_SUBSTRINGS = (
     "-idswake",
@@ -1071,6 +1071,7 @@ for req in \
   "$SYNC/userland/inject_chrono26.c" \
   "$SYNC/userland/inject_poster26.c" \
   "$SYNC/userland/inject_ne26.c" \
+  "$SYNC/userland/inject_avc26.c" \
   "$SYNC/userland/inject_bb26.c" \
   "$SYNC/userland/inject_bb26_cxx.cpp" \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
@@ -1601,6 +1602,26 @@ strings "$BIN_OUT/libredwood26_ne.dylib" | grep -q "ne_vpn_compat"
 NE_ZLIB="$(python3 -c 'import sys, zlib; data = open(sys.argv[1], "rb").read(); z = len(zlib.compress(data, 9)); assert z <= 12288, f"ne_dylib zlib={{z}} > 12288"; print(z)' "$BIN_OUT/libredwood26_ne.dylib")"
 echo "  [10g2/19] libredwood26_ne.dylib (arm64e PAC00 opt-in nehelper compat) OK ($(stat -c%s "$BIN_OUT/libredwood26_ne.dylib") B, zlib=${{NE_ZLIB}} B <= 12288)"
 
+# 2.10g2b arm64e libredwood26_avc.dylib (Wave 89: avconferenced EncoderUsage=0 + symmetric non-RVRA/non-CH1 FLS2 + H.264 lock)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Oz -dynamiclib -Wall -Wextra -Wformat=2 -Werror \
+  -install_name /redwood/lib/libredwood26_avc.dylib \
+  -framework CoreFoundation -lobjc \
+  "$USR/inject_avc26.c" -o "$BIN_OUT/libredwood26_avc.dylib"
+strip -x "$BIN_OUT/libredwood26_avc.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood26_avc.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_avc.dylib"
+file "$BIN_OUT/libredwood26_avc.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood26_avc.dylib" | grep -q "/redwood/lib/libredwood26_avc.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_avc.dylib" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/libredwood26_avc.dylib" | grep -q "VCModeSpecificHardwareSettings"
+strings "$BIN_OUT/libredwood26_avc.dylib" | grep -q "featureListStringFixedPositionH264"
+strings "$BIN_OUT/libredwood26_avc.dylib" | grep -q "VCVideoTransmitterConfig"
+strings "$BIN_OUT/libredwood26_avc.dylib" | grep -q "FLS2;|CR;FA;POS;HTS;EOD;RR;QP;SW;"
+! strings "$BIN_OUT/libredwood26_avc.dylib" | grep -qi "annibale"
+AVC_ZLIB="$(python3 -c 'import sys, zlib; data = open(sys.argv[1], "rb").read(); z = len(zlib.compress(data, 9)); assert z <= 12288, f"avc_dylib zlib={{z}} > 12288"; print(z)' "$BIN_OUT/libredwood26_avc.dylib")"
+echo "  [10g2b/20] libredwood26_avc.dylib (arm64e PAC00 FaceTime usage=0 + non-RVRA/non-CH1 FLS2) OK ($(stat -c%s "$BIN_OUT/libredwood26_avc.dylib") B, zlib=${{AVC_ZLIB}} B <= 12288)"
+
 # 2.10g3 arm64e libredwood26_audiomxd.dylib (v18/wave61: default-on anonymous XPC stub eliminating 5,421/s endpointmanager.xpc storm & audiomxd SIGTRAP)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -fblocks -dynamiclib -Wall -Wextra -Werror \
@@ -1938,9 +1959,57 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/gen_vision_mrc_model.p
 test -s "$STAGE/vision/mrcdetector.espresso.net"
 test -s "$STAGE/vision/mrcdetector.espresso.shape"
 test -s "$STAGE/vision/mrcdetector.espresso.weights_nonane"
+# Wave 89: Stage 5 genuine 23G90 AID8021 CPU MIL2BNNS AUNeuralNet weights for VPVX Voice_Processor AEC/NS
+mkdir -p "$STAGE/tunings/AID8021/AU/weights"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE/tunings/AID8021/AU/weights" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" <<'PYAIDW'
+import hashlib, os, subprocess, sys
+from pathlib import Path
+
+dst_dir = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+apfs_tool = Path(sys.argv[3])
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+cache_dirs = (
+    ro_bb_re / "extracted/aid8021_weights",
+    Path("/tmp/ft_diag2/aid_weights"),
+)
+expected = {{
+    "gen-aufx-nnet-appl-bwx.weight.bin": "a4fbf371e0c49c531726706768ada3d9faf21718bfc59bd482c7db72266747af",
+    "gen-aufx-nnet-appl-mcsc.weight.bin": "99e7dec68cd1ae18df20eca8cba2267b339e346e9c94f870fa047c49754f03a1",
+    "sc-vires-nnet-large.weight.bin": "d3241c26c2cc855e44f02bbc1f357044816e66805ce7d7d3768761e3e9a7a54f",
+    "sc-vires-nnet.weight.bin": "103122ae2d19e76a1de950b849772c76a277cbf5e46197a9c2085d109873f830",
+    "vi-nnet.weight.bin": "95b19b2ef351a9912354f56ddf83398e3b07b674b9f30ab7577f7e719c88dc60",
+}}
+env = dict(os.environ, APFS_TOOL_VOLUME="0")
+total_bytes = 0
+for name, want_sha in sorted(expected.items()):
+    raw = None
+    for cdir in cache_dirs:
+        cp = cdir / name
+        if cp.is_file():
+            cand = cp.read_bytes()
+            if hashlib.sha256(cand).hexdigest().lower() == want_sha:
+                raw = cand
+                break
+    if raw is None:
+        assert dmg.is_file(), f"Missing cached {{name}} and rootfs DMG {{dmg}}"
+        r = subprocess.run(
+            [str(apfs_tool), "cat", str(dmg), f"/Library/Audio/Tunings/AID8021/AU/weights/{{name}}"],
+            capture_output=True, env=env, check=True,
+        )
+        raw = r.stdout
+    got_sha = hashlib.sha256(raw).hexdigest().lower()
+    assert got_sha == want_sha, f"AID8021 weight SHA mismatch for {{name}}: {{got_sha}} != {{want_sha}}"
+    out_p = dst_dir / name
+    out_p.write_bytes(raw)
+    os.chmod(out_p, 0o644)
+    total_bytes += len(raw)
+print(f"  AID8021 CPU MIL2BNNS weights staged OK (5/5 files, {{total_bytes}} B raw, all SHA-256 verified)")
+PYAIDW
 grep -qa "VideoDecoders" "$STAGE/sbin/init"
 grep -qa "VideoEncoders" "$STAGE/sbin/init"
 grep -qa "Vision.framework" "$STAGE/sbin/init"
+grep -qa "AID8021/AU" "$STAGE/sbin/init"
 install -m 0755 "$BIN_OUT/iris_enc_test" "$STAGE/bin/iris_enc_test"
 install -m 0755 "$BIN_OUT/iris_dec_test" "$STAGE/bin/iris_dec_test"
 install -m 0755 "$BIN_OUT/RedwoodAudio" "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
@@ -1961,6 +2030,7 @@ install -m 0755 "$BIN_OUT/libredwood26_store.dylib" "$STAGE/lib/libredwood26_sto
 install -m 0755 "$BIN_OUT/redwood_bio_ctl" "$STAGE/bin/redwood_bio_ctl"
 install -m 0755 "$BIN_OUT/libredwood26_bio.dylib" "$STAGE/lib/libredwood26_bio.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_ne.dylib" "$STAGE/lib/libredwood26_ne.dylib"
+install -m 0755 "$BIN_OUT/libredwood26_avc.dylib" "$STAGE/lib/libredwood26_avc.dylib"
 install -m 0755 "$BIN_OUT/redwood_anisetted" "$STAGE/bin/redwood_anisetted"
 install -m 0755 "$BIN_OUT/redwood_nacd" "$STAGE/bin/redwood_nacd"
 "$CODESIGN" -v "$STAGE/bin/redwood_nacd"
@@ -2353,6 +2423,78 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  passd sanitized minimal on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{len(allowed)}}/{{len(orig_ms)}} MachServices, 0 collisions, RunAtLoad=False, KeepAlive=False, EnablePressuredExit=True)")
 PYPASSD
 
+# 3a-1b6. Wave-93: Restore & sanitize stock 23G90 com.apple.CallHistorySyncHelper.plist
+#         (strict on-demand local CallHistoryDB owner for FaceTime/Phone Recents; drops .aps/pairedsync/LaunchEvents, 0 collisions)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" <<'PYCALLHIST'
+import copy, os, plistlib, subprocess, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+apfs_tool = Path(sys.argv[3])
+ld_dir = stage / "LaunchDaemons"
+la_dir = stage / "LaunchAngels"
+fname = "com.apple.CallHistorySyncHelper.plist"
+cached = ro_bb_re / "extracted" / fname
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+if cached.is_file():
+    raw = cached.read_bytes()
+else:
+    assert dmg.is_file(), f"Missing {{cached}} and {{dmg}}"
+    env = dict(os.environ, APFS_TOOL_VOLUME="0")
+    r = subprocess.run([str(apfs_tool), "cat", str(dmg), f"/System/Library/LaunchDaemons/{{fname}}"], capture_output=True, env=env, check=True)
+    raw = r.stdout
+
+allowed = ("com.apple.CallHistorySyncHelper",)
+forbidden_tokens = (".aps", "pairedsync")
+orig = plistlib.loads(raw)
+assert isinstance(orig, dict) and orig.get("Label") == "com.apple.CallHistorySyncHelper", "Unexpected CallHistorySyncHelper plist"
+orig_ms = orig.get("MachServices")
+assert isinstance(orig_ms, dict) and all(s in orig_ms for s in allowed), "Missing required CallHistorySyncHelper MachService"
+
+patched = copy.deepcopy(orig)
+for k in ("Disabled", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+    patched.pop(k, None)
+patched["MachServices"] = {{svc: True for svc in allowed}}
+patched["RunAtLoad"] = False
+patched["KeepAlive"] = False
+patched["EnablePressuredExit"] = True
+patched["EnableTransactions"] = True
+patched["ThrottleInterval"] = 60
+patched["ExitTimeOut"] = 5
+patched["StandardOutPath"] = "/dev/null"
+patched["StandardErrorPath"] = "/dev/null"
+patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+sanitized = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+chk = plistlib.loads(sanitized)
+assert chk["Label"] == "com.apple.CallHistorySyncHelper"
+assert chk["RunAtLoad"] is False and chk["KeepAlive"] is False and chk["EnablePressuredExit"] is True and chk["EnableTransactions"] is True
+assert set(chk["MachServices"].keys()) == set(allowed)
+assert all(not any(tok in s.lower() for tok in forbidden_tokens) for s in chk["MachServices"])
+
+ch_svcs = set(allowed)
+for d in (ld_dir, la_dir):
+    if not d.is_dir():
+        continue
+    for p in sorted(d.glob("*.plist")):
+        if p.name in (fname, "com.redwood.xpc-sink.plist", "com.apple.jetsamproperties.V53.plist"):
+            continue
+        od = plistlib.loads(p.read_bytes())
+        if od.get("Disabled") is True:
+            continue
+        oms = od.get("MachServices")
+        if isinstance(oms, dict):
+            ov = ch_svcs & set(oms.keys())
+            assert not ov, f"CallHistorySyncHelper MachService collision with {{d.name}}/{{p.name}}: {{sorted(ov)}}"
+
+dst = ld_dir / fname
+dst.write_bytes(sanitized)
+os.chmod(dst, 0o644)
+total_ld = len(list(ld_dir.glob("*.plist")))
+print(f"  CallHistorySyncHelper sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{len(allowed)}}/{{len(orig_ms)}} MachService, 0 collisions, RunAtLoad=False, KeepAlive=False, EnablePressuredExit=True)")
+PYCALLHIST
+
 # 3a-1c. Default-on P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm & audiomxd SIGTRAP)
 if [ -n "{audiomxd_remote_str}" ]; then
   test -s "{audiomxd_remote_str}"
@@ -2443,6 +2585,7 @@ bio_entry = (
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
+avc_entry = "/redwood/lib/libredwood26_avc.dylib avconferenced"
 if store_entry_w40 not in ic_txt:
     if store_entry_w39 in ic_txt:
         ic_txt = ic_txt.replace(store_entry_w39, store_entry_w40, 1)
@@ -2478,6 +2621,8 @@ if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + ne_entry
+if avc_entry not in ic_txt:
+    ic_txt = ic_txt + " ; " + avc_entry
 assert settings_entry_v29 in ic_txt
 assert t112_entry_sp in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_t112.dylib") == 1
@@ -2499,11 +2644,13 @@ assert store_entry_w39 in ic_txt
 assert store_entry_w40 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
+assert avc_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_bb.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_store.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_bio.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_ne.dylib") == 1
+assert ic_txt.count("/redwood/lib/libredwood26_avc.dylib") == 1
 assert len(ic_txt) < 4000, f"inject.conf too long: {{len(ic_txt)}} >= 4000 B"
 ic_p.write_text(ic_txt + "\n", encoding="utf-8")
 print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B stripped / {{len(ic_txt)+1}} B with LF < 4000 B)")
@@ -2730,6 +2877,7 @@ test -L "$STAGE/videoencoders/HEVCH9.videoencoder"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_store.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bio.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_ne.dylib"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_avc.dylib"
 "$CODESIGN" -v "$STAGE/bin/redwood_bio_ctl"
 "$CODESIGN" -v "$STAGE/bin/redwood_anisetted"
 "$CODESIGN" -v "$STAGE/bin/redwood_nacd"
@@ -2769,7 +2917,7 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.apple.passd.plist" "$STAGE/LaunchDaemons/com.redwood.hotd.plist" "$STAGE/LaunchDaemons/com.redwood.nacd.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.apple.passd.plist" "$STAGE/LaunchDaemons/com.redwood.hotd.plist" "$STAGE/LaunchDaemons/com.redwood.nacd.plist" "$STAGE/LaunchDaemons/com.apple.CallHistorySyncHelper.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
@@ -2822,6 +2970,8 @@ assert v53["Daemon"]["Override"]["com.apple.sharingd"]["ActiveSoftMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"] == 64
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["ActiveSoftMemoryLimit"] == 48
 assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["InactiveHardMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.apple.CallHistorySyncHelper"]["ActiveSoftMemoryLimit"] == 48
+assert v53["Daemon"]["Override"]["com.apple.CallHistorySyncHelper"]["InactiveHardMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.identityservicesd"]["ActiveSoftMemoryLimit"] == 96
 assert v53["Daemon"]["Override"]["com.apple.identityservicesd"]["InactiveHardMemoryLimit"] == 72
 assert v53["Daemon"]["Override"]["com.apple.imagent"]["ActiveSoftMemoryLimit"] == 80
@@ -2830,6 +2980,9 @@ assert v53["Daemon"]["Override"]["com.apple.imcore.imtransferagent"]["ActiveSoft
 assert v53["Daemon"]["Override"]["com.apple.imcore.imtransferagent"]["InactiveHardMemoryLimit"] == 48
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"] == 64
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"] == 48
+assert v53["Extension"]["Override"]["com.apple.keyboard-service"]["ActiveHardMemoryLimit"] == 512
+assert v53["Extension"]["Override"]["com.apple.keyboard-service"]["InactiveHardMemoryLimit"] == 384
+assert v53["Extension"]["Override"]["com.apple.keyboard-service"]["ThreadLimit"] == 64
 assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 96
 for xname in (
     "com.apple.DocumentManagerCore.Downloads",
@@ -2866,7 +3019,12 @@ assert hotd_pl["ProcessType"] == "Interactive"
 assert hotd_pl["LegacyTimers"] is True
 assert hotd_pl["ExitTimeOut"] == 3
 assert hotd_pl["KeepAlive"] is True and hotd_pl["RunAtLoad"] is True and hotd_pl["EnablePressuredExit"] is False
-print("  POST-OVERLAY ALL t155-full-platform v29 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd/corespotlightservice/passd/hotd-Interactive + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
+ch_pl = plistlib.loads(Path(sys.argv[12]).read_bytes())
+assert ch_pl["Label"] == "com.apple.CallHistorySyncHelper"
+assert ch_pl["RunAtLoad"] is False and ch_pl["KeepAlive"] is False and ch_pl["EnablePressuredExit"] is True and ch_pl["EnableTransactions"] is True
+assert "LaunchEvents" not in ch_pl and "PublishesEvents" not in ch_pl and "Disabled" not in ch_pl
+assert set(ch_pl["MachServices"].keys()) == {{"com.apple.CallHistorySyncHelper"}}
+print("  POST-OVERLAY ALL t155-full-platform v29 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd/corespotlightservice/passd/CallHistorySyncHelper/hotd-Interactive + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
 PYCHK
 
 echo "=== [4/7] Packing root-t155-fp.apfs + apfsck -cw + isolated apfs-tool census (Wave-2 0-udiv apfs_lib.c) ==="
@@ -3076,6 +3234,7 @@ meta = {{
     "poster_dylib_bytes": (stage / "lib/libredwood26_poster.dylib").stat().st_size,
     "corespotlightservice_staged": (stage / "LaunchDaemons/com.apple.corespotlightservice.plist").is_file(),
     "passd_staged": (stage / "LaunchDaemons/com.apple.passd.plist").is_file(),
+    "callhistorysynchelper_staged": (stage / "LaunchDaemons/com.apple.CallHistorySyncHelper.plist").is_file(),
     "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
     "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
     "store_dylib_sha": sha(stage / "lib/libredwood26_store.dylib"),
@@ -3092,6 +3251,10 @@ meta = {{
     "fpdec_bytes": (stage / "bin/redwood_fpdec").stat().st_size,
     "ne_dylib_sha": sha(stage / "lib/libredwood26_ne.dylib"),
     "ne_dylib_bytes": (stage / "lib/libredwood26_ne.dylib").stat().st_size,
+    "avc_dylib_sha": sha(stage / "lib/libredwood26_avc.dylib"),
+    "avc_dylib_bytes": (stage / "lib/libredwood26_avc.dylib").stat().st_size,
+    "aid8021_weights_count": len(list((stage / "tunings/AID8021/AU/weights").glob("*.weight.bin"))),
+    "aid8021_weights_bytes": sum(p.stat().st_size for p in (stage / "tunings/AID8021/AU/weights").glob("*.weight.bin")),
     "isp_ov02f10_sha": sha(stage / "fw/camera-ov02f10.isp") if (stage / "fw/camera-ov02f10.isp").is_file() else "",
     "isp_ov50e40_sha": sha(stage / "fw/camera-ov50e40.isp") if (stage / "fw/camera-ov50e40.isp").is_file() else "",
     "isp_ov50d40_sha": sha(stage / "fw/camera-ov50d40.isp") if (stage / "fw/camera-ov50d40.isp").is_file() else "",
@@ -3394,6 +3557,10 @@ def main(argv: list[str] | None = None) -> int:
         "fpdec_bytes": rmeta.get("fpdec_bytes", 0),
         "ne_dylib_sha": rmeta.get("ne_dylib_sha", ""),
         "ne_dylib_bytes": rmeta.get("ne_dylib_bytes", 0),
+        "avc_dylib_sha": rmeta.get("avc_dylib_sha", ""),
+        "avc_dylib_bytes": rmeta.get("avc_dylib_bytes", 0),
+        "aid8021_weights_count": rmeta.get("aid8021_weights_count", 0),
+        "aid8021_weights_bytes": rmeta.get("aid8021_weights_bytes", 0),
         "isp_ov02f10_sha": rmeta.get("isp_ov02f10_sha", ""),
         "isp_ov50e40_sha": rmeta.get("isp_ov50e40_sha", ""),
         "isp_ov50d40_sha": rmeta.get("isp_ov50d40_sha", ""),

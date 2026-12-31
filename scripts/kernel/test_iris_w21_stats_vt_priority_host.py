@@ -1219,6 +1219,10 @@ static void test_registration_priority(void) {
 	assert(CFDictionaryGetValue(g_reg_hevc, CFSTR("kVTVideoEncoder_SupportsMultiPass")) == kCFBooleanFalse);
 	assert(CFDictionaryGetValue(g_reg_hevc, CFSTR("kVTVideoEncoderList_SupportsMultiPass")) == kCFBooleanFalse);
 	assert(CFDictionaryGetValue(g_reg_hevc, CFSTR("kVTVideoEncoder_SupportsTiledCompression")) == kCFBooleanFalse);
+	assert(CFEqual(CFDictionaryGetValue(g_reg_hevc, CFSTR("kVTVideoEncoderList_EncoderID")),
+	    CFSTR("com.apple.videotoolbox.videoencoder.hevc")));
+	assert(CFEqual(CFDictionaryGetValue(g_reg_hevc, CFSTR("CMClassImplementationID")),
+	    CFSTR("com.apple.videotoolbox.videoencoder.hevc")));
 	assert(CFEqual(CFDictionaryGetValue(g_reg_hevc, CFSTR("kVTVideoEncoderList_CodecName")), CFSTR("HEVC")));
 	assert(CFEqual(CFDictionaryGetValue(g_reg_hevc, CFSTR("kVTVideoEncoderList_DisplayName")),
 	    CFSTR("HEVC (Qualcomm Iris VPU 3.5)")));
@@ -1229,6 +1233,10 @@ static void test_registration_priority(void) {
 	assert(dict_i32(g_reg_avc, "kVTVideoEncoder_Rating") == 500);
 	assert(dict_i32(g_reg_avc, "kVTVideoEncoderList_PerformanceRating") == 500);
 	assert(dict_i32(g_reg_avc, "kVTVideoEncoderList_InstanceLimit") == 4);
+	assert(CFEqual(CFDictionaryGetValue(g_reg_avc, CFSTR("kVTVideoEncoderList_EncoderID")),
+	    CFSTR("com.apple.videotoolbox.videoencoder.h264")));
+	assert(CFEqual(CFDictionaryGetValue(g_reg_avc, CFSTR("CMClassImplementationID")),
+	    CFSTR("com.apple.videotoolbox.videoencoder.h264")));
 	assert(CFEqual(CFDictionaryGetValue(g_reg_avc, CFSTR("kVTVideoEncoderList_CodecName")), CFSTR("H.264")));
 	CFArrayRef aprofs = (CFArrayRef)CFDictionaryGetValue(g_reg_avc, CFSTR("kVTVideoEncoderInfo_SupportedProfileArray"));
 	assert(aprofs != NULL && CFArrayGetCount(aprofs) == 3);
@@ -1271,7 +1279,47 @@ static void test_spec_filtering_and_ebusy(void) {
 	/* 4. 12.2MP still -> reject */
 	assert(iris_vt_enc_start_session(obj, fake_sess, d12mp, NULL) == kVTCouldNotFindVideoEncoderErr);
 
-	/* 5. Explicit Iris EncoderID + RequireHardware=true -> accept */
+	/* 5a. Canonical Apple AVE HEVC EncoderID (VCP / FaceTime) -> accept; cross-codec H.264 -> reject */
+	{
+		const void *k[1] = { CFSTR("EncoderID") };
+		const void *v[1] = { CFSTR("com.apple.videotoolbox.videoencoder.h264") };
+		CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, k, v, 1, NULL, NULL);
+		assert(iris_vt_enc_start_session(obj, fake_sess, d1080, spec) == kVTCouldNotFindVideoEncoderErr);
+		CFRelease(spec);
+	}
+	{
+		const void *k[2] = { CFSTR("EncoderID"), CFSTR("RequireHardwareAcceleratedVideoEncoder") };
+		const void *v[2] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc"), kCFBooleanTrue };
+		CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, k, v, 2, NULL, NULL);
+		assert(iris_vt_enc_start_session(obj, fake_sess, d1080, spec) == noErr);
+		CFRelease(spec);
+		CFTypeRef id_out = NULL;
+		assert(iris_vt_enc_copy_property(obj, CFSTR("EncoderID"), kCFAllocatorDefault, &id_out) == noErr);
+		assert(id_out != NULL && CFEqual(id_out, CFSTR("com.apple.videotoolbox.videoencoder.hevc")));
+		CFRelease(id_out);
+	}
+	/* 5b. Canonical Apple AVE H.264 EncoderID (VCP / FaceTime) -> accept on avc1, reject hevc */
+	{
+		CFTypeRef avc_obj = NULL;
+		assert(iris_encoder_create_instance(kCMVideoCodecType_H264, kCFAllocatorDefault, &avc_obj) == noErr);
+		const void *k[1] = { CFSTR("EncoderID") };
+		const void *v_bad[1] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc") };
+		CFDictionaryRef s_bad = CFDictionaryCreate(kCFAllocatorDefault, k, v_bad, 1, NULL, NULL);
+		assert(iris_vt_enc_start_session(avc_obj, fake_sess, d1080, s_bad) == kVTCouldNotFindVideoEncoderErr);
+		CFRelease(s_bad);
+		const void *v_ok[1] = { CFSTR("com.apple.videotoolbox.videoencoder.h264") };
+		CFDictionaryRef s_ok = CFDictionaryCreate(kCFAllocatorDefault, k, v_ok, 1, NULL, NULL);
+		assert(iris_vt_enc_start_session(avc_obj, fake_sess, d1080, s_ok) == noErr);
+		CFRelease(s_ok);
+		CFTypeRef id_out = NULL;
+		assert(iris_vt_enc_copy_property(avc_obj, CFSTR("EncoderID"), kCFAllocatorDefault, &id_out) == noErr);
+		assert(id_out != NULL && CFEqual(id_out, CFSTR("com.apple.videotoolbox.videoencoder.h264")));
+		CFRelease(id_out);
+		iris_vt_enc_invalidate(avc_obj);
+		iris_vt_enc_finalize(avc_obj);
+		CFRelease(avc_obj);
+	}
+	/* 5c. Legacy Redwood EncoderID + RequireHardware=true -> still accepted */
 	{
 		const void *k[2] = { CFSTR("EncoderID"), CFSTR("RequireHardwareAcceleratedVideoEncoder") };
 		const void *v[2] = { CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"), kCFBooleanTrue };

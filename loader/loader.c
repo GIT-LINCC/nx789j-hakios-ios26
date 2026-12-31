@@ -7545,6 +7545,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_begin(&w, "product");
 	dt_identity(&w, identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data);
 	/*
+	 * and its audio acoustic-id (iPhone 17 Pro / V53AP = 8021, matching
+	 * /Library/Audio/Tunings/AID8021/VPVX): MobileGestalt's AcousticID reads
+	 * IODeviceTree:/product/audio property "acoustic-id" as a 32-bit integer.
+	 * Without this node, VoiceProcessor.framework skips AID8021/VPVX and falls
+	 * back to legacy VoiceProcessorV2 (gen-evil-vile-foul-dlnk, REF BitMap 0),
+	 * disabling AEC and causing FaceTime howling/echo. No compatible property,
+	 * so no IOKit driver matches this node.
+	 */
+	dt_begin(&w, "audio");
+	dt_prop_u32(&w, "acoustic-id", 8021u);
+	dt_end(&w);
+	/*
 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes iOS play
 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in
 	 * hands them to the kernel's motor driver); without it iOS looks for an IOKit vibration motor

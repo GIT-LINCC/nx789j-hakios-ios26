@@ -361,7 +361,16 @@ _Static_assert(sizeof(devices) / sizeof(devices[0]) <= 8, "devices[] exceeds str
  *     matching 20 ms VOICE_MRING_KEEP + 10 ms capture) = 4800 frames (100 ms, fits VPIO AEC ~200 ms).
  */
 #define TIMESTAMP_PERIOD        1920
-#define LATENCY_SPK_DEV_NORMAL  3840u   /* 80 ms (4 * 20 ms IN_FLIGHT) */
+/*
+ * Wave-92 VPVX Mic_Ref_Sync_Node silicon-bracketed causal sweet spot:
+ * CoreAudio VPVX computes Mic_Ref_Sync_Node time_delta = LATENCY_SPK_DEV_NORMAL - 576 BEFORE
+ * StartIO() (while voice_mode==NORMAL) and matches Ref/Mic by mSampleTime (which already reflects
+ * 2*SafetyOffset = 20 ms HAL separation -> effective mSampleTime_mic - mSampleTime_ref ~= 55..65 ms).
+ * Silicon A/B proved 2400u (time_delta=38 ms) is strictly causal (50.5 dB speech / 53 dB click ERLE)
+ * whereas 4560u (time_delta=83 ms) became non-causal (-0.5 dB click leak). 2640u (55 ms) yields
+ * time_delta = 2064 (43.0 ms) -> +12..+22 ms causal lead right inside Mic1LECV5's 40 ms fast window.
+ */
+#define LATENCY_SPK_DEV_NORMAL  2640u   /* 55 ms -> VPVX time_delta=2064 (43 ms) causal sweet spot */
 #define LATENCY_SPK_STR_NORMAL  960u    /* 20 ms prefill/DAC */
 #define LATENCY_SPK_DEV_VOICE   1440u   /* 30 ms (2 * 20 ms voice IN_FLIGHT steady) */
 #define LATENCY_SPK_STR_VOICE   1920u   /* 40 ms voice prefill -> 70 ms total output (zero-underrun) */
@@ -2093,6 +2102,11 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		}
 		if (d->object == OBJECT_CODEC) {
 			/*
+			 * Wave-90: sync voice_mode BEFORE opening /dev/redwood-mic so kernel mic_swr_up()
+			 * boots directly into voice-calibrated WCD9395/TXM gain when Speaker/Receiver is active.
+			 */
+			mode_changed = sync_voice_mode_locked(true);
+			/*
 			 * Wave-16: push target mic_config (e.g. 2ch stereo 'ster') via /dev/redwood-audio
 			 * BEFORE opening /dev/redwood-mic so kernel mic_ios_thread brings up WCD9395
 			 * directly in the target channel count without a 1ch -> teardown -> 2ch double bring-up.
@@ -2102,8 +2116,9 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 			if (!pre_pushed) {
 				(void)mic_config_to_kernel_locked();
 			}
+		} else {
+			mode_changed = sync_voice_mode_locked(true);
 		}
-		mode_changed = sync_voice_mode_locked(true);
 	}
 	pthread_mutex_unlock(&lock);
 	if (mode_changed) {

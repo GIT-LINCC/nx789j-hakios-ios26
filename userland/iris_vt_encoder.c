@@ -73,6 +73,17 @@
 #define IRIS_VT_ENC_MAX_PLANE_STRIDE    65536u
 #define IRIS_VT_ENC_PS_MAX              8u
 #define IRIS_VT_ENC_PS_BUF_CAP          4096u
+/*
+ * Canonical Apple AVE hardware encoder IDs (matching 23G90 H264H9.videoencoder &
+ * H9.videoencoder, which fail AVE_UC_Verify() == -1005 on NX789J and never register).
+ * VideoProcessing.framework (VCP / FaceTime avconferenced) explicitly pins
+ * kVTVideoEncoderSpecification_EncoderID to these exact strings; keep legacy
+ * Redwood IDs accepted in iris_enc_spec_allows_hw() for backward compatibility.
+ */
+#define IRIS_VT_ENC_ID_H264_CANONICAL   CFSTR("com.apple.videotoolbox.videoencoder.h264")
+#define IRIS_VT_ENC_ID_HEVC_CANONICAL   CFSTR("com.apple.videotoolbox.videoencoder.hevc")
+#define IRIS_VT_ENC_ID_H264_LEGACY      CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc")
+#define IRIS_VT_ENC_ID_HEVC_LEGACY      CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc")
 #ifdef IRIS_VT_HOST_TEST
 #define IRIS_ENC_PB_ALIGN_KEY           CFSTR("BytesPerRowAlignment")
 #else
@@ -1800,8 +1811,7 @@ iris_vt_enc_copy_property(CFTypeRef obj, CFStringRef key, CFAllocatorRef allocat
 	}
 	if (CFEqual(key, CFSTR("EncoderID"))) {
 		*(CFTypeRef *)out_val = CFRetain(enc->iris_codec == IRIS_CODEC_HEVC ?
-		    CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc") :
-		    CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
+		    IRIS_VT_ENC_ID_HEVC_CANONICAL : IRIS_VT_ENC_ID_H264_CANONICAL);
 		return noErr;
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
@@ -1972,10 +1982,11 @@ iris_enc_spec_allows_hw(CFDictionaryRef spec, uint32_t iris_codec)
 
 	CFTypeRef req_id = CFDictionaryGetValue(spec, k_encoder_id);
 	if (req_id != NULL && CFGetTypeID(req_id) == CFStringGetTypeID()) {
-		CFStringRef self_id = (iris_codec == IRIS_CODEC_HEVC) ?
-		    CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc") :
-		    CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc");
-		if (!CFEqual(req_id, self_id)) {
+		CFStringRef canon_id = (iris_codec == IRIS_CODEC_HEVC) ?
+		    IRIS_VT_ENC_ID_HEVC_CANONICAL : IRIS_VT_ENC_ID_H264_CANONICAL;
+		CFStringRef legacy_id = (iris_codec == IRIS_CODEC_HEVC) ?
+		    IRIS_VT_ENC_ID_HEVC_LEGACY : IRIS_VT_ENC_ID_H264_LEGACY;
+		if (!CFEqual(req_id, canon_id) && !CFEqual(req_id, legacy_id)) {
 			return false;
 		}
 	}
@@ -2785,9 +2796,9 @@ iris_register_encoders_once(void)
 		CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 24,
 		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		if (d != NULL) {
-			if (k_id && *k_id) CFDictionarySetValue(d, *k_id, CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"));
+			if (k_id && *k_id) CFDictionarySetValue(d, *k_id, IRIS_VT_ENC_ID_HEVC_CANONICAL);
 			CFDictionarySetValue(d, CFSTR("CMClassImplementationID"),
-			    CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"));
+			    IRIS_VT_ENC_ID_HEVC_CANONICAL);
 			if (k_name && *k_name) CFDictionarySetValue(d, *k_name, CFSTR("HEVC (Qualcomm Iris VPU 3.5)"));
 			if (k_disp && *k_disp) CFDictionarySetValue(d, *k_disp, CFSTR("HEVC (Qualcomm Iris VPU 3.5)"));
 			if (k_cname && *k_cname) CFDictionarySetValue(d, *k_cname, CFSTR("HEVC"));
@@ -2815,9 +2826,9 @@ iris_register_encoders_once(void)
 		CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 24,
 		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		if (d != NULL) {
-			if (k_id && *k_id) CFDictionarySetValue(d, *k_id, CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
+			if (k_id && *k_id) CFDictionarySetValue(d, *k_id, IRIS_VT_ENC_ID_H264_CANONICAL);
 			CFDictionarySetValue(d, CFSTR("CMClassImplementationID"),
-			    CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
+			    IRIS_VT_ENC_ID_H264_CANONICAL);
 			if (k_name && *k_name) CFDictionarySetValue(d, *k_name, CFSTR("H.264 (Qualcomm Iris VPU 3.5)"));
 			if (k_disp && *k_disp) CFDictionarySetValue(d, *k_disp, CFSTR("H.264 (Qualcomm Iris VPU 3.5)"));
 			if (k_cname && *k_cname) CFDictionarySetValue(d, *k_cname, CFSTR("H.264"));

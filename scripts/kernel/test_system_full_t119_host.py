@@ -322,6 +322,8 @@ def gate5_builder_and_flasher_unit_tests() -> None:
     assert bmod.classify_blacklist("usr/share/tokenizer/ja/sys.dic") == "cat2_foreign_tokenizer"
     assert bmod.classify_blacklist("System/Library/PrivateFrameworks/Foo.framework/model.hwx") == "cat3_ane_ml_hwx"
     assert bmod.classify_blacklist("System/Library/ImagingNetworks/foo.bin") == "cat3_ane_ml_hwx"
+    assert bmod.classify_blacklist("Library/Audio/Tunings/AID8021/AU/weights/sc-vires-nnet.weight.bin") is None
+    assert bmod.classify_blacklist("Library/Audio/Tunings/AID8021/AU/weights/sc-vires-nnet-large.weight.bin") is None
     assert bmod.classify_blacklist("usr/standalone/firmware/sep.im4p") == "cat4_apple_firmware"
     assert bmod.classify_blacklist("usr/standalone/update/bb.bbfw") == "cat4_apple_firmware"
     assert bmod.classify_blacklist("usr/libexec/locationd") is None

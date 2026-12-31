@@ -777,10 +777,10 @@ def gate4_xpc_sink_wave34_audit() -> None:
     w30 = pack_mod.XPC_SINK_WAVE30_IMMEDIATE_SERVICES
     w34 = pack_mod.XPC_SINK_WAVE34_IMMEDIATE_SERVICES
     all_svcs = pack_mod.XPC_SINK_ALL_IMMEDIATE_SERVICES
-    assert len(w30) == len(set(w30)) == 42
+    assert len(w30) == len(set(w30)) == 41
     assert len(w34) == len(set(w34)) == 28
     assert not (set(w30) & set(w34)), f"Duplicate between W30 and W34: {set(w30) & set(w34)}"
-    assert len(all_svcs) == len(set(all_svcs)) == 70
+    assert len(all_svcs) == len(set(all_svcs)) == 69
     assert pack_mod.XPC_SINK_WAVE34_MAX_SERVICES == srp_mod.PANDORA_SINK_MAX_SERVICES == 128
 
     base_sink = plistlib.loads((REPO / "userland/com.redwood.xpc-sink.plist").read_bytes())
@@ -789,10 +789,10 @@ def gate4_xpc_sink_wave34_audit() -> None:
     out1, rep1 = pack_mod.patch_xpc_sink_wave34_plist(raw_base)
     assert rep1["changed"] is True
     assert rep1["mach_services_orig"] == 13
-    assert rep1["mach_services_total"] == 83 <= 128
+    assert rep1["mach_services_total"] == 82 <= 128
     assert rep1["immediate_orig"] == 6
-    assert rep1["immediate_total"] == 76
-    assert len(rep1["added_mach_services"]) == 70
+    assert rep1["immediate_total"] == 75
+    assert len(rep1["added_mach_services"]) == 69
     assert rep1["skipped_active_collisions"] == []
 
     # Idempotency
@@ -825,6 +825,7 @@ def gate4_xpc_sink_wave34_audit() -> None:
         "com.apple.private.alloy.status.keysharing-idswake",
         "com.apple.commcenter.coretelephony.xpc",
         "com.apple.StatusKit.local",
+        "com.apple.CallHistorySyncHelper",
     ):
         assert bad not in imm1
         if bad not in pack_mod.XPC_SINK_STATUSKIT_HELD_ONLY:
@@ -842,7 +843,7 @@ def gate4_xpc_sink_wave34_audit() -> None:
         active_mach_services={"com.apple.remindd", "com.apple.Maps.MapsSync.store"},
     )
     assert rep_skip["skipped_active_collisions"] == ["com.apple.Maps.MapsSync.store", "com.apple.remindd"]
-    assert rep_skip["mach_services_total"] == 81
+    assert rep_skip["mach_services_total"] == 80
 
     # Overflow >128 rejected by BOTH pack_t155_full_platform and sysopt_rootfs_patch
     overflow_caught = False
@@ -953,7 +954,7 @@ def gate4_xpc_sink_wave34_audit() -> None:
     assert eliminated == 51, f"Expected 51 exact matches (52 w/ truncated ScreenTimeAgent), got {eliminated}"
     pct = 100.0 * eliminated / total_w33
     assert pct >= 40.0, f"Reduction {pct:.1f}% < 40%"
-    print(f"  [4/6] Wave 34 xpc-sink 13->83/128 (76 imm, 4 StatusKit held, 0 live collisions, w33 {total_w33}->{total_w33 - eliminated} -{pct:.1f}%) PASS")
+    print(f"  [4/6] Wave 34 xpc-sink 13->82/128 (75 imm, 4 StatusKit held, 0 live collisions, w33 {total_w33}->{total_w33 - eliminated} -{pct:.1f}%) PASS")
 
 
 def gate5_embedded_pyxpc_e2e() -> None:
@@ -988,10 +989,10 @@ def gate5_embedded_pyxpc_e2e() -> None:
             ],
             capture_output=True, text=True, check=True,
         )
-        assert "total=82/128" in proc.stdout and "skipped_active=1" in proc.stdout, proc.stdout
+        assert "total=81/128" in proc.stdout and "skipped_active=1" in proc.stdout, proc.stdout
         aud = srp_mod.audit_launch_daemons_dir(ld)
         assert aud["mach_collisions"] == {} and aud["respawn_risks"] == []
-    print("  [5/6] Embedded PYXPC E2E (82/128 w/ active-collision skip + srp audit 0 risks) PASS")
+    print("  [5/6] Embedded PYXPC E2E (81/128 w/ active-collision skip + srp audit 0 risks) PASS")
 
 
 def gate6_runner_discovery() -> None:

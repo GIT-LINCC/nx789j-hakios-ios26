@@ -639,6 +639,11 @@ extern uint32_t hakios_dada_aec_erle_x10(const struct hakios_dada_aec_state *st)
 extern void hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint32_t frames);
 extern uint32_t hakios_dada_ref_ring_adjust(uint64_t written, uint64_t *cursor, uint32_t want);
 extern uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route, uint32_t vmode, uint32_t ios_extra);
+extern void hakios_dada_mic_gains_for_mode(uint32_t vmode, uint32_t boot_gain, int32_t boot_vol,
+    uint32_t voice_att_db, uint32_t *wcd_gain_out, int32_t *txm_vol_out);
+extern bool hakios_dada_voice_dl_should_run(uint32_t vmode, uint32_t vdl_enable,
+    uint32_t vdl_spk_enable, uint32_t dsp_preset);
+extern void hakios_dada_speakerphone_bottom_mono(int16_t *pcm, uint32_t frames);
 extern uint32_t hakios_dada_amp_watcher_sleep_ms_ex(bool amps_on, uint32_t vmode,
     bool route_pending, uint32_t depop_wait_ticks, bool local_amp_allowed, bool panel_off);
 extern bool hakios_dada_feeder_can_park_ex(bool idle_en, bool panel_off, bool amps_on,
@@ -1177,6 +1182,52 @@ main(void)
 		assert(vdl.last_vmode == 1u && vdl.stats.clipped_samples == 0u);
 		printf("  [PASS] VoLTE DL safety ceiling (RCV<=%u, SPK<=%u, clip=0) & HW below budget verified\n",
 		    REDWOOD_VOICE_DL_CEILING_RCV, REDWOOD_VOICE_DL_CEILING_SPK);
+
+		/* Wave-90 FaceTime/VPIO voice mic gain calibration (-33 dB split analog+digital) & linear SPK DL gate */
+		{
+			uint32_t wg = 0u;
+			int32_t tv = 0;
+
+			/* NORMAL mode: 0 regression for Camera / Voice Memos (exact 14, +22 dB) */
+			hakios_dada_mic_gains_for_mode(0u, 14u, 22, 33u, &wg, &tv);
+			assert(wg == 14u && tv == 22);
+			/* VOICE_SPEAKER & VOICE_EARPIECE default -33 dB: 10 analog steps (-15 dB -> 4) + -18 dB digital (+4 dB) */
+			hakios_dada_mic_gains_for_mode(1u, 14u, 22, 33u, &wg, &tv);
+			assert(wg == 4u && tv == 4);
+			hakios_dada_mic_gains_for_mode(2u, 14u, 22, 33u, &wg, &tv);
+			assert(wg == 4u && tv == 4);
+			/* -30 dB override: 10 analog steps (-15 dB -> 4) + -15 dB digital (+7 dB) */
+			hakios_dada_mic_gains_for_mode(1u, 14u, 22, 30u, &wg, &tv);
+			assert(wg == 4u && tv == 7);
+			/* 0 dB override preserves boot gain/vol */
+			hakios_dada_mic_gains_for_mode(1u, 14u, 22, 0u, &wg, &tv);
+			assert(wg == 14u && tv == 22);
+			/* Low analog boot_gain clamps safely to even steps and pushes remainder to signed TXM vol */
+			hakios_dada_mic_gains_for_mode(1u, 3u, 10, 33u, &wg, &tv);
+			assert(wg == 1u && tv == -20);
+			/* Extreme clamp bounds */
+			hakios_dada_mic_gains_for_mode(1u, 99u, 99, 99u, &wg, &tv);
+			assert(wg == 10u && tv == 7);
+
+			/* Linear speakerphone downlink: default voice_dl_spk=0 bypasses SPK nonlinear DRC, keeps EARPIECE ON */
+			assert(!hakios_dada_voice_dl_should_run(1u, 1u, 0u, REDWOOD_DSP_PRESET_VOICE));
+			assert(hakios_dada_voice_dl_should_run(1u, 1u, 1u, REDWOOD_DSP_PRESET_VOICE));
+			assert(hakios_dada_voice_dl_should_run(2u, 1u, 0u, REDWOOD_DSP_PRESET_VOICE));
+			assert(!hakios_dada_voice_dl_should_run(2u, 0u, 1u, REDWOOD_DSP_PRESET_VOICE));
+			assert(!hakios_dada_voice_dl_should_run(2u, 1u, 1u, REDWOOD_DSP_PRESET_BYPASS));
+			assert(!hakios_dada_voice_dl_should_run(0u, 1u, 1u, REDWOOD_DSP_PRESET_VOICE));
+
+			/* Wave-92 opposite-end speakerphone bottom-only mono routing (mutes top 0x34 L, drives bottom 0x35 R) */
+			int16_t sp_pcm[4 * 2] = { 12000, 12000, 20000, 0, -32768, -32768, 32767, 32767 };
+			hakios_dada_speakerphone_bottom_mono(NULL, 4u);
+			hakios_dada_speakerphone_bottom_mono(sp_pcm, 0u);
+			hakios_dada_speakerphone_bottom_mono(sp_pcm, 4u);
+			assert(sp_pcm[0] == 0 && sp_pcm[1] == 12000);
+			assert(sp_pcm[2] == 0 && sp_pcm[3] == 10000);
+			assert(sp_pcm[4] == 0 && sp_pcm[5] == -32768);
+			assert(sp_pcm[6] == 0 && sp_pcm[7] == 32767);
+			printf("  [PASS] Wave-90/92 VPIO voice mic gain (-33dB), linear SPK DL & bottom-only mono (-18.5dB echo) verified\n");
+		}
 
 		/* Wave-7 C->Py real telemetry formatter E2E snapshot (converged AEC + zero-clip DSP/voice_dl) */
 		struct hakios_dada_adv_snapshot adv_snap;
@@ -3453,6 +3504,13 @@ def check_static_invariants() -> None:
     # Wave-19 speaker quiet log helpers, lockstep dual-amp stop, VoLTE DSP-key crossfade & amp-ready zero-pop
     assert "speaker_monitor_row_log_enabled(" in spk
     assert "speaker_lifecycle_log_enabled(" in spk
+
+    # Wave-90/92 VPIO voice mic gain calibration, linear speakerphone downlink & bottom-only mono isolation invariants
+    assert "hakios_dada_mic_gains_for_mode(" in dau
+    assert "hakios_dada_voice_dl_should_run(" in dau
+    assert "hakios_dada_speakerphone_bottom_mono(" in dau
+    assert "mic_sync_hw_gain_if_needed(" in dau
+    assert "nx789j_mic_voice_att_db" in dau and "nx789j_voice_dl_spk" in dau and "nx789j_voice_spk_mono_bot" in dau
     assert "speaker_monitor_log_enabled(" in spk
     assert "show_pins_compact(" in spk
     assert "hakios_dada_depop_local_ready_ex(" in dau

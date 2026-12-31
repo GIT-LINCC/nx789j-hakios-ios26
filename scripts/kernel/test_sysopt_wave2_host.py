@@ -498,7 +498,7 @@ def test_rootfs_patch_python() -> None:
     assert v53_p["Daemon"]["Override"]["com.apple.iconservices.iconservicesagent"] == {"ActiveSoftMemoryLimit": 32, "InactiveHardMemoryLimit": 24}
     assert v53_p["Daemon"]["Override"]["com.apple.promotedcontentd"] == {"ActiveSoftMemoryLimit": 24, "InactiveHardMemoryLimit": 16}
     assert v53_p["Extension"]["Override"]["com.apple.widgetkit-extension"] == {"ActiveHardMemoryLimit": 160, "InactiveHardMemoryLimit": 128}
-    assert v53_p["Extension"]["Override"]["com.apple.keyboard-service"] == {"ActiveHardMemoryLimit": 256, "InactiveHardMemoryLimit": 192}
+    assert v53_p["Extension"]["Override"]["com.apple.keyboard-service"] == {"ActiveHardMemoryLimit": 512, "InactiveHardMemoryLimit": 384, "ThreadLimit": 64}
     assert v53_p["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
     assert v53_p["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
     assert v53_p["Daemon"]["Override"]["com.apple.audiomxd"]["InactiveHardMemoryLimit"] == 160

@@ -434,7 +434,7 @@ def gate4_jetsam_v53_anti_respring() -> None:
 
     ex = v4["Extension"]["Override"]
     assert ex["com.apple.widgetkit-extension"] == {"ActiveHardMemoryLimit": 160, "InactiveHardMemoryLimit": 128}
-    assert ex["com.apple.keyboard-service"] == {"ActiveHardMemoryLimit": 256, "InactiveHardMemoryLimit": 192}
+    assert ex["com.apple.keyboard-service"] == {"ActiveHardMemoryLimit": 512, "InactiveHardMemoryLimit": 384, "ThreadLimit": 64}
 
     # Idempotency
     out2, rep2 = srp.patch_jetsam_v53_plist(out)

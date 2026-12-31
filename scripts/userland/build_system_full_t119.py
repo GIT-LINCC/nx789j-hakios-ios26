@@ -201,7 +201,6 @@ FULL_MUST_ABSENT: Tuple[str, ...] = (
     "/System/Library/Audio/Plug-Ins/HAL/NetworkUplinkClock.driver",
     "/System/Library/Audio/Plug-Ins/HAL/OctaviaHalogen.driver",
     "/System/Library/Audio/Plug-Ins/HAL/usbaudiodxpc.driver",
-    "/Library/Audio/Tunings/AID8021/AU/weights/sc-vires-nnet-large.weight.bin",
     "/System/Library/ImagingNetworks",
     "/usr/standalone/firmware",
     "/usr/standalone/update",
@@ -264,12 +263,17 @@ def classify_blacklist(path: str, preserve_paths: Optional[Set[str]] = None) -> 
         or pl.endswith(".weight.bin")
     )
     if is_ane_ml:
-        # Always drop AID8021 neural weights & .hwx & ImagingNetworks unconditionally
+        # Preserve CPU MIL2BNNS AID8021/AU/weights/*.weight.bin needed by VPVX Voice_Processor AEC/NS (0 ANE).
+        if (
+            pl.endswith(".weight.bin")
+            and path.startswith(("Library/Audio/Tunings/AID8021/AU/weights/", "System/Library/Audio/Tunings/AID8021/AU/weights/"))
+        ):
+            return None
+        # Always drop .hwx & ImagingNetworks unconditionally
         if (
             pl.endswith(".hwx")
             or path == "System/Library/ImagingNetworks"
             or path.startswith("System/Library/ImagingNetworks/")
-            or path.startswith(("Library/Audio/Tunings/AID8021/", "System/Library/Audio/Tunings/AID8021/"))
         ):
             return "cat3_ane_ml_hwx"
         # Preserve tiny legacy baseline entries in system-zh.manifest for strict superset invariant

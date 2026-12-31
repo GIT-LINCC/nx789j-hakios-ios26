@@ -629,6 +629,11 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 24,
         "InactiveHardMemoryLimit": 16,
     },
+    # Wave-93: protect CallHistorySyncHelper (stock 16/12 MiB) during CoreData/SQLite DB init & FaceTime/Phone Recents writes
+    "com.apple.CallHistorySyncHelper": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
 }
 
 JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
@@ -642,10 +647,12 @@ JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveHardMemoryLimit": 160,
         "InactiveHardMemoryLimit": 128,
     },
-    # Wave-61: eliminate third-party Chinese neural IME (e.g. WeType wxkb_plugin) 177 MB hard-cap kills (6x/day)
+    # Wave-61 + Wave-94: eliminate third-party Chinese neural IME (e.g. WeType wxkb_plugin + TFLite)
+    # fatal ActiveHard 256 MiB kills (live peak ~264 MB during typing) & 32-thread watermark alerts on 8 GiB NX789J
     "com.apple.keyboard-service": {
-        "ActiveHardMemoryLimit": 256,
-        "InactiveHardMemoryLimit": 192,
+        "ActiveHardMemoryLimit": 512,
+        "InactiveHardMemoryLimit": 384,
+        "ThreadLimit": 64,
     },
 }
 
@@ -1884,6 +1891,9 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"], 48)
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.widgetkit-extension"]["ActiveHardMemoryLimit"], 128)
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.widgetkit-extension"]["InactiveHardMemoryLimit"], 96)
+        assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.keyboard-service"]["ActiveHardMemoryLimit"], 512)
+        assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.keyboard-service"]["InactiveHardMemoryLimit"], 384)
+        assert v4_ver["Extension"]["Override"]["com.apple.keyboard-service"]["ThreadLimit"] >= 64
     for xname in (
         "com.apple.DocumentManagerCore.Downloads",
         "com.apple.DocumentManagerCore.Rename",
@@ -2027,6 +2037,31 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                     "ThrottleInterval": d.get("ThrottleInterval", 10),
                     "mach_services": sorted(ms_dict.keys()),
                 })
+        elif label == "com.apple.CallHistorySyncHelper":
+            ms_dict = d.get("MachServices") if isinstance(d.get("MachServices"), dict) else {}
+            if (
+                d.get("RunAtLoad") is not False
+                or d.get("KeepAlive")
+                or d.get("PublishesEvents")
+                or d.get("LaunchEvents")
+                or d.get("BackgroundTasks")
+                or d.get("EnablePressuredExit") is not True
+                or d.get("EnableTransactions") is not True
+                or int(d.get("ThrottleInterval", 10)) < 30
+                or set(ms_dict.keys()) != {"com.apple.CallHistorySyncHelper"}
+            ):
+                respawn_risks.append({
+                    "label": label,
+                    "reason": "callhistorysynchelper_wakeup_or_resident_risk",
+                    "RunAtLoad": d.get("RunAtLoad"),
+                    "KeepAlive": d.get("KeepAlive"),
+                    "PublishesEvents": d.get("PublishesEvents"),
+                    "LaunchEvents": bool(d.get("LaunchEvents")),
+                    "EnablePressuredExit": d.get("EnablePressuredExit"),
+                    "EnableTransactions": d.get("EnableTransactions"),
+                    "ThrottleInterval": d.get("ThrottleInterval", 10),
+                    "mach_services": sorted(ms_dict.keys()),
+                })
         elif label == "com.apple.dasd":
             has_bg_pub = _publishes_event_stream(d.get("PublishesEvents"), DASD_REQUIRED_EVENT_STREAM)
             if d.get("ProcessType") == "Interactive" or d.get("KeepAlive") or not has_bg_pub:
@@ -2135,6 +2170,7 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                 "com.apple.searchd",
                 "com.apple.dasd",
                 "com.apple.followupd",
+                "com.apple.CallHistorySyncHelper",
             )
             or label.startswith("com.redwood.")
         )

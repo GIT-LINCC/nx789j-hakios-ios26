@@ -958,8 +958,8 @@ main(void)
 	assert(get_u32(drv, OBJ_SPEAKER, 'ssrc', 'outp') == 'spkr');
 	assert(get_u32(drv, OBJ_SPEAKER_SRC, 'scci', 'glob') == 'spkr');
 
-	/* Normal mode latency & safety offset (non-zero, accurate) */
-	assert(get_u32(drv, OBJ_SPEAKER, 'ltnc', 'outp') == 3840u);
+	/* Normal mode latency & safety offset (Wave-92 causal VPVX sweet spot: 2640 -> time_delta=2064=43ms) */
+	assert(get_u32(drv, OBJ_SPEAKER, 'ltnc', 'outp') == 2640u);
 	assert(get_u32(drv, OBJ_SPEAKER_OUT, 'ltnc', 'glob') == 960u);
 	assert(get_u32(drv, OBJ_SPEAKER, 'saft', 'outp') == 480u);
 	assert(get_u32(drv, OBJ_CODEC, 'ltnc', 'inpt') == 1920u);
@@ -1006,7 +1006,7 @@ main(void)
 	assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
 	assert(g_kernel_voice_mode == 0u);
 	assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
-	assert(get_u32(drv, OBJ_SPEAKER, 'ltnc', 'outp') == 3840u); /* restored normal latency */
+	assert(get_u32(drv, OBJ_SPEAKER, 'ltnc', 'outp') == 2640u); /* restored normal latency */
 
 	/* 5. Multithreaded stop_io() / start_io() / codec_read() + fd-reuse adversary stress test (2000 cycles) */
 	g_stress_drv = drv;

@@ -1689,6 +1689,115 @@ hakios_dada_dsp_nx_preset_w63(uint32_t preset, struct redwood_speaker_dsp_config
 	}
 }
 
+/*
+ * Wave-90 FaceTime/VPIO acoustic calibration (pure fixed-point, FP_ARITH=0):
+ *   1) iOS AID8021 VPVX (uplink_built_in_mic_hardware.dspg) applies ulpg = +30.0 dB BEFORE
+ *      Mic1LECV5 AEC. Normal apps (Camera / Voice Memos) bypass VPVX and need full kernel gain
+ *      (WCD9395 PGA 14 = +21.0 dB, TX Macro +22 dB -> +43.0 dB). During active voice calls
+ *      (VOICE_SPEAKER / VOICE_EARPIECE), attenuate WCD9395 analog PGA first (up to 10 steps =
+ *      -15.0 dB so high speakerphone SPL never clips the analog front-end/ADC) and the remainder
+ *      in LPASS TX Macro decimator (default total -33 dB -> WCD=4 [+6 dB], TXM=+4 dB), keeping
+ *      voice_mode == NORMAL 100% unchanged.
+ *   2) CoreAudio VPVX taps speaker reference via internal pstp BEFORE /dev/redwood-audio and
+ *      runs downlink_voice.dspg + downlink_dynamics.dspg itself. Running nonlinear 3:1 DRC
+ *      (redwood_voice_dl_process) AFTER pstp in VOICE_SPEAKER mode breaks Mic1LECV5 linear echo
+ *      modeling and adds +8.5 dB acoustic coupling, so VOICE_SPEAKER stays strictly linear by
+ *      default (voice_dl_spk=0) while VOICE_EARPIECE (+6.0 dB) remains active.
+ */
+#define HAKIOS_MIC_DEFAULT_GAIN         14u
+#define HAKIOS_MIC_DEFAULT_VOL          22
+#define HAKIOS_MIC_VOICE_ATT_DB_DEFAULT 33u
+#define HAKIOS_MIC_VOICE_ATT_DB_MAX     48u
+#define HAKIOS_MIC_VOICE_ANA_MAX_STEPS  10u     /* 10 * 1.5 dB = 15.0 dB analog headroom */
+
+void hakios_dada_mic_gains_for_mode(uint32_t vmode, uint32_t boot_gain, int32_t boot_vol,
+    uint32_t voice_att_db, uint32_t *wcd_gain_out, int32_t *txm_vol_out);
+bool hakios_dada_voice_dl_should_run(uint32_t vmode, uint32_t vdl_enable,
+    uint32_t vdl_spk_enable, uint32_t dsp_preset);
+void hakios_dada_speakerphone_bottom_mono(int16_t *pcm, uint32_t frames);
+
+void
+hakios_dada_mic_gains_for_mode(uint32_t vmode, uint32_t boot_gain, int32_t boot_vol,
+    uint32_t voice_att_db, uint32_t *wcd_gain_out, int32_t *txm_vol_out)
+{
+	uint32_t g = (boot_gain > 20u) ? 20u : boot_gain;
+	int32_t v = boot_vol;
+
+	if (v < -84) {
+		v = -84;
+	} else if (v > 40) {
+		v = 40;
+	}
+	if (vmode != REDWOOD_AUDIO_VOICE_NORMAL && voice_att_db != 0u) {
+		uint32_t att = (voice_att_db > HAKIOS_MIC_VOICE_ATT_DB_MAX) ?
+		    HAKIOS_MIC_VOICE_ATT_DB_MAX : voice_att_db;
+		uint32_t ana_steps = (att / 3u) * 2u;   /* even 1.5 dB steps -> exact integer 3 dB increments */
+		uint32_t ana_db;
+		int32_t dig_att;
+
+		if (ana_steps > HAKIOS_MIC_VOICE_ANA_MAX_STEPS) {
+			ana_steps = HAKIOS_MIC_VOICE_ANA_MAX_STEPS;
+		}
+		if (ana_steps > g) {
+			ana_steps = g & ~1u;
+		}
+		ana_db = (ana_steps * 3u) / 2u;
+		dig_att = (int32_t)(att - ana_db);
+		g -= ana_steps;
+		v -= dig_att;
+		if (v < -84) {
+			v = -84;
+		}
+	}
+	if (wcd_gain_out != NULL) {
+		*wcd_gain_out = g;
+	}
+	if (txm_vol_out != NULL) {
+		*txm_vol_out = v;
+	}
+}
+
+bool
+hakios_dada_voice_dl_should_run(uint32_t vmode, uint32_t vdl_enable,
+    uint32_t vdl_spk_enable, uint32_t dsp_preset)
+{
+	if (vdl_enable == 0u || dsp_preset == REDWOOD_DSP_PRESET_BYPASS) {
+		return false;
+	}
+	if (vmode == REDWOOD_AUDIO_VOICE_EARPIECE) {
+		return true;
+	}
+	if (vmode == REDWOOD_AUDIO_VOICE_SPEAKER) {
+		return vdl_spk_enable != 0u;
+	}
+	return false;
+}
+
+/*
+ * Wave-92 NX789J opposite-end speakerphone acoustic isolation (pure fixed-point, FP_ARITH=0):
+ * On NX789J, primary mic AMIC3 sits ~5 mm from top AW88261 speaker 0x34 (Left slot) and 163 mm
+ * from bottom AW88261 speaker 0x35 (Right slot). Silicon measurements proved 98.6% of AMIC3 echo
+ * energy comes from top 0x34 (-1.1 dB coupling vs -19.6 dB from bottom 0x35 = -18.5 dB isolation).
+ * Downmixing VOICE_SPEAKER playback into Right slot (bottom 0x35) while muting Left slot (top 0x34)
+ * matches stock Android / iPhone speakerphone single-end acoustics with zero near-end voice loss
+ * and zero impact on normal stereo media (voice_mode==NORMAL) or earpiece calls (VOICE_EARPIECE).
+ */
+void
+hakios_dada_speakerphone_bottom_mono(int16_t *pcm, uint32_t frames)
+{
+	if (pcm == NULL || frames == 0u) {
+		return;
+	}
+	for (uint32_t i = 0u; i < frames; i++) {
+		int32_t l = (int32_t)pcm[2u * i];
+		int32_t r = (int32_t)pcm[2u * i + 1u];
+		int32_t mix = (l + r) / 2;
+
+		pcm[2u * i] = 0;                /* mute top 0x34 (5 mm from AMIC3) */
+		pcm[2u * i + 1u] = (int16_t)mix; /* drive bottom 0x35 (163 mm from AMIC3) */
+	}
+}
+
 #ifndef HAKIOS_DAUDIO_HOST_TEST
 
 /* ---- Pure v58-w7 NX789J audio cmdline-diet default helpers (host-testable, FP_ARITH=0) ------- */
@@ -1801,8 +1910,15 @@ static volatile uint32_t nx_lowlat_trims;
 static struct hakios_dada_lowlat_state nx_lowlat_st;
 static uint64_t lowlat_prefill_flush_ticks;
 static uint32_t voice_dl_enable = 1u;   /* VoLTE downlink voice EQ + makeup + DRC (override via voice_dl_enable=0) */
+static volatile uint32_t voice_dl_spk_enable = 0u; /* Speakerphone nonlinear voice_dl opt-in (default 0 for linear VPVX pstp AEC) */
+static volatile uint32_t voice_spk_mono_bot = 1u;  /* Wave-92: mute top 0x34 (5mm from AMIC3) & route VOICE_SPEAKER mono to bottom 0x35 (-18.5 dB echo) */
 static uint32_t voice_dl_gain_rcv = REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT; /* +6.0 dB Receiver makeup (voice_dl_gain_rcv=) */
 static uint32_t voice_dl_gain_spk = REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT; /* +8.5 dB Speakerphone makeup (voice_dl_gain_spk=) */
+static volatile uint32_t mic_voice_att_db = HAKIOS_MIC_VOICE_ATT_DB_DEFAULT; /* -33 dB voice mic calibration (dadamic_voice_att_db=) */
+static uint32_t mic_boot_gain = HAKIOS_MIC_DEFAULT_GAIN;
+static int32_t mic_boot_vol = HAKIOS_MIC_DEFAULT_VOL;
+static uint32_t mic_applied_wcd_gain = HAKIOS_MIC_DEFAULT_GAIN;
+static int32_t mic_applied_txm_vol = HAKIOS_MIC_DEFAULT_VOL;
 static volatile uint32_t nx_last_eff_below = DEFAULT_NX_BELOW;
 static int16_t period_pcm[PERIOD_FRAMES * CHANNELS];
 static volatile uint32_t feeder_running;
@@ -2667,18 +2783,25 @@ fill_period(uint32_t slot)
 			loud = false;
 		} else if (active_rp.earpiece_mono_mix) {
 			hakios_dada_earpiece_mono_mix(period_pcm, PERIOD_FRAMES);
-			if (nx_aw88261 && voice_dl_enable != 0u &&
-			    spk_dsp.cfg.preset != REDWOOD_DSP_PRESET_BYPASS) {
+			if (nx_aw88261 && hakios_dada_voice_dl_should_run(REDWOOD_AUDIO_VOICE_EARPIECE,
+			    voice_dl_enable, __atomic_load_n(&voice_dl_spk_enable, __ATOMIC_ACQUIRE),
+			    spk_dsp.cfg.preset)) {
 				redwood_voice_dl_process(&voice_dl, period_pcm, PERIOD_FRAMES,
 				    REDWOOD_AUDIO_VOICE_EARPIECE, voice_dl_gain_rcv);
 			}
 			voice_earpiece_periods++;
 		} else if (nx_aw88261) {
-			if (active_vmode == REDWOOD_AUDIO_VOICE_SPEAKER && voice_dl_enable != 0u &&
-			    spk_dsp.cfg.preset != REDWOOD_DSP_PRESET_BYPASS) {
-				/* VoLTE speakerphone: voice presence EQ + makeup gain + soft-knee DRC */
-				redwood_voice_dl_process(&voice_dl, period_pcm, PERIOD_FRAMES,
-				    REDWOOD_AUDIO_VOICE_SPEAKER, voice_dl_gain_spk);
+			if (active_vmode == REDWOOD_AUDIO_VOICE_SPEAKER) {
+				if (hakios_dada_voice_dl_should_run(REDWOOD_AUDIO_VOICE_SPEAKER,
+				    voice_dl_enable, __atomic_load_n(&voice_dl_spk_enable, __ATOMIC_ACQUIRE),
+				    spk_dsp.cfg.preset)) {
+					/* Opt-in VoLTE speakerphone EQ+DRC (default OFF: keep VPVX pstp reference path linear) */
+					redwood_voice_dl_process(&voice_dl, period_pcm, PERIOD_FRAMES,
+					    REDWOOD_AUDIO_VOICE_SPEAKER, voice_dl_gain_spk);
+				}
+				if (__atomic_load_n(&voice_spk_mono_bot, __ATOMIC_ACQUIRE) != 0u) {
+					hakios_dada_speakerphone_bottom_mono(period_pcm, PERIOD_FRAMES);
+				}
 			} else {
 				/* Landscape stereo spin + dual AW88261 5-Band EQ + stereo balance + soft-knee DRC */
 				hakios_dada_apply_stereo_spin_w63(period_pcm, PERIOD_FRAMES,
@@ -3842,6 +3965,8 @@ mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 {
 	vm_offset_t lpi, tlmm, va;
 	uint32_t gain = 14, mode = 3, rate = 0, vol = 22, smic = 1, hw, cfg, chen = 0, prm_mask;
+	uint32_t eff_gain = 14, vmode_now, voice_att;
+	int32_t boot_vol_s, eff_vol = 22;
 	uint8_t id[4] = { 0 }, b, scp = 0, cur_bank = 0xff;
 	bool linked = false, nx = is_nx789j(), v_l15, v_l2i, v_bob1, chip_ok = true;
 	struct hakios_dada_mic_hw_plan local_plan;
@@ -3857,6 +3982,12 @@ mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 	(void)PE_parse_boot_argn("dadamic_vol", &vol, sizeof(vol));
 	(void)PE_parse_boot_argn("dadamic_smic", &smic, sizeof(smic));
 	(void)PE_parse_boot_argn("dadamic_chen", &chen, sizeof(chen));
+	boot_vol_s = (int32_t)(int8_t)(vol & 0xffu);
+	mic_boot_gain = gain;
+	mic_boot_vol = boot_vol_s;
+	vmode_now = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+	voice_att = __atomic_load_n(&mic_voice_att_db, __ATOMIC_ACQUIRE);
+	hakios_dada_mic_gains_for_mode(vmode_now, gain, boot_vol_s, voice_att, &eff_gain, &eff_vol);
 	if (mic_mport == 0 || mic_mport > 5) {
 		mic_mport = 2;
 	}
@@ -4104,9 +4235,9 @@ mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 	}
 	delay_for_interval(1, NSEC_PER_MSEC);
 	/* ADC1 (+ ADC2 for dual-mic stereo/beamforming): gain, clocks, TX clock rate in both banks */
-	(void)wcd_bits(WCD_ANA_TX_CH1, 0x1f, (uint8_t)gain);
+	(void)wcd_bits(WCD_ANA_TX_CH1, 0x1f, (uint8_t)eff_gain);
 	if (p->channels >= 2u) {
-		(void)wcd_bits(WCD_ANA_TX_CH2, 0x1f, (uint8_t)gain);
+		(void)wcd_bits(WCD_ANA_TX_CH2, 0x1f, (uint8_t)eff_gain);
 	}
 	(void)wcd_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08);
 	(void)wcd_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10);
@@ -4184,10 +4315,12 @@ mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 		wr(txm + 0x0498, (rd(txm + 0x0498) & ~3u) | 1);
 	}
 	delay_for_interval(6, NSEC_PER_MSEC);
-	wr(txm + 0x040c, vol);
+	wr(txm + 0x040c, (uint32_t)(uint8_t)(int8_t)eff_vol);
 	if (p->txm_dec1_enable != 0u) {
-		wr(txm + 0x048c, vol);
+		wr(txm + 0x048c, (uint32_t)(uint8_t)(int8_t)eff_vol);
 	}
+	mic_applied_wcd_gain = eff_gain;
+	mic_applied_txm_vol = eff_vol;
 	delay_for_interval(100, NSEC_PER_MSEC);
 	wr(txm + 0x0400, rd(txm + 0x0400) & ~0x10u);
 	if (p->txm_dec1_enable != 0u) {
@@ -4209,9 +4342,9 @@ mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 		us_wait(25);
 		wr(txm + 0x0498, (rd(txm + 0x0498) & ~3u) | 1u);
 	}
-	say("mic: TX dec0: mux %#x/%#x ctl %#x cfg0 %#x sec2 %#x vol %#x (ch=%u amic=%u/%u)\n",
+	say("mic: TX dec0: mux %#x/%#x ctl %#x cfg0 %#x sec2 %#x vol %#x (ch=%u amic=%u/%u vmode=%u wcd=%u txm=%d dB)\n",
 	    rd(txm + 0x100), rd(txm + 0x104), rd(txm + 0x400), rd(txm + 0x404), rd(txm + 0x418), rd(txm + 0x40c),
-	    p->channels, p->primary_amic, p->secondary_amic);
+	    p->channels, p->primary_amic, p->secondary_amic, vmode_now, eff_gain, eff_vol);
 	if (p->txm_dec1_enable != 0u) {
 		say("mic: TX dec1: mux %#x/%#x ctl %#x cfg0 %#x sec2 %#x vol %#x\n",
 		    rd(txm + 0x108), rd(txm + 0x10c), rd(txm + 0x480), rd(txm + 0x484), rd(txm + 0x498), rd(txm + 0x48c));
@@ -4675,10 +4808,46 @@ static const struct cdevsw mic_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+static bool
+mic_sync_hw_gain_if_needed(uint32_t channels)
+{
+	uint32_t vmode_now = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+	uint32_t voice_att = __atomic_load_n(&mic_voice_att_db, __ATOMIC_ACQUIRE);
+	uint32_t want_gain = mic_applied_wcd_gain;
+	int32_t want_vol = mic_applied_txm_vol;
+
+	hakios_dada_mic_gains_for_mode(vmode_now, mic_boot_gain, mic_boot_vol, voice_att, &want_gain, &want_vol);
+	if (want_gain == mic_applied_wcd_gain && want_vol == mic_applied_txm_vol) {
+		return true;
+	}
+	if (want_gain != mic_applied_wcd_gain) {
+		(void)wcd_bits(WCD_ANA_TX_CH1, 0x1f, (uint8_t)want_gain);
+		if (channels >= 2u) {
+			(void)wcd_bits(WCD_ANA_TX_CH2, 0x1f, (uint8_t)want_gain);
+		}
+		if (swr_broken) {
+			return false;
+		}
+	}
+	if (want_vol != mic_applied_txm_vol && txm != 0) {
+		uint32_t raw_vol = (uint32_t)(uint8_t)(int8_t)want_vol;
+
+		wr(txm + 0x040c, raw_vol);
+		if (channels >= 2u) {
+			wr(txm + 0x048c, raw_vol);
+		}
+	}
+	mic_applied_wcd_gain = want_gain;
+	mic_applied_txm_vol = want_vol;
+	say("mic: live gain sync (vmode=%u wcd=%u txm=%d dB ch=%u)\n", vmode_now, want_gain, want_vol, channels);
+	return true;
+}
+
 static void
 mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
 	uint32_t amic = HAKIOS_MIC_DEFAULT_PRIMARY_AMIC, keep_warm = 0, adc_mode = 3;
+	uint32_t voice_att_boot = HAKIOS_MIC_VOICE_ATT_DB_DEFAULT;
 	uint32_t up_hw_ch = 0, applied_gen = 0;
 	uint8_t applied_pri = 0, applied_sec = 0;
 	bool up = false;
@@ -4686,6 +4855,12 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 	(void)PE_parse_boot_argn("dadamic_amic", &amic, sizeof(amic));
 	(void)PE_parse_boot_argn("dadamic_keep", &keep_warm, sizeof(keep_warm));
 	(void)PE_parse_boot_argn("dadamic_mode", &adc_mode, sizeof(adc_mode));
+	if (PE_parse_boot_argn("dadamic_voice_att_db", &voice_att_boot, sizeof(voice_att_boot))) {
+		if (voice_att_boot > HAKIOS_MIC_VOICE_ATT_DB_MAX) {
+			voice_att_boot = HAKIOS_MIC_VOICE_ATT_DB_MAX;
+		}
+		__atomic_store_n(&mic_voice_att_db, voice_att_boot, __ATOMIC_RELEASE);
+	}
 	if (amic < 1 || amic > 5) {
 		amic = HAKIOS_MIC_DEFAULT_PRIMARY_AMIC;
 	}
@@ -4764,11 +4939,13 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 			 */
 			say("mic: the path is up (ch=%u, AMIC%u%s%u)\n", plan.channels, plan.primary_amic,
 			    plan.channels >= 2u ? "+AMIC" : " secondary=", plan.secondary_amic);
-		} else if (applied_pri != plan.primary_amic || applied_sec != plan.secondary_amic) {
-			mic_select_amic_pair(plan.primary_amic, plan.secondary_amic, plan.channels);
-			applied_pri = plan.primary_amic;
-			applied_sec = plan.secondary_amic;
-			if (swr_broken) {
+		} else {
+			if (applied_pri != plan.primary_amic || applied_sec != plan.secondary_amic) {
+				mic_select_amic_pair(plan.primary_amic, plan.secondary_amic, plan.channels);
+				applied_pri = plan.primary_amic;
+				applied_sec = plan.secondary_amic;
+			}
+			if (swr_broken || !mic_sync_hw_gain_if_needed(plan.channels)) {
 				mic_swr_down();
 				up = false;
 				up_hw_ch = 0;
@@ -4950,6 +5127,9 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 					applied_pri = next_plan.primary_amic;
 					applied_sec = next_plan.secondary_amic;
 				}
+			}
+			if (!mic_sync_hw_gain_if_needed(plan.channels)) {
+				break;
 			}
 		}
 		for (unsigned i = 0; i < 6 && __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE) < asked && !mic_quiescing; i++) {
@@ -5449,6 +5629,63 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_voice_mode,
     NULL, 0, sysctl_nx789j_voice_mode, "IU", "NX789J VoLTE/VoNR voice audio mode (0=normal, 1=speaker, 2=earpiece)");
 
 static int
+sysctl_nx789j_mic_voice_att_db(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = __atomic_load_n(&mic_voice_att_db, __ATOMIC_ACQUIRE);
+	int error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val > HAKIOS_MIC_VOICE_ATT_DB_MAX) {
+			return EINVAL;
+		}
+		__atomic_store_n(&mic_voice_att_db, val, __ATOMIC_RELEASE);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_mic_voice_att_db,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_mic_voice_att_db, "IU", "NX789J voice-mode WCD9395+TXM mic attenuation in dB (0..48, default 33)");
+
+static int
+sysctl_nx789j_voice_dl_spk(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = __atomic_load_n(&voice_dl_spk_enable, __ATOMIC_ACQUIRE);
+	int error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val > 1u) {
+			return EINVAL;
+		}
+		__atomic_store_n(&voice_dl_spk_enable, val, __ATOMIC_RELEASE);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_voice_dl_spk,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_voice_dl_spk, "IU", "NX789J speakerphone nonlinear voice_dl opt-in (0=linear VPVX AEC default, 1=enabled)");
+
+static int
+sysctl_nx789j_voice_spk_mono_bot(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = __atomic_load_n(&voice_spk_mono_bot, __ATOMIC_ACQUIRE);
+	int error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val > 1u) {
+			return EINVAL;
+		}
+		__atomic_store_n(&voice_spk_mono_bot, val, __ATOMIC_RELEASE);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_voice_spk_mono_bot,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_voice_spk_mono_bot, "IU", "NX789J speakerphone opposite-end bottom-only mono routing (1=bottom 0x35 only default, 0=dual)");
+
+static int
 sysctl_nx789j_voice_audio_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	char buf[320];
@@ -5731,6 +5968,15 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			nx_has_boot_below = PE_parse_boot_argn("sound_below", &nx_boot_below, sizeof(nx_boot_below));
 			nx_has_boot_gain = PE_parse_boot_argn("sound_gain", &nx_boot_gain, sizeof(nx_boot_gain));
 			PE_parse_boot_argn("voice_dl_enable", &voice_dl_enable, sizeof(voice_dl_enable));
+			{
+				uint32_t vdl_spk_arg = 0u, mono_bot_arg = 1u;
+				if (PE_parse_boot_argn("voice_dl_spk", &vdl_spk_arg, sizeof(vdl_spk_arg))) {
+					__atomic_store_n(&voice_dl_spk_enable, vdl_spk_arg ? 1u : 0u, __ATOMIC_RELEASE);
+				}
+				if (PE_parse_boot_argn("voice_spk_mono_bot", &mono_bot_arg, sizeof(mono_bot_arg))) {
+					__atomic_store_n(&voice_spk_mono_bot, mono_bot_arg ? 1u : 0u, __ATOMIC_RELEASE);
+				}
+			}
 			PE_parse_boot_argn("voice_dl_gain_rcv", &voice_dl_gain_rcv, sizeof(voice_dl_gain_rcv));
 			PE_parse_boot_argn("voice_dl_gain_spk", &voice_dl_gain_spk, sizeof(voice_dl_gain_spk));
 			hakios_dada_guard_profile_w63(__atomic_load_n(&nx_loudness_mode, __ATOMIC_ACQUIRE),
@@ -5746,9 +5992,10 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			if (voice_dl_gain_spk > REDWOOD_VOICE_DL_GAIN_MAX) {
 				voice_dl_gain_spk = REDWOOD_VOICE_DL_GAIN_MAX;
 			}
-			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD1 32-bit, below=%u.%03u dB, gain=%u.%03u dB, hpf=%u Hz, voice_dl=%u rcv=+%u.%03u spk=+%u.%03u dB)\n",
+			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD1 32-bit, below=%u.%03u dB, gain=%u.%03u dB, hpf=%u Hz, voice_dl=%u(spk=%u) rcv=+%u.%03u spk=+%u.%03u dB)\n",
 			    acf_size, nx_below / 8, nx_below % 8 * 125, nx_gain / 8, nx_gain % 8 * 125, init_hpf,
-			    voice_dl_enable, voice_dl_gain_rcv / 8, voice_dl_gain_rcv % 8 * 125,
+			    voice_dl_enable, __atomic_load_n(&voice_dl_spk_enable, __ATOMIC_ACQUIRE),
+			    voice_dl_gain_rcv / 8, voice_dl_gain_rcv % 8 * 125,
 			    voice_dl_gain_spk / 8, voice_dl_gain_spk % 8 * 125);
 		}
 	}
