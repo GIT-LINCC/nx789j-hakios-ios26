@@ -56,7 +56,10 @@ def gate1_static_and_lf() -> None:
     assert "hook_fp_initType(id self, SEL _cmd, id type" not in mtxt
     assert "127.0.0.1:8099/sign" in mtxt
     assert "NSPPrivateAccessTokenFetcher" in mtxt
-    assert "Placeholder.mill" in mtxt
+    # Wave-83: preserve native iOS 26 Placeholder.mill Liquid Glass squircle icons
+    # (rewriting iconArtwork to sibling flat artwork.url caused opaque 90-deg square icons).
+    assert "rw_fix_icons_walk" not in mtxt and "hook_result_data" not in mtxt
+    assert '"Placeholder.mill"' not in mtxt and '@"Placeholder.mill"' not in mtxt
     assert "_addiTunesStoreAccountType" in mtxt
     assert "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" in mtxt
     assert "AKNativeAnisetteService" in mtxt and "AKAnisetteProvisioningController" in mtxt
@@ -190,7 +193,7 @@ def gate1_static_and_lf() -> None:
     assert "AMSFairPlayContext" in mtxt and "fairplayContextIDWithError:" in mtxt
     assert "SSDevice" in mtxt and "_fairPlayDeviceTypeString" in mtxt
     assert "SSVFairPlaySubscriptionController" in mtxt and "_enumerateSubscriptionInfoUsingBlock:" in mtxt
-    assert "rw_fp_cb_record_fail" in mtxt and "memmem(" in mtxt and "pthread_cond_timedwait_relative_np" in mtxt
+    assert "rw_fp_cb_record_fail" in mtxt and "pthread_cond_timedwait_relative_np" in mtxt
     # Wave 17: startup console spam coalescing, add_image replay/MH_BUNDLE gate, ARC init ABI & Metal VFX cache
     assert "rw_store_verbose_enabled" in mtxt and "rw_store_should_emit_routine_console" in mtxt
     assert "rw_store_add_image_decide" in mtxt and "RW_STORE_MH_BUNDLE" in mtxt

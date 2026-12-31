@@ -574,12 +574,12 @@ def gate5_arm64e_cross_audit(require_cross: bool) -> None:
         assert "/redwood/lib/libredwood26_store.dylib" in s_otool, s_otool
         s_str = subprocess.run(["strings", str(store_out)], capture_output=True, text=True, check=True).stdout
         assert "annibale" not in s_str.lower()
+        assert "Placeholder.mill" not in s_str, "Wave-83 regression: Placeholder.mill rewrite must stay removed"
         for tok in (
             "127.0.0.1:8099/sign",
             "NSPPrivateAccessTokenFetcher",
             "MTLFunctionConstantInternal",
             "exchangeData:error:",
-            "Placeholder.mill",
             "_addiTunesStoreAccountType",
             "FKPaymentTransactionProcessor",
             "PDMerchantTokenMetadataCache",

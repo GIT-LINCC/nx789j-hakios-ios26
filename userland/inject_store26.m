@@ -17,7 +17,8 @@
  *      - Deadlock guards for local account / storefront update / cookie sync / device type query.
  *      - CFNetwork AppSSO opt-out + HTTP/3 opt-out for amp-api/mzstatic TCP reliability.
  *      - Storefront apiToken capture + condvar-backed fetchMediaToken (AppStore only, zero timer spam).
- *      - Placeholder.mill iconArtwork -> sibling real artwork URL mapper on AMSURLResult data.
+ *      - Wave-83: Preserves native iOS 26 Placeholder.mill Liquid Glass squircle iconArtwork URLs
+ *        (no AMSURLResult -data rewrite to flat artwork.url).
  *      - ISAMSBagShim absinthe-requests fallback rules for 2FA compatibility.
  *   3. akd compatibility: optional MSHookFunction protection-class mapping (akpu/SecAccessControl -> cku)
  *      strictly limited to akd so local keychain writes succeed without hardware passcode wrapping.
@@ -8391,79 +8392,15 @@ hook_fetch_media_token(id self, SEL _cmd)
 	return ours;
 }
 
-/* Fix Placeholder.mill iconArtwork URLs -> sibling real artwork URL */
-static int
-rw_fix_icons_walk(id obj, int depth)
-{
-	if (obj == nil || depth >= 32) {
-		return 0;
-	}
-	int changed = 0;
-	if ([obj isKindOfClass:[NSDictionary class]]) {
-		static NSString *const iconKeys[4] = {
-			@"iconArtwork", @"customIconArtwork", @"circularIconArtwork", @"ovalIconArtwork"
-		};
-		static NSString *const artKeys[4] = {
-			@"artwork", @"customArtwork", @"circularArtwork", @"ovalArtwork"
-		};
-		NSDictionary *dict = (NSDictionary *)obj;
-		for (int i = 0; i < 4; i++) {
-			id ia = dict[iconKeys[i]];
-			id aw = dict[artKeys[i]];
-			if ([ia isKindOfClass:[NSMutableDictionary class]] && [aw isKindOfClass:[NSDictionary class]]) {
-				id iau = ((NSDictionary *)ia)[@"url"];
-				id awu = ((NSDictionary *)aw)[@"url"];
-				if ([iau isKindOfClass:[NSString class]] && [awu isKindOfClass:[NSString class]] &&
-				    [(NSString *)iau containsString:@"Placeholder.mill"] &&
-				    ![(NSString *)awu containsString:@"Placeholder.mill"]) {
-					((NSMutableDictionary *)ia)[@"url"] = awu;
-					changed++;
-				}
-			}
-		}
-		for (id val in dict.allValues) {
-			changed += rw_fix_icons_walk(val, depth + 1);
-		}
-	} else if ([obj isKindOfClass:[NSArray class]]) {
-		for (id item in (NSArray *)obj) {
-			changed += rw_fix_icons_walk(item, depth + 1);
-		}
-	}
-	return changed;
-}
-
-static id (*orig_result_data)(id, SEL);
-static id
-hook_result_data(id self, SEL _cmd)
-{
-	if (orig_result_data == NULL) {
-		return nil;
-	}
-	NSData *data = orig_result_data(self, _cmd);
-	if (!g_is_appstore || data == nil) {
-		return data;
-	}
-	static char kIconCacheKey;
-	id cached = objc_getAssociatedObject(self, &kIconCacheKey);
-	if (cached != nil) {
-		return cached == (id)kCFBooleanFalse ? data : cached;
-	}
-	id resp = [self respondsToSelector:@selector(response)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(response)) : nil;
-	NSURL *u = [resp respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(resp, @selector(URL)) : nil;
-	NSString *us = u.absoluteString;
-	NSData *patched = nil;
-	if (us != nil && [us containsString:@"amp-api"] &&
-	    data.length >= 16u && data.length <= 4u * 1024u * 1024u &&
-	    memmem(data.bytes, data.length, "Placeholder.mill", 16u) != NULL) {
-		NSError *err = nil;
-		id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&err];
-		if (root != nil && rw_fix_icons_walk(root, 0) > 0) {
-			patched = [NSJSONSerialization dataWithJSONObject:root options:0 error:&err];
-		}
-	}
-	objc_setAssociatedObject(self, &kIconCacheKey, patched != nil ? (id)patched : (id)kCFBooleanFalse, OBJC_ASSOCIATION_RETAIN);
-	return patched != nil ? patched : data;
-}
+/*
+ * Wave-83: Do NOT rewrite Placeholder.mill iconArtwork URLs to sibling artwork.url.
+ * On iOS 26, Apple amp-api serves server-rendered Liquid Glass squircle icons (HEIC
+ * with auxC alpha mask) under Placeholder.mill/{w}x{h}{c}.{f}, and AppStore requests
+ * iconArtwork with bb-60.heic expecting transparent rounded corners directly from CDN.
+ * Verified on live NX789J ImageIO: Placeholder.mill/186x186bb-60.heic decodes cleanly
+ * with alphaInfo=3 and transparent corners, whereas overwriting iconArtwork.url with
+ * sibling flat artwork.url caused bb-60.heic to return opaque 90-degree square icons.
+ */
 
 /* ISAMSBagShim absinthe-requests fallback */
 static NSArray *
@@ -8799,7 +8736,6 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSURLSession", "createDataTaskWithRequest:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false,
 		    (IMP)hook_sess_create4, (IMP *)&orig_sess_create4) ? 1 : 0;
 		cnt += rw_hook_method("AMSMediaTokenService", "fetchMediaToken", false, (IMP)hook_fetch_media_token, (IMP *)&orig_fetch_media_token) ? 1 : 0;
-		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
 		cnt += rw_hook_method("AMSPurchaseRequestEncoder", "encodeRequest", false, (IMP)hook_ams_encode_purchase, (IMP *)&orig_ams_encode_purchase) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = true;
