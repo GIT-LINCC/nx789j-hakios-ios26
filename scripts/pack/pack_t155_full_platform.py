@@ -259,6 +259,74 @@ def patch_hotd_plist(raw_bytes: bytes) -> tuple[bytes, dict]:
     return out, report
 
 
+# Wave-79: SM8750 19.2 MHz EventTimingProfiles/V53.Touch.plist alignment.
+# Stock iPhone 16 Pro (V53, 24 MHz) uses Period=0.004167375s (100017 ticks @ 24 MHz ->
+# llround=80014 @ 19.2 MHz) and SendPeriod=0.008334750s (200034 ticks @ 24 MHz ->
+# llround=160027 @ 19.2 MHz), where udiv(160027, 80014)=1 instead of 2. Combined with
+# UseNextEventInformation=true and absent Apple SPI 0xff1c/0x20 NextEventInformation
+# packets (lastScanTime=0), UIKitCore __UIUpdateHIDDigitizerReadyForModelTime computes
+# readyTime ~= 2 * uptime (+tens of minutes), stalling _UIUpdateCycle (CATransaction /
+# FBUpdateSceneTransaction commit) after any system-gesture synthetic touch cancel
+# (manifesting as landscape->portrait half-screen black until the next app touch).
+NX789J_TIMEBASE_HZ = 19_200_000
+EVENT_TIMING_TOUCH_PERIOD_S = 1.0 / 240.0
+EVENT_TIMING_TOUCH_SEND_PERIOD_S = 1.0 / 120.0
+EVENT_TIMING_TOUCH_CONFIDENCE_S = 1.0 / 480.0
+EVENT_TIMING_TOUCH_LATENCY_S = 0.012451155134073558
+EVENT_TIMING_TOUCH_DEADLINE_S = 0.00952640513407356
+
+
+def build_nx789j_event_timing_profiles() -> tuple[bytes, bytes, dict]:
+    """Build SM8750 19.2 MHz V53.Touch.plist and stock empty V53.Default.plist binary plists."""
+    touch_doc = {
+        "Profiles": {
+            "Touch": {
+                "Latency": EVENT_TIMING_TOUCH_LATENCY_S,
+                "Period": EVENT_TIMING_TOUCH_PERIOD_S,
+                "Ready": {
+                    "ReceiveDeadline": EVENT_TIMING_TOUCH_DEADLINE_S,
+                },
+                "ReadyExpecting": {
+                    "ReceiveDeadline": EVENT_TIMING_TOUCH_DEADLINE_S,
+                    "UseNextEventInformation": False,
+                },
+                "SendPeriod": EVENT_TIMING_TOUCH_SEND_PERIOD_S,
+                "TimestampConfidence": EVENT_TIMING_TOUCH_CONFIDENCE_S,
+                "UseNextEventInformation": False,
+            }
+        }
+    }
+    touch_bytes = plistlib.dumps(touch_doc, fmt=plistlib.FMT_BINARY, sort_keys=True)
+    default_bytes = plistlib.dumps({}, fmt=plistlib.FMT_BINARY, sort_keys=True)
+
+    chk_touch = plistlib.loads(touch_bytes)
+    t = chk_touch["Profiles"]["Touch"]
+    assert t["UseNextEventInformation"] is False
+    assert t["ReadyExpecting"]["UseNextEventInformation"] is False
+    period_ticks = round(t["Period"] * NX789J_TIMEBASE_HZ)
+    send_ticks = round(t["SendPeriod"] * NX789J_TIMEBASE_HZ)
+    conf_ticks = round(t["TimestampConfidence"] * NX789J_TIMEBASE_HZ)
+    assert period_ticks == 80_000, f"unexpected Period ticks @ 19.2 MHz: {period_ticks}"
+    assert send_ticks == 160_000, f"unexpected SendPeriod ticks @ 19.2 MHz: {send_ticks}"
+    assert conf_ticks == 40_000, f"unexpected TimestampConfidence ticks @ 19.2 MHz: {conf_ticks}"
+    assert send_ticks % period_ticks == 0 and (send_ticks // period_ticks) == 2
+    assert plistlib.loads(default_bytes) == {}
+
+    report = {
+        "period_ticks_19_2mhz": period_ticks,
+        "send_period_ticks_19_2mhz": send_ticks,
+        "confidence_ticks_19_2mhz": conf_ticks,
+        "send_div_period": send_ticks // period_ticks,
+        "use_next_event_information": t["UseNextEventInformation"],
+        "ready_expecting_use_next_event_information": t["ReadyExpecting"]["UseNextEventInformation"],
+        "touch_bytes": len(touch_bytes),
+        "default_bytes": len(default_bytes),
+        "touch_sha256": hashlib.sha256(touch_bytes).hexdigest().lower(),
+        "default_sha256": hashlib.sha256(default_bytes).hexdigest().lower(),
+    }
+    return touch_bytes, default_bytes, report
+
+
 def sanitize_passd_plist(raw_bytes: bytes) -> tuple[bytes, dict]:
     """Sanitize stock 23G90 com.apple.passd.plist to minimal on-demand App Store payment sheet only."""
     orig = plistlib.loads(raw_bytes)
@@ -1818,6 +1886,29 @@ fi
 install -m 0755 "$BIN_OUT/init_perf1" "$STAGE/sbin/init"
 grep -qa "cleared MobileGestalt cache" "$STAGE/sbin/init"
 grep -qa "PersonaVolumes" "$STAGE/sbin/init"
+grep -qa "EventTimingProfiles" "$STAGE/sbin/init"
+
+# 3a-0c. Wave-79: Stage SM8750 19.2 MHz /redwood/EventTimingProfiles overlay
+mkdir -p "$STAGE/EventTimingProfiles"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE/EventTimingProfiles" "$SYNC/scripts/pack" <<'PYETP'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from pack_t155_full_platform import build_nx789j_event_timing_profiles
+out_dir = Path(sys.argv[1])
+touch_bytes, default_bytes, rep = build_nx789j_event_timing_profiles()
+p_touch = out_dir / "V53.Touch.plist"
+p_default = out_dir / "V53.Default.plist"
+p_touch.write_bytes(touch_bytes)
+p_default.write_bytes(default_bytes)
+os.chmod(p_touch, 0o644)
+os.chmod(p_default, 0o644)
+print(
+    f"  EventTimingProfiles staged OK (V53.Touch.plist={{rep['touch_bytes']}} B, "
+    f"Period={{rep['period_ticks_19_2mhz']}}, SendPeriod={{rep['send_period_ticks_19_2mhz']}}, "
+    f"div={{rep['send_div_period']}}, UseNextEventInformation={{rep['use_next_event_information']}})"
+)
+PYETP
 install -m 0755 "$BIN_OUT/hotd" "$STAGE/bin/hotd"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 grep -qaF "libEmbeddedSystemAUs.dylib" "$STAGE/bin/hotd"
@@ -2660,6 +2751,20 @@ if [ -n "{audiomxd_sha_str}" ]; then
   test "$(sha256sum "$STAGE/lib/libredwood26_audiomxd.dylib" | awk '{{print $1}}')" = "{audiomxd_sha_str}"
 fi
 test -s "$STAGE/lib/CMCaptureResources/V53/AVCaptureSession.plist"
+test -s "$STAGE/EventTimingProfiles/V53.Touch.plist"
+test -s "$STAGE/EventTimingProfiles/V53.Default.plist"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE/EventTimingProfiles" <<'PYETPCHK'
+import plistlib, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+assert plistlib.loads((d / "V53.Default.plist").read_bytes()) == {{}}
+t = plistlib.loads((d / "V53.Touch.plist").read_bytes())["Profiles"]["Touch"]
+assert t["UseNextEventInformation"] is False
+assert t["ReadyExpecting"]["UseNextEventInformation"] is False
+pt = round(t["Period"] * 19_200_000)
+st = round(t["SendPeriod"] * 19_200_000)
+assert pt == 80_000 and st == 160_000 and st // pt == 2
+PYETPCHK
 test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
@@ -3006,6 +3111,9 @@ meta = {{
     "spg4z_sha": sha(stage / "fw/spectra_mfnr_p5.spg4.z"),
     "spg4z_bytes": (stage / "fw/spectra_mfnr_p5.spg4.z").stat().st_size,
     "avcapture_plist_sha": sha(stage / "lib/CMCaptureResources/V53/AVCaptureSession.plist"),
+    "event_timing_touch_plist_sha": sha(stage / "EventTimingProfiles/V53.Touch.plist"),
+    "event_timing_touch_plist_bytes": (stage / "EventTimingProfiles/V53.Touch.plist").stat().st_size,
+    "event_timing_default_plist_sha": sha(stage / "EventTimingProfiles/V53.Default.plist"),
     "gpu_tier": "{gpu_tier}",
     "turnip_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"),
     "turnip_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib").stat().st_size,
@@ -3305,6 +3413,9 @@ def main(argv: list[str] | None = None) -> int:
         "spg4z_sha": rmeta["spg4z_sha"],
         "spg4z_bytes": rmeta["spg4z_bytes"],
         "avcapture_plist_sha": rmeta["avcapture_plist_sha"],
+        "event_timing_touch_plist_sha": rmeta.get("event_timing_touch_plist_sha", ""),
+        "event_timing_touch_plist_bytes": rmeta.get("event_timing_touch_plist_bytes", 0),
+        "event_timing_default_plist_sha": rmeta.get("event_timing_default_plist_sha", ""),
         "gpu_tier": rmeta["gpu_tier"],
         "turnip_gpu4_sha": rmeta["turnip_gpu4_sha"],
         "turnip_gpu4_bytes": rmeta["turnip_gpu4_bytes"],

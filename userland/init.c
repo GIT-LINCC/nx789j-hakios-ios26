@@ -3077,6 +3077,14 @@ main(int argc, char **argv, char **envp)
 			{ "/LaunchAngels", "/System/Library/LaunchAngels" },
 			{ "/hal", "/System/Library/Audio/Plug-Ins/HAL" },
 			{ "/lib/CMCaptureResources/V53", "/System/Library/PrivateFrameworks/CMCapture.framework/V53" },
+			/*
+			 * Wave-79: Override /System/Library/EventTimingProfiles (V53.Touch.plist)
+			 * for SM8750 19.2 MHz timebase + non-Apple-SPI touch: stock 24 MHz Period/SendPeriod
+			 * truncates udiv(160027, 80014)=1 and UseNextEventInformation=true without
+			 * 0xff1c/0x20 NextEventInformation arms UCDriverTimerArm to 2*uptime, freezing
+			 * UIKit UpdateCycle (landscape->portrait half-screen black after system gesture).
+			 */
+			{ "/EventTimingProfiles", "/System/Library/EventTimingProfiles" },
 			{ "/frameworks/QuartzCore.framework", "/System/Library/Frameworks/QuartzCore.framework" },
 			{ "/frameworks/MPSCore.framework", "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSCore.framework" },
 			{ "/frameworks/MPSImage.framework", "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSImage.framework" },
