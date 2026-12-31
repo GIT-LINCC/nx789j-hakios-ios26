@@ -814,6 +814,7 @@ def build_remote_payload(
     add_boot_args: list[str] | None = None,
     drop_boot_args: list[str] | None = None,
     reuse_remote_rootfs: bool = False,
+    rebuild_loader: bool = False,
 ) -> dict:
     bb_repo_root = "$SYNC"
     if bb_dylib_mode == "v6-stable":
@@ -840,6 +841,40 @@ def build_remote_payload(
     xpc_sink_statuskit_json = json.dumps(sorted(XPC_SINK_STATUSKIT_HELD_ONLY))
 
     if reuse_remote_rootfs:
+        loader_rebuild_block = ""
+        if rebuild_loader:
+            loader_rebuild_block = r'''
+SYNC="$SYSOPT/sync"
+LOADER_DIR="$PACK/loader"
+echo "=== [REUSE 1.5/3] Rebuilding BB UEFI loader.efi from $SYNC/loader/loader.c ==="
+mkdir -p "$LOADER_DIR"
+for lreq in "$SYNC/loader/loader.c" "$SYNC/loader/efi.h" "$SYNC/loader/identity.h"; do
+  test -s "$lreq" || { echo "MISSING LOADER INPUT: $lreq" >&2; exit 1; }
+done
+LLD_BIN="$(command -v lld-link-18 || echo "$RO_BASE/clang-bin/lld-link")"
+test -x "$LLD_BIN"
+/usr/bin/clang-18 --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector \
+  -fshort-wchar -mgeneral-regs-only -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
+  -DPAYLOAD_BASE=0xA8000000ULL -DPAYLOAD_MAX_SIZE=0x10000000ULL \
+  -I"$SYNC/loader" -c "$SYNC/loader/loader.c" -o "$LOADER_DIR/loader-nx789j-t155v4.obj"
+"$LLD_BIN" /subsystem:efi_application /entry:efi_main /nodefaultlib \
+  /base:0xA1000000 /out:"$LOADER_OUT" \
+  "$LOADER_DIR/loader-nx789j-t155v4.obj"
+LOADER_NM="$(/usr/bin/llvm-nm-18 "$LOADER_DIR/loader-nx789j-t155v4.obj")"
+for lsym in nx_bio_write_blocks nx_bio_flush_blocks nx_ufshc_write4k poweroff ufs_crc32; do
+  grep -q "[[:space:]]${lsym}$" <<< "$LOADER_NM" || {
+    echo "MISSING_LOADER_SYMBOL: $lsym" >&2; exit 1
+  }
+done
+CRC_IEEE="$(/usr/bin/llvm-objdump-18 -d "$LOADER_DIR/loader-nx789j-t155v4.obj" | grep -Ec '\bcrc32[bhwx]\b' || true)"
+CRC_CAST="$(/usr/bin/llvm-objdump-18 -d "$LOADER_DIR/loader-nx789j-t155v4.obj" | grep -Ec '\bcrc32c[bhwx]\b' || true)"
+L_FP_CNT="$(/usr/bin/llvm-objdump-18 -d "$LOADER_DIR/loader-nx789j-t155v4.obj" | grep -Ec $'\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b' || true)"
+test "$CRC_IEEE" -gt 0
+test "$CRC_CAST" -eq 0
+test "$L_FP_CNT" -eq 0
+grep -qa "bb_efs: loader DENY\[" "$LOADER_OUT"
+echo "  [LOADER] Rebuilt BB loader.efi OK ($(stat -c%s "$LOADER_OUT") B, ieee_crc32=$CRC_IEEE, crc32c=0, FP_ARITH=0, LOADER_EFS_GATE_OK)"
+'''
         repack_script = rf'''#!/usr/bin/env bash
 set -euo pipefail
 
@@ -852,6 +887,7 @@ RO_SENTINEL="$RO_BASE/xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.develop
 
 PRE_SENTINEL="$(stat -c '%Y %s' "$RO_SENTINEL")"
 echo "=== [REUSE 1/3] RO Sentinel (pre): $PRE_SENTINEL ==="
+{loader_rebuild_block}
 for req in "$K_OUT" "$LOADER_OUT" "$PACK/root-t155-fp.apfs" "$PACK/remote_meta.json" "$RO_BASE/tmp_test/trial-154-out/cmdline.txt"; do
   test -s "$req" || {{ echo "MISSING REUSE ARTIFACT: $req" >&2; exit 1; }}
 done
@@ -3394,6 +3430,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Reuse already-verified remote kernel, loader.efi, and root-t155-fp.apfs (only rebuild cmdline + payload + vendor_boot)",
     )
     ap.add_argument(
+        "--rebuild-loader",
+        action="store_true",
+        help="With --reuse-remote-rootfs, recompile loader-nx789j-t155v4.efi from $SYNC/loader/loader.c before repacking",
+    )
+    ap.add_argument(
         "--epoch",
         type=int,
         default=None,
@@ -3423,6 +3464,7 @@ def main(argv: list[str] | None = None) -> int:
         add_boot_args=args.add_boot_arg,
         drop_boot_args=args.drop_boot_arg,
         reuse_remote_rootfs=args.reuse_remote_rootfs,
+        rebuild_loader=args.rebuild_loader,
     )
 
     out_dir = args.out_dir

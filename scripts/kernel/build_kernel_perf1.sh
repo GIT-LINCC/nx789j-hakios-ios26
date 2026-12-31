@@ -74,6 +74,7 @@ REQUIRED_SYNC_SUBDIRS=(
 REQUIRED_SYNC_FILES=(
   "patches/apple-auth-store-v1-md.patch"
   "patches/xnu-12377/timebase-compat-32bit-w59.patch"
+  "patches/xnu-12377/ram-expand-bootstrap-w81.patch"
   "userland/cam3ad/cam3ad_csl_shim.h"
   "userland/cam3ad/cam3ad_csl_shim.c"
   "userland/cam3ad/cam3ad_swreg.h"
@@ -365,6 +366,7 @@ for req in \
   "$SRC/vfs-hide-jb-apps.patch" \
   "$SRC/vm-apple-protect-decrypt-err.patch" \
   "$SRC/timebase-compat-32bit-w59.patch" \
+  "$SRC/ram-expand-bootstrap-w81.patch" \
   "$SRC/added"; do
   if [ ! -e "$req" ]; then
     echo "ERROR: Missing required input: $req" >&2
@@ -473,7 +475,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     arm64-ssbs-ccidx-w50.patch \
     arm64-perf-w51.patch \
     cpumon-bg-fatal-w56.patch \
-    timebase-compat-32bit-w59.patch; do
+    timebase-compat-32bit-w59.patch \
+    ram-expand-bootstrap-w81.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -765,6 +768,64 @@ fi
 if ! grep -q "nx789j_timebase_info_compat(" "$XNU/osfmk/kern/clock.c"; then
   echo "  Applying timebase-compat-32bit-w59.patch (--fuzz=0) to osfmk/kern/clock.c"
   patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/timebase-compat-32bit-w59.patch"
+fi
+
+# Idempotently apply Wave-81 4K bootstrap page-table pool expansion (20 -> 40 pages, 160 KiB, + bounds guard)
+# & stock iPhone dedicated 64 GiB kernel heap KVA aperture [0xffffffe0_0000_0000, 0xfffffff0_0000_0000)
+if ! grep -q "BOOTSTRAP_TABLE_BYTES" "$XNU/osfmk/arm64/genassym.c" || \
+   ! grep -q "Lbootstrap_tables_exhausted" "$XNU/osfmk/arm64/start.s" || \
+   ! grep -q "ARM_PGBYTES \* 40" "$XNU/osfmk/arm/pmap/pmap.h" || \
+   ! grep -q "Wave-81: match stock iPhone KVA layout" "$XNU/osfmk/arm/pmap/pmap.h" || \
+   ! grep -q "Wave-81: align with stock iPhone (KTRR) KVA layout" "$XNU/osfmk/arm/pmap/pmap.c" || \
+   ! grep -q "pages_used \* ARM_PGBYTES > BOOTSTRAP_TABLE_SIZE" "$XNU/osfmk/arm64/arm_vm_init.c" || \
+   ! grep -q "Wave-81: populate L1->L2 tables for dedicated 64 GiB heap" "$XNU/osfmk/arm64/arm_vm_init.c"; then
+  echo "  Refreshing pmap.h / pmap.c / genassym.c / start.s / arm_vm_init.c before applying ram-expand-bootstrap-w81.patch"
+  for rf in osfmk/arm/pmap/pmap.h osfmk/arm/pmap/pmap.c osfmk/arm64/genassym.c osfmk/arm64/start.s osfmk/arm64/arm_vm_init.c; do
+    git --git-dir="$REF_GIT" show "HEAD:$rf" > "$XNU/$rf"
+  done
+  python3 - "$SRC" "$XNU" <<'PY'
+import subprocess, sys, tempfile
+from pathlib import Path
+src_dir, xnu = Path(sys.argv[1]), Path(sys.argv[2])
+targets = {
+    "osfmk/arm/pmap/pmap.h",
+    "osfmk/arm/pmap/pmap.c",
+    "osfmk/arm64/genassym.c",
+    "osfmk/arm64/start.s",
+    "osfmk/arm64/arm_vm_init.c",
+}
+for pname in (
+    "xnu-12377-nx789j.patch",
+    "pmap-splash-normal-nc-g10.patch",
+    "arm64-ssbs-ccidx-w50.patch",
+    "arm64-perf-w51.patch",
+    "ram-expand-bootstrap-w81.patch",
+):
+    pp = src_dir / pname
+    if not pp.is_file():
+        continue
+    lines = pp.read_text(encoding="utf-8").splitlines(keepends=True)
+    out, cur, cur_file = [], [], None
+    def flush():
+        if cur and cur_file in targets:
+            out.extend(cur)
+    for ln in lines:
+        if ln.startswith("diff ") or (ln.startswith("--- a/") and (not cur or not cur[-1].startswith("diff "))):
+            flush()
+            cur = [ln]
+            cur_file = ln[6:].strip().split("\t", 1)[0] if ln.startswith("--- a/") else None
+        else:
+            cur.append(ln)
+            if cur_file is None and ln.startswith("--- a/"):
+                cur_file = ln[6:].strip().split("\t", 1)[0]
+    flush()
+    if out:
+        with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as tf:
+            tf.writelines(out)
+            tp = tf.name
+        subprocess.run(["patch", "-p1", "--fuzz=0", "-s", "-d", str(xnu), "-i", tp], check=True)
+        Path(tp).unlink()
+PY
 fi
 
 # Idempotently apply Wave-46 AST_QUANTUM Perf->Prime compute-burst upmigration & base_pri QoS hook
@@ -1597,6 +1658,7 @@ groups = {
         "_redwood_adsp_stop",
         "_hakios_dada_camera_init",
         "_gARM_FEAT_TLBIRANGE",
+        "_bootstrap_pagetables",
     ],
 }
 
@@ -1612,6 +1674,16 @@ for grp, req in groups.items():
 if missing_total:
     sys.exit(1)
 PY
+
+# Verify Wave-81 4K bootstrap page-table pool compiled at 40 pages (163840 bytes)
+ASSYM_FILE="$OBJ/osfmk/DEVELOPMENT/assym.s"
+test -f "$ASSYM_FILE"
+grep -qE '^#define[[:space:]]+BOOTSTRAP_TABLE_BYTES[[:space:]]+163840$' "$ASSYM_FILE" || {
+  echo "ERROR: Expected BOOTSTRAP_TABLE_BYTES=163840 in $ASSYM_FILE" >&2
+  grep -E 'BOOTSTRAP_TABLE_BYTES' "$ASSYM_FILE" >&2 || true
+  exit 1
+}
+echo "  BOOTSTRAP_TABLE_OK: BOOTSTRAP_TABLE_BYTES=163840 (40 x 4 KiB pages)"
 
 TEST_FAIL=0
 if [ "$SKIP_TESTS" -eq 0 ]; then

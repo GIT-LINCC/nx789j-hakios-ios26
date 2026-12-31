@@ -1,0 +1,171 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 4d388c1..b8d50db 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2668,46 +2668,15 @@ pmap_virtual_region(
+ 		ret = TRUE;
+ 	}
+ #else /* !defined(ARM_LARGE_MEMORY) */
+-	unsigned long low_global_vr_mask = 0;
+-	vm_map_size_t low_global_vr_size = 0;
+-
++	/*
++	 * Wave-81: align with stock iPhone (KTRR) KVA layout -- reserve the upper 48 GiB
++	 * [LOW_GLOBAL_BASE_ADDRESS, VM_MAX_KERNEL_ADDRESS] for LOW_GLOBALS, kernel text/data,
++	 * physmap, and early boot mappings so kernel_map gets a dedicated contiguous 64 GiB
++	 * heap [VM_MIN_KERNEL_ADDRESS, LOW_GLOBAL_BASE_ADDRESS) for 12-16 GiB DRAM.
++	 */
+ 	if (region_select == 0) {
+-		/* Round to avoid overlapping with the V=P area; round to at least the L2 block size. */
+-		if (!TEST_PAGE_SIZE_4K) {
+-			*startp = gVirtBase & 0xFFFFFFFFFE000000;
+-			*size = ((virtual_space_start - (gVirtBase & 0xFFFFFFFFFE000000)) + ~0xFFFFFFFFFE000000) & 0xFFFFFFFFFE000000;
+-		} else {
+-			*startp = gVirtBase & 0xFFFFFFFFFF800000;
+-			*size = ((virtual_space_start - (gVirtBase & 0xFFFFFFFFFF800000)) + ~0xFFFFFFFFFF800000) & 0xFFFFFFFFFF800000;
+-		}
+-		ret = TRUE;
+-	}
+-	if (region_select == 1) {
+-		*startp = VREGION1_START;
+-		*size = VREGION1_SIZE;
+-		ret = TRUE;
+-	}
+-	/* We need to reserve a range that is at least the size of an L2 block mapping for the low globals */
+-	if (!TEST_PAGE_SIZE_4K) {
+-		low_global_vr_mask = 0xFFFFFFFFFE000000;
+-		low_global_vr_size = 0x2000000;
+-	} else {
+-		low_global_vr_mask = 0xFFFFFFFFFF800000;
+-		low_global_vr_size = 0x800000;
+-	}
+-
+-	if (((gVirtBase & low_global_vr_mask) != LOW_GLOBAL_BASE_ADDRESS) && (region_select == 2)) {
+-		*startp = LOW_GLOBAL_BASE_ADDRESS;
+-		*size = low_global_vr_size;
+-		ret = TRUE;
+-	}
+-
+-	if (region_select == 3) {
+-		/* In this config, we allow the bootstrap mappings to occupy the same
+-		 * page table pages as the heap.
+-		 */
+-		*startp = VM_MIN_KERNEL_ADDRESS;
+-		*size = LOW_GLOBAL_BASE_ADDRESS - *startp;
++		*startp = LOW_GLOBAL_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK;
++		*size = ((VM_MAX_KERNEL_ADDRESS + 1 - *startp) & ~PAGE_MASK);
+ 		ret = TRUE;
+ 	}
+ #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 354757a..cd4872f 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -117,12 +117,13 @@
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ /*
+- * With 4K pages every GB of DRAM costs one L2 page in each of the two
+- * bootstrap mappings (start.s maps all of memSize). Apple sized this for a
+- * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
+- * several GB next to the kernel.
++ * Wave-81: With 4K hardware pages every 1 GiB of DRAM costs one L2 page in
++ * each of the two bootstrap mappings (V=P and KVA, start.s maps all of
++ * memSize). 40 pages (160 KiB) = 2 L1 roots + 38 L2 pages, safely covering
++ * up to 16 GiB contiguous DRAM even with 1 GiB straddling and KASLR/static
++ * overhead (12.69 GiB on NX789J uses <= 32 pages).
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
+ typedef uint64_t tt_entry_t; /* translation table entry type */
+@@ -258,7 +259,12 @@ typedef struct pmap_cpu_data pmap_cpu_data_t;
+ /* For large memory systems with no KTRR/CTRR such as virtual machines */
+ #define KERNEL_PMAP_HEAP_RANGE_START (VM_MIN_KERNEL_AND_KEXT_ADDRESS+ARM_TT_L1_SIZE)
+ #else
+-#define KERNEL_PMAP_HEAP_RANGE_START LOW_GLOBAL_BASE_ADDRESS
++/*
++ * Wave-81: match stock iPhone KVA layout -- place the kernel heap in the dedicated
++ * 64 GiB [VM_MIN_KERNEL_ADDRESS, LOW_GLOBAL_BASE_ADDRESS) aperture below LOW_GLOBALS
++ * instead of crowding physmap (12.69+ GiB), zones (24 GiB), and compressor inside 48 GiB.
++ */
++#define KERNEL_PMAP_HEAP_RANGE_START VM_MIN_KERNEL_AND_KEXT_ADDRESS
+ #endif
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+ 
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 756af52..9c94eca 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1922,7 +1922,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	size_t l1_entries = 1 + ((bytes_mapped + ARM_TT_L1_SIZE - 1) / ARM_TT_L1_SIZE);
+ 	/* 1 L1 each for V=P and KVA, plus 1 page for each L2 */
+ 	size_t pages_used = 2 * (l1_entries + 1);
+-	if (pages_used > BOOTSTRAP_TABLE_SIZE) {
++	if (pages_used * ARM_PGBYTES > BOOTSTRAP_TABLE_SIZE) {
+ 		panic("BOOTSTRAP_TABLE_SIZE too small for memory config");
+ 	}
+ #endif
+@@ -2333,6 +2333,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(ARM_LARGE_MEMORY)
+ 	/* For large memory systems with no KTRR/CTRR such as virtual machines */
+ 	init_ptpages(cpu_tte, KERNEL_PMAP_HEAP_RANGE_START & ~ARM_TT_L1_OFFMASK, VM_MAX_KERNEL_ADDRESS, FALSE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++#else // !defined(ARM_LARGE_MEMORY)
++	/* Wave-81: populate L1->L2 tables for dedicated 64 GiB heap [VM_MIN_KERNEL_ADDRESS, LOW_GLOBAL_BASE_ADDRESS) */
++	va_l1 = VM_MIN_KERNEL_ADDRESS & ~ARM_TT_L1_OFFMASK;
++	init_ptpages(cpu_tte, VM_MIN_KERNEL_ADDRESS & ~ARM_TT_L1_OFFMASK, VM_MAX_KERNEL_ADDRESS, FALSE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ #endif
+ #endif // defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ 
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+index 43b73c0..e80e5f7 100644
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -300,6 +300,7 @@ main(int     argc,
+ 
+ 
+ 	DECLARE("PGBYTES", ARM_PGBYTES);
++	DECLARE("BOOTSTRAP_TABLE_BYTES", BOOTSTRAP_TABLE_SIZE);
+ 	DECLARE("PGSHIFT", ARM_PGSHIFT);
+ 
+ 	DECLARE("VM_MIN_KERNEL_ADDRESS", VM_MIN_KERNEL_ADDRESS);
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 4933873..cb4fbfc 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -592,6 +592,10 @@ start_cpu:
+ 
+ 	/* allocate an L2 table */
+ 3:	add	$4, $4, PGBYTES
++	/* Wave-81: refuse before a new L2 table can overwrite kernel globals. */
++	add	$6, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
++	cmp	$4, $6
++	b.hs	Lbootstrap_tables_exhausted
+ 
+ 	/* create_l1_table_entry(virt_base, L1 table, L2 table, scratch1, scratch2, scratch3) */
+ 	create_l1_table_entry	$0, $3, $4, $6, $7, $8
+@@ -723,8 +727,8 @@ LEXT(start_first_cpu)
+ 	// Invalidate all entries in the bootstrap page tables
+ 	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
+ 	mov		x1, x25								// Start at V=P pagetable root
+-	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
+-	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
++	mov		x2, #(BOOTSTRAP_TABLE_BYTES / PGBYTES)
++	lsl		x2, x2, #(PGSHIFT - TTE_SHIFT)		// Clear the whole reserved bootstrap pool
+ 
+ Linvalidate_bootstrap:							// do {
+ 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
+@@ -808,6 +812,12 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++	b		Lbootstrap_tables_ready
++Lbootstrap_tables_exhausted:
++	// MMU is still off; halt before overwriting globals beyond bootstrap_pagetables.
++	b		Lbootstrap_tables_exhausted
++Lbootstrap_tables_ready:
++
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 

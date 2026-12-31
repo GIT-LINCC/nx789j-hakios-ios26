@@ -28,7 +28,10 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define KERNEL_VIRT_BASE    0xFFFFFFF004000000ULL /* boot_args.virtBase */
 #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
 #define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
-#define MAX_MEM_SIZE        0x1F0000000ULL        /* 7.75 GB (dada has 9 in one piece); the kernel's bootstrap page tables cover 8 */
+#define LEGACY_MAX_MEM_SIZE 0x1F0000000ULL        /* 7.75 GB legacy cap (old 20-page bootstrap pool) */
+#define MAX_MEM_SIZE        0x380000000ULL        /* 14.0 GB cap (Wave-81: 40-page bootstrap pool covers up to 16+ GB; auto-clamped to actual UEFI contiguous block, ~12.69 GB on 16 GB NX789J) */
+#define MAXMEM_MB_MIN_W81   256ULL
+#define MAXMEM_MB_MAX_W81   16384ULL
 /*
  * A root image too big for the payload area is placed here, at a fixed
  * offset inside the kernel's memory window, once; it then survives any
@@ -6598,14 +6601,236 @@ print_memory_map(void)
 #define LOW_DMA_SIZE        0x8000000ULL    /* 128 MB: the sound (64 KiB), the Wi-Fi chip's firmware, its memory and rings, the driver's buffers (124 MB from 4 MB on; 60 ran out before the first receive buffers: run wifi22) */
 static uint64_t low_dma;
 
+/* W81_RAM_WINDOW_PURE_START */
+#define W81_MAX_CONV_SPANS  128u
+
+struct loader_mem_span_w81 {
+	uint64_t base;
+	uint64_t size;
+};
+
+/*
+ * Parse optional boot-arg escape hatch "maxmem_mb=<MB>" (0 = unset / auto full capacity).
+ * Allows zero-rebuild fallback (e.g. maxmem_mb=7936 -> exact 7.75 GiB legacy window) with
+ * zero default cmdline byte overhead.
+ */
+static uint64_t
+loader_parse_maxmem_mb_w81(const char *cmdline)
+{
+	uint64_t found = 0ULL;
+
+	if (cmdline == NULL) {
+		return 0ULL;
+	}
+	for (const char *c = cmdline; *c != '\0'; c++) {
+		static const char key[11] = "maxmem_mb=";
+		int match = 1;
+
+		if (c != cmdline && c[-1] != ' ') {
+			continue;
+		}
+		for (int i = 0; i < 10; i++) {
+			if (c[i] != key[i]) {
+				match = 0;
+				break;
+			}
+		}
+		if (!match) {
+			continue;
+		}
+		const char *p = c + 10;
+		if (*p < '0' || *p > '9') {
+			continue;
+		}
+		uint64_t val = 0ULL;
+		while (*p >= '0' && *p <= '9') {
+			uint64_t digit = (uint64_t)(*p - '0');
+			if (val > MAXMEM_MB_MAX_W81) {
+				val = MAXMEM_MB_MAX_W81 + 1ULL;
+			} else {
+				val = val * 10ULL + digit;
+			}
+			p++;
+		}
+		if (*p != '\0' && *p != ' ') {
+			continue;
+		}
+		if (val == 0ULL) {
+			found = 0ULL;
+		} else if (val < MAXMEM_MB_MIN_W81) {
+			found = MAXMEM_MB_MIN_W81;
+		} else if (val > MAXMEM_MB_MAX_W81) {
+			found = MAXMEM_MB_MAX_W81;
+		} else {
+			found = val;
+		}
+	}
+	return found;
+}
+
+/*
+ * Clamp a candidate contiguous RAM window to the active ceiling (default MAX_MEM_SIZE, or
+ * explicit maxmem_mb_arg within [256, 16384] MiB) and round down to base_align (32 MiB).
+ */
+static uint64_t
+loader_clamp_window_size_w81(uint64_t avail_size, uint64_t default_cap,
+    uint64_t maxmem_mb_arg, uint64_t base_align)
+{
+	if (base_align == 0ULL || (base_align & (base_align - 1ULL)) != 0ULL) {
+		return 0ULL;
+	}
+	uint64_t cap = default_cap;
+	if (maxmem_mb_arg != 0ULL) {
+		uint64_t mb = maxmem_mb_arg;
+		if (mb < MAXMEM_MB_MIN_W81) {
+			mb = MAXMEM_MB_MIN_W81;
+		} else if (mb > MAXMEM_MB_MAX_W81) {
+			mb = MAXMEM_MB_MAX_W81;
+		}
+		cap = mb << 20;
+	}
+	uint64_t out = avail_size > cap ? cap : avail_size;
+	out &= ~(base_align - 1ULL);
+	return out;
+}
+
+static void
+loader_trim_and_align_span_w81(uint64_t lo, uint64_t hi, uint64_t pay_lo, uint64_t pay_hi,
+    uint64_t base_align, uint64_t *out_base, uint64_t *out_size)
+{
+	*out_base = 0ULL;
+	*out_size = 0ULL;
+	if (hi <= lo || base_align == 0ULL || (base_align & (base_align - 1ULL)) != 0ULL) {
+		return;
+	}
+	/* Stay clear of the reserved payload region if UEFI reports it as conventional RAM. */
+	if (pay_hi > pay_lo && lo < pay_hi && hi > pay_lo) {
+		uint64_t left = pay_lo > lo ? (pay_lo - lo) : 0ULL;
+		uint64_t right = hi > pay_hi ? (hi - pay_hi) : 0ULL;
+		if (left > right) {
+			hi = pay_lo;
+		} else {
+			lo = pay_hi;
+		}
+	}
+	uint64_t mask = base_align - 1ULL;
+	if (lo > (~0ULL - mask)) {
+		return;
+	}
+	lo = (lo + mask) & ~mask;
+	hi &= ~mask;
+	if (hi > lo) {
+		*out_base = lo;
+		*out_size = hi - lo;
+	}
+}
+
+/*
+ * Select both the largest contiguous EfiConventionalMemory window after coalescing adjacent
+ * descriptors (best_merged) and the largest single uncoalesced descriptor (best_single) for
+ * fail-safe fallback if a non-standard UEFI rejects cross-descriptor AllocateAddress.
+ */
+static void
+loader_select_window_spans_w81(const struct loader_mem_span_w81 *raw_spans, uint32_t count,
+    uint64_t pay_lo, uint64_t pay_hi, uint64_t base_align,
+    struct loader_mem_span_w81 *scratch, uint32_t scratch_cap,
+    struct loader_mem_span_w81 *best_merged, struct loader_mem_span_w81 *best_single)
+{
+	best_merged->base = 0ULL;
+	best_merged->size = 0ULL;
+	best_single->base = 0ULL;
+	best_single->size = 0ULL;
+
+	if (raw_spans == NULL || count == 0u || scratch == NULL || scratch_cap == 0u) {
+		return;
+	}
+	uint32_t n = 0u;
+	for (uint32_t i = 0u; i < count; i++) {
+		uint64_t lo = raw_spans[i].base;
+		uint64_t sz = raw_spans[i].size;
+		if (sz == 0ULL || lo > (~0ULL - sz)) {
+			continue;
+		}
+		uint64_t hi = lo + sz;
+		uint64_t s_base = 0ULL, s_size = 0ULL;
+		loader_trim_and_align_span_w81(lo, hi, pay_lo, pay_hi, base_align, &s_base, &s_size);
+		if (s_size > best_single->size) {
+			best_single->base = s_base;
+			best_single->size = s_size;
+		}
+		if (n < scratch_cap) {
+			scratch[n].base = lo;
+			scratch[n].size = sz;
+			n++;
+		} else {
+			/* Keep the largest scratch_cap spans so huge blocks are never evicted by fragments. */
+			uint32_t min_idx = 0u;
+			for (uint32_t j = 1u; j < n; j++) {
+				if (scratch[j].size < scratch[min_idx].size) {
+					min_idx = j;
+				}
+			}
+			if (sz > scratch[min_idx].size) {
+				scratch[min_idx].base = lo;
+				scratch[min_idx].size = sz;
+			}
+		}
+	}
+	if (n == 0u) {
+		return;
+	}
+	/* Insertion sort by base address ascending. */
+	for (uint32_t i = 1u; i < n; i++) {
+		struct loader_mem_span_w81 key = scratch[i];
+		uint32_t j = i;
+		while (j > 0u && scratch[j - 1u].base > key.base) {
+			scratch[j] = scratch[j - 1u];
+			j--;
+		}
+		scratch[j] = key;
+	}
+	/* Coalesce adjacent/overlapping spans and evaluate each contiguous run. */
+	uint64_t run_lo = scratch[0].base;
+	uint64_t run_hi = scratch[0].base + scratch[0].size;
+	for (uint32_t i = 1u; i < n; i++) {
+		uint64_t lo = scratch[i].base;
+		uint64_t hi = lo + scratch[i].size;
+		if (lo <= run_hi) {
+			if (hi > run_hi) {
+				run_hi = hi;
+			}
+		} else {
+			uint64_t m_base = 0ULL, m_size = 0ULL;
+			loader_trim_and_align_span_w81(run_lo, run_hi, pay_lo, pay_hi, base_align, &m_base, &m_size);
+			if (m_size > best_merged->size) {
+				best_merged->base = m_base;
+				best_merged->size = m_size;
+			}
+			run_lo = lo;
+			run_hi = hi;
+		}
+	}
+	uint64_t m_base = 0ULL, m_size = 0ULL;
+	loader_trim_and_align_span_w81(run_lo, run_hi, pay_lo, pay_hi, base_align, &m_base, &m_size);
+	if (m_size > best_merged->size) {
+		best_merged->base = m_base;
+		best_merged->size = m_size;
+	}
+}
+/* W81_RAM_WINDOW_PURE_END */
+
 static int
 choose_window(const struct payload_info *pi)
 {
 	static uint8_t map_buf[65536];
+	static struct loader_mem_span_w81 raw_spans[W81_MAX_CONV_SPANS];
+	static struct loader_mem_span_w81 sort_spans[W81_MAX_CONV_SPANS];
 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
 	uint32_t desc_ver;
 	uint64_t best_base = 0, best_size = 0;
 	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
+	uint32_t span_count = 0u;
+	struct loader_mem_span_w81 best_merged, best_single;
 
 	if (win_size != 0) {
 		return 1;
@@ -6617,37 +6842,69 @@ choose_window(const struct payload_info *pi)
 	}
 	for (uint64_t off = 0; off < map_size; off += desc_size) {
 		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
-		if (d->type != EfiConventionalMemory) {
+		if (d->type != EfiConventionalMemory || d->pages == 0) {
 			continue;
 		}
-		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
-		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
-		if (lo < pay_hi && hi > pay_lo) {
-			if (pay_lo - lo > hi - pay_hi && pay_lo > lo) {
-				hi = pay_lo;
-			} else {
-				lo = pay_hi;
+		uint64_t lo = d->phys_start;
+		uint64_t sz = d->pages << 12;
+		if (lo > (~0ULL - sz)) {
+			continue;
+		}
+		if (span_count < W81_MAX_CONV_SPANS) {
+			raw_spans[span_count].base = lo;
+			raw_spans[span_count].size = sz;
+			span_count++;
+		} else {
+			uint32_t min_idx = 0u;
+			for (uint32_t j = 1u; j < span_count; j++) {
+				if (raw_spans[j].size < raw_spans[min_idx].size) {
+					min_idx = j;
+				}
+			}
+			if (sz > raw_spans[min_idx].size) {
+				raw_spans[min_idx].base = lo;
+				raw_spans[min_idx].size = sz;
 			}
 		}
-		lo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
-		hi &= ~(BASE_ALIGN - 1);
-		if (hi > lo && hi - lo > best_size) {
-			best_base = lo;
-			best_size = hi - lo;
-		}
 	}
-	print("largest free block %x size %x\n", best_base, best_size);
+	loader_select_window_spans_w81(raw_spans, span_count, pay_lo, pay_hi, BASE_ALIGN,
+	    sort_spans, W81_MAX_CONV_SPANS, &best_merged, &best_single);
+	print("largest free block %x size %x (single %x size %x)\n",
+	    best_merged.base, best_merged.size, best_single.base, best_single.size);
+
+	uint64_t maxmem_mb = loader_parse_maxmem_mb_w81(pi->cmdline);
 	if (pi->forced_base != 0) {
 		best_base = pi->forced_base;
-		best_size = MAX_MEM_SIZE;
+		best_size = loader_clamp_window_size_w81(MAX_MEM_SIZE, MAX_MEM_SIZE, maxmem_mb, BASE_ALIGN);
+	} else {
+		best_base = best_merged.base;
+		best_size = loader_clamp_window_size_w81(best_merged.size, MAX_MEM_SIZE, maxmem_mb, BASE_ALIGN);
 	}
-	if (best_size > MAX_MEM_SIZE) {
-		best_size = MAX_MEM_SIZE;
+	if (maxmem_mb != 0ULL) {
+		print("ram window: maxmem_mb=%d -> %x (%d MB)\n", maxmem_mb, best_size, best_size >> 20);
+	}
+	if (best_size == 0ULL) {
+		print("no usable RAM window found\n");
+		return 0;
 	}
 	/* UEFI stays alive while the kernel runs, so the kernel must own all of its window. */
 	uint64_t claim = best_base;
 	efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, best_size >> 12, &claim);
-	print("phys window %x size %x, claim status %x\n", best_base, best_size, s);
+	print("phys window %x size %x (%d MB), claim status %x\n", best_base, best_size, best_size >> 20, s);
+	if (EFI_ERROR(s) && pi->forced_base == 0 && best_single.size != 0ULL &&
+	    (best_single.base != best_base || best_single.size != best_merged.size)) {
+		uint64_t fb_base = best_single.base;
+		uint64_t fb_size = loader_clamp_window_size_w81(best_single.size, MAX_MEM_SIZE, maxmem_mb, BASE_ALIGN);
+		if (fb_size != 0ULL) {
+			claim = fb_base;
+			s = BS->allocate_pages(AllocateAddress, EfiLoaderData, fb_size >> 12, &claim);
+			print("phys window fallback %x size %x (%d MB), claim status %x\n", fb_base, fb_size, fb_size >> 20, s);
+			if (!EFI_ERROR(s)) {
+				best_base = fb_base;
+				best_size = fb_size;
+			}
+		}
+	}
 	if (EFI_ERROR(s)) {
 		return 0;
 	}
