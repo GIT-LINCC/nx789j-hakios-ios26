@@ -153,6 +153,24 @@
   - **背景与上游现状**：当前采用常驻 UEFI 托管架构（Core 0 运行原厂 UEFI 负责 5 s 看门狗喂狗、UFS 邮箱回退、安全返回/双系统切换，并已由 `core0_idle=2` 实现空载 PSCI C4/CL5 深睡），XNU 运行 7 核（5 Perf + 2 Prime）；直系上游 `oosexgang/hakios-xnu-kernel` 截至 `2026-12-31` 仍沿用该常驻架构，而 `UniXNU` + `DarwinBoot` 路线通过调用 `ExitBootServices()` 彻底卸载 UEFI 已在多款 SM8550/SM8750 设备上跑通全 8 核。
   - **归档远期原因（ROI 权衡）**：物理 Core 0 为 Perf 核，启用后单核性能 0 提升、满载多核极限理论仅增 `+10% ~ +12%`，却需全量重构引导交接链（解决高通 ABL `ExitBootServices` 关屏/断时钟、脱离 UEFI 独立接管 WDT/重启/全量 UFS 写与主核 PAC 密钥初始化，且放弃常驻 UEFI 崩溃兜底）；暂列远期待办（高 ROI 的 `12.69 GiB` 大内存扩容已于 Wave-81 落地）。
 
+- [ ] **P3-8h. 系统内置创作/媒体编辑与视图异常修复（照片标记 / Watch 表盘 / 预览文档）**
+  - [ ] **照片（Photos）画笔标记保存后变纯灰白且编辑异常**：用画笔标记（Markup）保存后图片整张变为纯灰白，且后续再次编辑该图出现各种问题（待排查 Markup / CoreImage / NativeMetal 合成导出、HEIC/JPEG 编码与 `assetsd` 编辑数据落盘）。
+  - [ ] **Watch 表盘全黑转圈**：Watch App 表盘界面持续全黑转圈（待排查 `NanoTimeKit` / RenderBox / Metal 渲染路径及相关守护进程/资源）。
+  - [ ] **预览（Preview）新建文档与扫描文稿不可用**：新建文档与扫描文稿均无法使用，并提示「App 不可用」（待排查 `Preview` / `DocumentCamera` / FileProvider 扩展注册、`inject_fp26` 及 LaunchDaemon 依赖）。
+
+- [ ] **P3-8i. Apple 生态内容商店类 App 联网页面适配（游戏 / 播客 / 图书）**（`inject_store26.m` / `etc/inject.conf`）
+  - [ ] **游戏（Games）前几个页面无法连接**：排查 `Games` / `gamed` 的 `AMS` 签名、Media Token、storefront 及 `amp-api` 连通性。
+  - [ ] **播客（Podcasts）部分页面无法连接**：排查 `Podcasts` 若干无法连接页面的 `AMS` 签名、Token、storefront 或 HTTP/3 兼容问题。
+  - [ ] **图书（Books）书店页面异常**：排查 `Books` 书店页面的 `AMS` 签名、storefront 与 `amp-api` 加载问题。
+
+- [ ] **P3-8j. 系统内置协同与工具类 App 适配（提醒事项 / 家庭 / 查找非 SEP 功能）**（`sysopt_rootfs_patch.py` / `LaunchDaemons` / `inject_store26.m`）
+  - [ ] **提醒事项（Reminders）异常**：排查 `remindd`、本地数据库/iCloud 同步及关联守护进程状态。
+  - [ ] **家庭（Home）异常**：排查家庭 App 故障并评估 `com.apple.homed`（v56 CloudKit 风暴治理中被禁用）按需安全恢复边界。
+  - [ ] **查找（Find My）非 SEP 功能**：排查并恢复查找 App 中不依赖 SEP 硬件的功能与相关守护进程/定位展示链路。
+
+- [ ] **P3-8k. 第三方应用专项：Triangle 卡第一屏排查**
+  - [ ] **Triangle 卡第一屏**：真机复现并采集进程栈、`NativeMetal` vs `m2v` A/B 对照、日志与网络/权限状态，定位卡死首屏的根因并修复。
+
 - [ ] **P4-9. 相机影像全链路对齐原厂（置底最后处理）**（`cam3ad` / `hakios_dada_camera.c` / `camera_*`）
   - **目标**：严格遵循 [CAMERA_STOCK_PARITY_RULES.md](cam_eval/CAMERA_STOCK_PARITY_RULES.md)，补齐主摄 OIS 光学防抖闭环、户外逆光/极暗夜景/人像及 M4 OFE+IPE 参数包对齐原厂（5 级同 RAW 对账 `SSIM >= 0.92`, `ΔE00 < 2.5`；需真机连线同步采集原厂安卓同机位 RAW）。
 
