@@ -596,6 +596,10 @@ static volatile uint32_t g_stat_gp_wait_us_w73;    /* w73: last measured mean GP
 static volatile uint64_t g_stat_gp_ddr_saved_w73;  /* w73: ticks where peak 0x3fff DDR was relaxed to active_ib */
 static volatile uint64_t g_stat_gp_cpu_saved_w73;  /* w73: ticks where CPU GPU-feed floor was scaled to real demand */
 static volatile uint64_t g_stat_gp_releases_w73;   /* w73: fast/window upward releases on load or FPS pressure */
+static volatile int      g_cpu_full_headroom_w80 = 1; /* w80: 0=legacy static profile=1 cap, 1=generic on-demand full headroom */
+static volatile uint64_t g_stat_w80_perf_unlocks;  /* w80: ticks where Perf unlocked 3.07 -> 3.53 GHz on compute_burst */
+static volatile uint64_t g_stat_w80_prime_unlocks; /* w80: ticks where Prime unlocked 3.51 -> 4.09/4.20/4.32 GHz */
+static volatile uint64_t g_stat_w80_ddr_kept;      /* w80: ticks where pure-CPU compute_burst kept peak 0x3fff DDR */
 
 static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
 static inline bool dada_gpu_burst_sched_lease_allowed_w32(bool gov_running, bool panel_dark,
@@ -5687,6 +5691,199 @@ dada_batt_therm_caps_w73(uint32_t tier, bool w73_en, int profile, int fan_duty, 
 }
 /* ---- End pure Wave-73 frame-paced 30/60/90/120 FPS gaming efficiency governor ---- */
 
+/* ---- Pure Wave-80 generic on-demand CPU full headroom & pure-CPU DDR preservation (host-testable, FP_ARITH=0) ---- */
+/*
+ * Physics-driven generic CPU & DDR policy (100% workload-agnostic, zero app/benchmark whitelisting):
+ *   1. Idle / light UI / reading / video / dark standby keep compute_burst == false (Wave-72
+ *      frequency-scaled demand gate), preserving 100% of Perf 384 MHz / Prime CL5 / DDR 0x600 savings.
+ *   2. Any genuine sustained heavy CPU workload (compute_burst == true: heavy games, loading/shader
+ *      compile, video export, compilation, or CPU benchmarks) in default profile=1 unlocks hardware
+ *      sustained headroom (Perf 3.53 GHz, Prime 2T+ 4.09 GHz with smooth 3.80/3.51 GHz thermal glide)
+ *      and fan-aware 1T Prime turbo (92/98/101 C with fan >= 40%, 88/93/97 C passive) instead of
+ *      ignoring the active RedMagic fan or clamping at a static 3.07/3.51 GHz wall.
+ *   3. Strictly subordinate to per-domain TSENS junction limits, Wave-66/73 6-tier smooth chassis
+ *      thermal envelope (batt_therm_lvl == 0 && batt_cap_khz == 0), battery temp gate (<40.0 C passive,
+ *      <41.5 C fan), cold-boot <45 s envelope, and panel_dark == false.
+ *   4. Preserves peak 0x3fff LPDDR5X for cool pure-CPU compute bursts (game_pace_cap == 0) while
+ *      retaining 100% of Wave-73 frame-paced (30/60/90/120 FPS) gaming DDR savings.
+ */
+#define DADA_CPU_W80_BATT_PAS_DC        400     /* <40.0 C passive battery gate (under W73 T1 40.8 C) */
+#define DADA_CPU_W80_PERF_FAN_DC        980     /* <98.0 C Perf junction for 3.53 GHz with active fan */
+#define DADA_CPU_W80_PERF_PAS_DC        930     /* <93.0 C Perf junction for 3.53 GHz passive */
+#define DADA_CPU_W80_PRIME_MC_L13_FAN   990     /* <99.0 C Prime MC junction for 4.09 GHz with fan */
+#define DADA_CPU_W80_PRIME_MC_L12_FAN   1020    /* <102.0 C Prime MC junction for 3.80 GHz with fan */
+#define DADA_CPU_W80_PRIME_MC_L13_PAS   940     /* <94.0 C Prime MC junction for 4.09 GHz passive */
+#define DADA_CPU_W80_PRIME_MC_L12_PAS   970     /* <97.0 C Prime MC junction for 3.80 GHz passive */
+#define DADA_CPU_W80_PRIME_MC_L12_KHZ   3801600u/* SM8750 Prime L12 smooth intermediate OPP */
+#define DADA_CPU_W80_PRIME_1T_L15_PAS   880     /* <88.0 C passive 1T 4.32 GHz glide (vs W52 82 C cliff) */
+#define DADA_CPU_W80_PRIME_1T_L14_PAS   930     /* <93.0 C passive 1T 4.20 GHz glide */
+#define DADA_CPU_W80_PRIME_1T_L13_PAS   970     /* <97.0 C passive 1T 4.09 GHz glide */
+
+static inline uint32_t
+dada_cpu_burst_cap_w80(bool full_headroom, bool turbo_en, int profile, uint32_t domain,
+    bool panel_dark, bool compute_burst, uint32_t cur_cap, uint32_t top_sustained,
+    uint32_t hw_sustained, uint32_t levels, const uint32_t *khz, uint32_t override_khz,
+    uint32_t perf_busy_sum, uint32_t prime_busy_sum, int32_t dom_temp_dc, int32_t batt_dc,
+    uint32_t batt_therm_lvl, uint32_t batt_cap_khz, int fan_duty,
+    bool *perf_unlocked_out, bool *prime_unlocked_out)
+{
+	if (perf_unlocked_out != NULL) {
+		*perf_unlocked_out = false;
+	}
+	if (prime_unlocked_out != NULL) {
+		*prime_unlocked_out = false;
+	}
+	if (!full_headroom) {
+		if (domain == 1u) {
+			return dada_cpu_prime_sc_turbo_cap_w52(turbo_en, profile, panel_dark,
+			    compute_burst, cur_cap, top_sustained, hw_sustained, levels, khz,
+			    override_khz, perf_busy_sum, prime_busy_sum, dom_temp_dc, batt_dc,
+			    batt_therm_lvl, fan_duty);
+		}
+		return cur_cap;
+	}
+	if (panel_dark || override_khz != 0u || batt_therm_lvl != 0u || batt_cap_khz != 0u ||
+	    khz == NULL || levels == 0u || (profile != 1 && profile != 2) || domain > 1u) {
+		return cur_cap;
+	}
+	if (profile == 1 && !compute_burst) {
+		return cur_cap;
+	}
+	if (cur_cap < top_sustained || cur_cap >= levels) {
+		return cur_cap;
+	}
+	bool active_fan = (fan_duty >= 40);
+	int32_t batt_lim = active_fan ? DADA_PRIME_TURBO_BATT_FAN_W52 : DADA_CPU_W80_BATT_PAS_DC;
+	if (batt_dc > -2000 && batt_dc < 1500 && batt_dc >= batt_lim) {
+		return cur_cap;
+	}
+	bool valid_t = (dom_temp_dc > -2000 && dom_temp_dc < 1500);
+	uint32_t max_hw = (hw_sustained < levels) ? hw_sustained : (levels - 1u);
+
+	if (domain == 0u) {
+		if (profile != 1 || max_hw <= cur_cap) {
+			return cur_cap;
+		}
+		int32_t perf_lim = active_fan ? DADA_CPU_W80_PERF_FAN_DC : DADA_CPU_W80_PERF_PAS_DC;
+		if (valid_t && dom_temp_dc >= perf_lim) {
+			return cur_cap;
+		}
+		if (perf_unlocked_out != NULL) {
+			*perf_unlocked_out = true;
+		}
+		return max_hw;
+	}
+
+	/* domain == 1u (Prime): fan-aware 1T 4.32->4.20->4.09 GHz glide OR 2T+ 4.09->3.80->3.51 GHz glide */
+	bool is_1t = (prime_busy_sum <= 1250u && perf_busy_sum <= 1500u);
+	uint32_t target_khz = 0u;
+	uint32_t top = levels - 1u;
+
+	if (is_1t && turbo_en) {
+		int32_t l15_lim = active_fan ? DADA_PRIME_TURBO_L15_FAN_DC_W52 : DADA_CPU_W80_PRIME_1T_L15_PAS;
+		int32_t l14_lim = active_fan ? DADA_PRIME_TURBO_L14_FAN_DC_W52 : DADA_CPU_W80_PRIME_1T_L14_PAS;
+		int32_t l13_lim = active_fan ? DADA_PRIME_TURBO_L13_FAN_DC_W52 : DADA_CPU_W80_PRIME_1T_L13_PAS;
+		if (!valid_t || dom_temp_dc < l15_lim) {
+			target_khz = DADA_PRIME_TURBO_MAX_KHZ_W47; /* 4.32 GHz L15 */
+		} else if (dom_temp_dc < l14_lim) {
+			target_khz = DADA_PRIME_TURBO_L14_KHZ_W52; /* 4.20 GHz L14 */
+		} else if (dom_temp_dc < l13_lim) {
+			target_khz = DADA_PRIME_SC_MAX_KHZ_W46;    /* 4.09 GHz L13 */
+		} else {
+			return cur_cap;
+		}
+		if (target_khz <= DADA_PRIME_SC_MAX_KHZ_W46 && max_hw < top) {
+			top = max_hw;
+		}
+	} else {
+		if (max_hw <= cur_cap) {
+			return cur_cap;
+		}
+		int32_t l13_lim = active_fan ? DADA_CPU_W80_PRIME_MC_L13_FAN : DADA_CPU_W80_PRIME_MC_L13_PAS;
+		int32_t l12_lim = active_fan ? DADA_CPU_W80_PRIME_MC_L12_FAN : DADA_CPU_W80_PRIME_MC_L12_PAS;
+		if (!valid_t || dom_temp_dc < l13_lim) {
+			target_khz = DADA_PRIME_SC_MAX_KHZ_W46;    /* 4.09 GHz L13 */
+		} else if (dom_temp_dc < l12_lim) {
+			target_khz = DADA_CPU_W80_PRIME_MC_L12_KHZ;/* 3.80 GHz L12 */
+		} else {
+			return cur_cap;
+		}
+		top = max_hw;
+	}
+
+	while (top > cur_cap && khz[top] > target_khz) {
+		top--;
+	}
+	if (top > cur_cap) {
+		if (prime_unlocked_out != NULL) {
+			*prime_unlocked_out = true;
+		}
+		return top;
+	}
+	return cur_cap;
+}
+
+static inline uint32_t
+dada_cpu_prime_ramp_damp_lvl_w80(bool full_headroom, int eff_mode, int profile, uint32_t domain,
+    bool panel_dark, uint32_t touch_stage, int32_t soc_temp_dc, int fan_duty,
+    uint32_t cur_lvl, uint32_t want_lvl, uint32_t knee_lvl, uint32_t max_lvl,
+    const uint32_t *khz, bool compute_burst, uint32_t batt_therm_lvl, uint32_t batt_cap_khz)
+{
+	if (full_headroom && !panel_dark && compute_burst &&
+	    batt_therm_lvl == 0u && batt_cap_khz == 0u) {
+		return (want_lvl > max_lvl) ? max_lvl : want_lvl;
+	}
+	return dada_cpu_prime_ramp_damp_lvl_w46(eff_mode, profile, domain, panel_dark,
+	    touch_stage, soc_temp_dc, fan_duty, cur_lvl, want_lvl, knee_lvl, max_lvl,
+	    khz, compute_burst);
+}
+
+static inline uint32_t
+dada_cpu_thermal_soft_cap_lvl_w80(bool full_headroom, int eff_mode, int profile, uint32_t domain,
+    bool panel_dark, uint32_t touch_stage, uint32_t uptime_s, int32_t soc_temp_dc,
+    int32_t dom_temp_dc, int fan_duty, uint32_t want_lvl, uint32_t knee_lvl,
+    uint32_t max_lvl, const uint32_t *khz, bool compute_burst,
+    uint32_t batt_therm_lvl, uint32_t batt_cap_khz)
+{
+	if (full_headroom && !panel_dark && compute_burst &&
+	    uptime_s >= DADA_BOOT_THERM_WINDOW_S_W25 &&
+	    batt_therm_lvl == 0u && batt_cap_khz == 0u) {
+		return (want_lvl > max_lvl) ? max_lvl : want_lvl;
+	}
+	return dada_cpu_thermal_soft_cap_lvl_w46(eff_mode, profile, domain, panel_dark,
+	    touch_stage, uptime_s, soc_temp_dc, dom_temp_dc, fan_duty, want_lvl,
+	    knee_lvl, max_lvl, khz);
+}
+
+static inline uint32_t
+dada_ddr_target_ib_w80(uint32_t base_ib, bool w73_en, bool full_headroom, int profile,
+    bool panel_dark, bool compute_burst, bool gpu_burst_active, uint32_t game_pace_cap,
+    uint32_t gpu_ema, int32_t batt_dc, int fan_duty, uint32_t ddr_active_ib,
+    bool *saved_out, bool *kept_out)
+{
+	if (kept_out != NULL) {
+		*kept_out = false;
+	}
+	uint32_t w73_ib = dada_ddr_target_ib_w73(base_ib, w73_en, profile, panel_dark,
+	    gpu_burst_active, game_pace_cap, gpu_ema, batt_dc, ddr_active_ib, saved_out);
+	if (full_headroom && w73_en && !panel_dark && compute_burst && game_pace_cap == 0u &&
+	    base_ib > ddr_active_ib && w73_ib < base_ib) {
+		int32_t ddr_lim = (fan_duty >= 40) ? DADA_PRIME_TURBO_BATT_FAN_W52 : DADA_CPU_W80_BATT_PAS_DC;
+		bool valid_batt = (batt_dc > -2000 && batt_dc < 1500);
+		if (!valid_batt || batt_dc < ddr_lim) {
+			if (saved_out != NULL) {
+				*saved_out = false;
+			}
+			if (kept_out != NULL) {
+				*kept_out = true;
+			}
+			return base_ib;
+		}
+	}
+	return w73_ib;
+}
+/* ---- End pure Wave-80 generic on-demand CPU full headroom & pure-CPU DDR preservation ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -6176,6 +6373,13 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					dom_temp[1] = pt;
 				}
 			}
+			if (ticks % 5 != 0 && sleep_ms < 1000u && therm_split &&
+			    domains > 0u && level[0] > dom[0].top_sustained) {
+				int32_t pt0 = hottest_of(0, 1, 14);
+				if (pt0 > -2000 && pt0 < 1500) {
+					dom_temp[0] = pt0;
+				}
+			}
 		}
 
 		/* touch boost (dadaboost); suppressed when display is off & shortened when chassis is warm */
@@ -6352,21 +6556,34 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				hakios_psci_set_interactive(interactive, panel_dark);
 			}
 		}
+		bool use_w80_headroom = nx789j && (__atomic_load_n(&g_cpu_full_headroom_w80, __ATOMIC_ACQUIRE) != 0);
 		uint32_t eff_cap[4] = { 0 };
 		for (uint32_t d = 0; d < domains; d++) {
 			uint32_t b_khz = (d == 1u) ? bcaps.prime_max_khz : bcaps.perf_max_khz;
+			uint32_t eff_blvl_cpu = (g_batt_therm_en != 0) ? batt_therm_lvl : 0u;
 			eff_cap[d] = cap[d];
-			if (d == 1u) {
-				int32_t prime_t = (dom_temp[1] > -2000 && dom_temp[1] < 1500) ? dom_temp[1] : temp;
-				eff_cap[d] = dada_cpu_prime_sc_turbo_cap_w52(g_prime_turbo_en != 0,
-				    g_cpu_profile, panel_dark, compute_burst, eff_cap[d],
-				    dom[d].top_sustained, dom[d].hw_sustained, dom[d].levels, dom[d].khz,
-				    g_prime_max_khz_override, domains > 0u ? busy_sum[0] : 0u, busy_sum[1],
-				    prime_t, batt_dc, g_batt_therm_en != 0 ? batt_therm_lvl : 0u, fan_duty_now);
-			}
 			if (boot_hot && d <= 1u) {
 				uint32_t boot_khz = d == 0 ? DADA_BOOT_PERF_BASE_KHZ_W25 : DADA_BOOT_PRIME_BASE_KHZ_W25;
 				b_khz = b_khz == 0 ? boot_khz : MIN(b_khz, boot_khz);
+			}
+			if (d <= 1u) {
+				int32_t dom_t = (dom_temp[d] > -2000 && dom_temp[d] < 1500) ? dom_temp[d] : temp;
+				uint32_t ov_khz = (d == 1u) ? g_prime_max_khz_override : g_cpu_max_khz_override;
+				bool w80_p0_u = false, w80_p1_u = false;
+				eff_cap[d] = dada_cpu_burst_cap_w80(use_w80_headroom, g_prime_turbo_en != 0,
+				    g_cpu_profile, d, panel_dark, compute_burst, eff_cap[d],
+				    dom[d].top_sustained, dom[d].hw_sustained, dom[d].levels, dom[d].khz,
+				    ov_khz, domains > 0u ? busy_sum[0] : 0u,
+				    domains > 1u ? busy_sum[1] : 0u, dom_t, batt_dc,
+				    eff_blvl_cpu, b_khz, fan_duty_now, &w80_p0_u, &w80_p1_u);
+				if (!short_sample) {
+					if (w80_p0_u) {
+						__atomic_add_fetch(&g_stat_w80_perf_unlocks, 1ull, __ATOMIC_RELAXED);
+					}
+					if (w80_p1_u) {
+						__atomic_add_fetch(&g_stat_w80_prime_unlocks, 1ull, __ATOMIC_RELAXED);
+					}
+				}
 			}
 			if (b_khz != 0u) {
 				uint32_t b_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
@@ -6445,9 +6662,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			if (d == 1u) {
 				uint32_t knee_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
 				    dom[d].top_sustained, knee_khz);
-				uint32_t damped = dada_cpu_prime_ramp_damp_lvl_w46(eff_mode, g_cpu_profile, d,
-				    panel_dark, touch_stage, temp, fan_duty_now, level[d], want, knee_lvl,
-				    eff_cap[d], dom[d].khz, compute_burst);
+				uint32_t damped = dada_cpu_prime_ramp_damp_lvl_w80(use_w80_headroom,
+				    eff_mode, g_cpu_profile, d, panel_dark, touch_stage, temp,
+				    fan_duty_now, level[d], want, knee_lvl, eff_cap[d], dom[d].khz,
+				    compute_burst, eff_blvl_cpu, b_khz);
 				if (damped < want) {
 					want = damped;
 					__atomic_add_fetch(&g_stat_prime_ramp_damps, 1ull, __ATOMIC_RELAXED);
@@ -6458,9 +6676,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				    dom[d].top_sustained, knee_khz);
 				uint32_t soft_touch = dada_soft_cap_touch_stage_w30(touch_stage, burst_floor_khz,
 				    temp, dom_temp[d]);
-				uint32_t capped = dada_cpu_thermal_soft_cap_lvl_w46(eff_mode, g_cpu_profile, d,
-				    panel_dark, soft_touch, gov_uptime_s, temp, dom_temp[d], fan_duty_now,
-				    want, knee_lvl, eff_cap[d], dom[d].khz);
+				uint32_t capped = dada_cpu_thermal_soft_cap_lvl_w80(use_w80_headroom,
+				    eff_mode, g_cpu_profile, d, panel_dark, soft_touch, gov_uptime_s,
+				    temp, dom_temp[d], fan_duty_now, want, knee_lvl, eff_cap[d],
+				    dom[d].khz, compute_burst, eff_blvl_cpu, b_khz);
 				if (capped < want) {
 					want = capped;
 					__atomic_add_fetch(&g_stat_boot_therm_caps, 1ull, __ATOMIC_RELAXED);
@@ -6779,11 +6998,16 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			    p1_lvl, p1_khz, p1_busy, p1_dem, peak_ib, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
 			{
 				bool ddr_saved_w73 = false;
-				base_target_ib = dada_ddr_target_ib_w73(base_target_ib, use_w73, g_cpu_profile,
-				    panel_dark, gburst_active, gp_w73_st.cap_idx, gpu_ema, batt_dc,
-				    ddr_active_ib, &ddr_saved_w73);
+				bool ddr_kept_w80 = false;
+				base_target_ib = dada_ddr_target_ib_w80(base_target_ib, use_w73,
+				    use_w80_headroom, g_cpu_profile, panel_dark, compute_burst,
+				    gburst_active, gp_w73_st.cap_idx, gpu_ema, batt_dc, fan_duty_now,
+				    ddr_active_ib, &ddr_saved_w73, &ddr_kept_w80);
 				if (ddr_saved_w73 && !short_sample) {
 					__atomic_add_fetch(&g_stat_gp_ddr_saved_w73, 1ull, __ATOMIC_RELAXED);
+				}
+				if (ddr_kept_w80 && !short_sample) {
+					__atomic_add_fetch(&g_stat_w80_ddr_kept, 1ull, __ATOMIC_RELAXED);
 				}
 			}
 			uint32_t target_ib = dada_ddr_smooth_target_ib_w26(eff_mode, panel_dark, cam_live, touch_stage,
@@ -7542,6 +7766,58 @@ sysctl_nx789j_game_pace_stats(__unused struct sysctl_oid *oidp, __unused void *a
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_game_pace_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_game_pace_stats, "A",
     "NX789J Wave-73 frame-paced gaming GPU/DDR/CPU efficiency telemetry");
+
+static int
+sysctl_nx789j_cpu_full_headroom(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = __atomic_load_n(&g_cpu_full_headroom_w80, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&g_cpu_full_headroom_w80, val, __ATOMIC_RELEASE);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_cpu_full_headroom, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_cpu_full_headroom, "I",
+    "NX789J Wave-80 generic on-demand CPU full headroom & pure-CPU DDR preservation (0=legacy, 1=on)");
+
+static int
+sysctl_nx789j_cpu_headroom_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[288];
+	int fan_now = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
+	int len = snprintf(buf, sizeof(buf),
+	    "en=%d prof=%d cbst=%u p0=%u/%u p1=%u/%u ddr_ib=%#x fan=%d soc_dc=%d batt_dc=%d "
+	    "tier=%u/6 p0_u=%llu p1_u=%llu ddr_kept=%llu",
+	    __atomic_load_n(&g_cpu_full_headroom_w80, __ATOMIC_RELAXED),
+	    g_cpu_profile, g_stat_compute_burst,
+	    g_stat_perf_khz, g_stat_perf_cap_khz,
+	    g_stat_prime_khz, g_stat_prime_cap_khz,
+	    g_stat_ddr_ib, fan_now, (int)g_soc_temp_dc, (int)g_batt_temp_dc,
+	    __atomic_load_n(&g_stat_therm_tier_w66, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_stat_w80_perf_unlocks, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_stat_w80_prime_unlocks, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_stat_w80_ddr_kept, __ATOMIC_RELAXED));
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_cpu_headroom_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_cpu_headroom_stats, "A",
+    "NX789J Wave-80 generic on-demand CPU full headroom & pure-CPU DDR telemetry");
 
 /*
  * Wave-25 kern.redwood.thermal* compatibility sysctls for SM8750 (replaces SM7325 redwood_thermal.c):
