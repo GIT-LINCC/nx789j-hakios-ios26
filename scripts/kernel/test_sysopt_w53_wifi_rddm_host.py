@@ -18,6 +18,7 @@ import tempfile
 REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
 WLAN_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wlan.c"
+ATH12K_SH = REPO / "scripts/kernel/build_ath12k_nx789j.sh"
 BUILD_SH = REPO / "scripts/kernel/build_kernel_perf1.sh"
 SELF_PY = Path(__file__).resolve()
 
@@ -51,19 +52,27 @@ def discover_compilers() -> list[tuple[str, str]]:
 
 
 def gate1_static() -> tuple[str, str]:
-    for p in (WIFI_C, WLAN_C, BUILD_SH, SELF_PY):
+    for p in (WIFI_C, WLAN_C, ATH12K_SH, BUILD_SH, SELF_PY):
         assert p.is_file(), f"missing {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
 
     wifi_s = WIFI_C.read_text(encoding="utf-8")
     wlan_s = WLAN_C.read_text(encoding="utf-8")
+    ath12k_s = ATH12K_SH.read_text(encoding="utf-8")
 
     wifi_w53 = strip_c_comments(
         between(
             wifi_s,
             "/* ---- Pure Wave-53 WCN7860 L1.1-safe ASPM, deferred dark-wake probe & RDDM telemetry",
             "/* ---- End pure Wave-53 WCN7860 L1.1-safe ASPM, deferred dark-wake probe & RDDM telemetry",
+        )
+    )
+    wifi_w82 = strip_c_comments(
+        between(
+            wifi_s,
+            "/* ---- Pure Wave-82 WCN7860 RDDM hot-reset auto-recovery helpers",
+            "/* ---- End pure Wave-82 WCN7860 RDDM hot-reset auto-recovery helpers",
         )
     )
     wlan_w53 = strip_c_comments(
@@ -73,7 +82,7 @@ def gate1_static() -> tuple[str, str]:
             "/* ---- End pure Wave-53 FW-fault / RDDM instant 5G failover helpers",
         )
     )
-    for name, blk in (("wifi_w53", wifi_w53), ("wlan_w53", wlan_w53)):
+    for name, blk in (("wifi_w53", wifi_w53), ("wifi_w82", wifi_w82), ("wlan_w53", wlan_w53)):
         for tok in ("float", "double", "__int128", "__uint128_t"):
             assert tok not in blk, f"forbidden token {tok} in {name}"
 
@@ -83,6 +92,9 @@ def gate1_static() -> tuple[str, str]:
         "wifi_w53_is_mhi_ee_rddm(",
         "wifi_w53_is_fw_fault_log(",
         "wifi_w53_sanitize_ascii(",
+        "wifi_w82_fw_restart_healthy(",
+        "wifi_w82_fallback_recovery_ready(",
+        "hakios_dada_wifi_on_fw_restarted(void)",
         "hakios_dada_cpu_panel_wake",
         "hakios_dada_wlan_on_fw_fault",
         "hakios_dada_wlan_on_fw_recovered",
@@ -91,7 +103,9 @@ def gate1_static() -> tuple[str, str]:
         "wifi_rddm_sfr",
         "wifi_rddm_hint",
     ):
-        assert needle in wifi_s, f"missing Wave-53 wiring in hakios_dada_wifi.c: {needle}"
+        assert needle in wifi_s, f"missing Wave-53/82 wiring in hakios_dada_wifi.c: {needle}"
+
+    assert "hakios_dada_wifi_on_fw_restarted" in ath12k_s, "missing Wave-82 nw_wifi_restarted() wiring in build_ath12k_nx789j.sh"
 
     for needle in (
         "wlan_w53_should_trigger_failover(",
@@ -121,6 +135,11 @@ def build_pure_harness(wifi_s: str, wlan_s: str) -> str:
         wifi_s,
         "/* ---- Pure Wave-53 WCN7860 L1.1-safe ASPM, deferred dark-wake probe & RDDM telemetry",
         "/* ---- End pure Wave-53 WCN7860 L1.1-safe ASPM, deferred dark-wake probe & RDDM telemetry",
+    )
+    w82_wifi = between(
+        wifi_s,
+        "/* ---- Pure Wave-82 WCN7860 RDDM hot-reset auto-recovery helpers",
+        "/* ---- End pure Wave-82 WCN7860 RDDM hot-reset auto-recovery helpers",
     )
     l1ss_blk = between(
         wifi_s,
@@ -169,6 +188,7 @@ static bool has(const char *hay, const char *needle) {{
 }}
 
 {w53_wifi}
+{w82_wifi}
 {l1ss_blk}
 {w53_wlan}
 
@@ -245,7 +265,27 @@ int main(void) {{
 	assert(wlan_w53_effective_stats_state(NW_STA_UP, false) == NW_STA_UP);
 	assert(wlan_w53_effective_stats_state(NW_STA_UP, true)  == NW_STA_OFF);
 
-	/* 5. 50,000-iter fuzz on formatter, sanitizer & timing/L1SS helpers */
+	/* 4b. Wave-82 RDDM hot-reset auto-recovery pure contract */
+	assert(wifi_w82_fw_restart_healthy(true,  true,  0x2u, 0x201u) == true);   /* M0 | READY */
+	assert(wifi_w82_fw_restart_healthy(true,  true,  0x2u, 0x401u) == true);   /* M2 | READY */
+	assert(wifi_w82_fw_restart_healthy(false, true,  0x2u, 0x401u) == false);  /* link_ready=0 */
+	assert(wifi_w82_fw_restart_healthy(true,  false, 0x2u, 0x401u) == false);  /* PCIe down */
+	assert(wifi_w82_fw_restart_healthy(true,  true,  0x6u, 0x401u) == false);  /* still RDDM */
+	assert(wifi_w82_fw_restart_healthy(true,  true,  0x1u, 0x201u) == false);  /* SBL only */
+	assert(wifi_w82_fw_restart_healthy(true,  true,  0x2u, 0x405u) == false);  /* SYSERR bit set */
+	assert(wifi_w82_fw_restart_healthy(true,  true,  0x2u, 0x400u) == false);  /* READY bit clear */
+	assert(wifi_w82_fw_restart_healthy(true,  true,  0x2u, 0xffffffffu) == false);
+
+	/* Live-captured failure signature: hot_resets 1->2, scans 10->11, stage=6, ee=0x2, mhist=0x401 */
+	assert(wifi_w82_fallback_recovery_ready(true,  2u, 1u, 11u, 10u, 6u, true, true, 0x2u, 0x401u) == true);
+	assert(wifi_w82_fallback_recovery_ready(false, 2u, 1u, 11u, 10u, 6u, true, true, 0x2u, 0x401u) == false);
+	assert(wifi_w82_fallback_recovery_ready(true,  1u, 1u, 11u, 10u, 6u, true, true, 0x2u, 0x401u) == false); /* no hot_reset */
+	assert(wifi_w82_fallback_recovery_ready(true,  2u, 1u, 10u, 10u, 6u, true, true, 0x2u, 0x401u) == false); /* no scan */
+	assert(wifi_w82_fallback_recovery_ready(true,  2u, 1u, 11u, 10u, 5u, true, true, 0x2u, 0x401u) == false); /* stage < 6 */
+	assert(wifi_w82_fallback_recovery_ready(true,  2u, 1u, 11u, 10u, 6u, true, true, 0x6u, 0x401u) == false); /* ee still RDDM */
+	assert(wifi_w82_fallback_recovery_ready(true,  0u, 0xffffffffu, 0u, 0xffffffffu, 6u, true, true, 0x2u, 0x201u) == true); /* u32 wrap */
+
+	/* 5. 50,000-iter fuzz on formatter, sanitizer & timing/L1SS/recovery helpers */
 	struct hakios_dada_wifi_rddm_snap snap;
 	char fbuf[512];
 	for (uint32_t i = 0; i < 50000u; i++) {{
@@ -423,6 +463,7 @@ static const struct nw_wifi_events *g_ev = NULL;
 static volatile int g_link_up_state = -1;
 static volatile unsigned g_link_down_calls = 0;
 static volatile unsigned g_sta_lost_calls = 0;
+static volatile unsigned g_refresh_heard_calls = 0;
 static volatile int g_sta_lost_last_err = 0;
 static volatile unsigned g_tx_calls = 0;
 static volatile unsigned g_scan_calls = 0;
@@ -443,7 +484,7 @@ void redwood_net_link_state(bool up) {
 void redwood_net_input_queue(const uint8_t *f, size_t n) { (void)f; (void)n; }
 void redwood_net_input_flush(void) {}
 void redwood_sta_attach(const struct redwood_sta_ops *ops) { g_ops = ops; }
-void redwood_sta_refresh_heard(void) {}
+void redwood_sta_refresh_heard(void) { __atomic_fetch_add(&g_refresh_heard_calls, 1u, __ATOMIC_RELAXED); }
 void redwood_sta_lost(int err) {
 	__atomic_store_n(&g_sta_lost_last_err, err, __ATOMIC_RELEASE);
 	__atomic_fetch_add(&g_sta_lost_calls, 1u, __ATOMIC_RELAXED);
@@ -645,6 +686,15 @@ int main(void) {
 	assert(g_ops->join(&jn) == ENETDOWN);
 	assert(__atomic_load_n(&g_conn_calls, __ATOMIC_ACQUIRE) == conn_before);
 
+	/* Wave-82: nw_sta_restart() link_lost(0) during active fw-fault must NOT double-count link_loss/bmiss or re-fire sta_lost,
+	 * and post-restart scan_done during active fault stays pending until recovery so wifid is woken right after unlock. */
+	unsigned refresh_before = __atomic_load_n(&g_refresh_heard_calls, __ATOMIC_ACQUIRE);
+	g_ev->link_lost(0);
+	g_ev->scan_done();
+	hakios_dada_wlan_poll();
+	assert(__atomic_load_n(&g_sta_lost_calls, __ATOMIC_ACQUIRE) == lost_before + 1u);
+	assert(__atomic_load_n(&g_refresh_heard_calls, __ATOMIC_ACQUIRE) == refresh_before);
+
 	/* sta_state & wifi_stats report OFF (never stale JOINED/state=6) */
 	g_ops->state(&sst);
 	assert(sst.phase == REDWOOD_STA_OFF && sst.bss.ssid_length == 0);
@@ -655,7 +705,7 @@ int main(void) {
 	memset(buf, 0, sizeof(buf));
 	assert(test_invoke_sysctl_nx789j_wifi_stats(&rq) == 0);
 	assert_integer_only_kv(buf);
-	assert(strstr(buf, "state=0") != NULL && strstr(buf, "rddm=1") != NULL && strstr(buf, "link_loss=1") != NULL);
+	assert(strstr(buf, "state=0") != NULL && strstr(buf, "rddm=1") != NULL && strstr(buf, "link_loss=1") != NULL && strstr(buf, "bmiss_cnt=0") != NULL);
 
 	/* hw.nx789j_wifi_rddm_info persists exact Q6-SFR & crash hint without PII */
 	memset(buf, 0, sizeof(buf));
@@ -665,9 +715,11 @@ int main(void) {
 	assert(strstr(buf, "sfr_ok=1 sfr=Q6-SFR:wmi_timeout_l12 hint=mhi_main.c:912 MHI_CB_EE_RDDM") != NULL);
 	assert(strstr(buf, "W53X") == NULL);
 
-	/* 3. Clean chip recovery clears fault latch */
+	/* 3. Clean chip recovery clears fault latch, flushes pending post-restart scan to wifid, and re-enables join/TX */
 	__atomic_store_n(&g_fw_fault_sim, 0, __ATOMIC_RELEASE);
 	hakios_dada_wlan_on_fw_recovered();
+	hakios_dada_wlan_poll();
+	assert(__atomic_load_n(&g_refresh_heard_calls, __ATOMIC_ACQUIRE) == refresh_before + 1u);
 	assert(g_ops->join(&jn) == 0);
 	assert(__atomic_load_n(&g_link_up_state, __ATOMIC_ACQUIRE) == 1);
 	assert(g_link->transmit(pkt, sizeof(pkt)) == true);

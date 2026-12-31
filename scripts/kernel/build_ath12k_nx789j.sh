@@ -198,6 +198,14 @@ patch_file("gen/src/nw_wifi.c", [
         "    } }\t/* tools/mk-ath12k.sh 29 */",
     ),
     (
+        "void nw_wifi_restarted(void) { g_wmi_stuck = 0; }",
+        "void nw_wifi_restarted(void) {\n"
+        "  extern void hakios_dada_wifi_on_fw_restarted(void) __attribute__((weak));\n"
+        "  g_wmi_stuck = 0;\n"
+        "  if (hakios_dada_wifi_on_fw_restarted) hakios_dada_wifi_on_fw_restarted();\n"
+        "}",
+    ),
+    (
         "void nw_wifi_htt_stats(int type) {\n  if (!g_hw) return;",
         "int nw_wifi_is_stalled(void) {\n"
         "  static u32 last_comp, last_desc_na, last_misc, last_err_ring, last_rx_drop;\n"
@@ -2036,7 +2044,7 @@ KERNEL="hakios_dada_wifi_note hakios_dada_wifi_rddm_seen hakios_dada_wifi_cbc_co
   hakios_dada_wifi_max_bw hakios_dada_wifi_settle_ms \
   hakios_dada_wifi_max_nss hakios_dada_wifi_ht_en hakios_dada_wifi_vht_en hakios_dada_wifi_vdev_ac hakios_dada_wifi_he_mode hakios_dada_wifi_tx_pace_ms \
   hakios_dada_wifi_vcmode hakios_dada_wifi_credits \
-  hakios_dada_wifi_cycle hakios_dada_wifi_settle hakios_dada_wifi_skip_nss hakios_dada_wifi_idle_ps hakios_dada_wifi_sta_ps \
+  hakios_dada_wifi_cycle hakios_dada_wifi_on_fw_restarted hakios_dada_wifi_settle hakios_dada_wifi_skip_nss hakios_dada_wifi_idle_ps hakios_dada_wifi_sta_ps \
   hakios_dada_wifi_hw_mode hakios_dada_wifi_sar hakios_dada_wifi_passive hakios_dada_wifi_nm_modem \
   hakios_dada_wifi_just_cycled hakios_dada_wifi_features hakios_dada_wifi_no_cbc \
   memcmp memcpy memmove memset strcmp strncmp strlen strnlen strchr strrchr strncpy strlcpy strlcat strtoul bzero \
@@ -2050,6 +2058,7 @@ for s in $(cat "$WORK/out/undefined.txt"); do
 done
 grep -q '^hakios_dada_wifi_htt_stats$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_post_hot_rst$' "$WORK/out/undefined.txt"
+grep -q '^hakios_dada_wifi_on_fw_restarted$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_no_async_sbs$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_max_bw$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_verbose$' "$WORK/out/undefined.txt"

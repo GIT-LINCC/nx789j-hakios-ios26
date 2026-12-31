@@ -807,7 +807,7 @@ static uint64_t tx_ring_full, tx_bp_retries, tx_bp_recovered, tx_oom, ctrl_fast_
 static uint64_t ctrl_tx_frames, ctrl_tx_dropped;
 static volatile uint64_t last_ctrl_tx_ms, last_dns_tx_ms, last_traffic_ms, wlan_rssi_ema_state, wlan_rssi_sample_ms;
 static volatile uint32_t rx_batch_pending, wlan_assoc_epoch, wlan_sta_state_cached;
-static volatile uint32_t wlan_fw_faulted, wlan_fw_failover_count;
+static volatile uint32_t wlan_fw_faulted, wlan_fw_failover_count, wlan_fw_recovery_count;
 static volatile unsigned pkt_log_left, arp_log_left;
 
 static uint64_t cont_ms(void);
@@ -1233,6 +1233,12 @@ static void wlan_air_cache_reset(void);
 static void
 ev_lost(int reason)
 {
+	if (__atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u) {
+		/* Wave-82: nw_sta_restart() emits link_lost(0) after RDDM already downed en0 & notified iOS. */
+		__atomic_store_n(&wlan_sta_state_cached, NW_STA_OFF, __ATOMIC_RELEASE);
+		say("link_lost(%d) suppressed while fw-fault latch active\n", reason);
+		return;
+	}
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&dhcp_ack_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
@@ -1306,8 +1312,13 @@ void
 hakios_dada_wlan_on_fw_recovered(void)
 {
 	if (__atomic_exchange_n(&wlan_fw_faulted, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		uint32_t rec = __atomic_add_fetch(&wlan_fw_recovery_count, 1u, __ATOMIC_RELAXED);
+
 		__atomic_store_n(&wlan_sta_state_cached, NW_STA_IDLE, __ATOMIC_RELEASE);
-		say("firmware recovered: clearing RDDM fault latch\n");
+		__atomic_store_n(&vdev_dirty, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+		wlan_air_cache_reset();
+		say("firmware recovered (recoveries=%u): clearing RDDM fault latch\n", rec);
 	}
 }
 
@@ -2682,7 +2693,8 @@ hakios_dada_wlan_poll(void)
 		redwood_sta_refresh_heard();
 		say("the station is attached at stage %u (%d networks heard): iOS is told the radio is on\n",
 		    nw_wifi_stats.stage, nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0);
-	} else if (wlan_station_up && __atomic_load_n(&ev_unsolicited_scan, __ATOMIC_ACQUIRE) != 0 && !redwood_sta_busy()) {
+	} else if (wlan_station_up && __atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) == 0u &&
+	    __atomic_load_n(&ev_unsolicited_scan, __ATOMIC_ACQUIRE) != 0 && !redwood_sta_busy()) {
 		__atomic_store_n(&ev_unsolicited_scan, 0, __ATOMIC_RELEASE);
 		redwood_sta_refresh_heard();
 	}
