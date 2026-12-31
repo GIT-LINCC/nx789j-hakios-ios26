@@ -688,6 +688,22 @@ def gate1_static_audit() -> None:
     assert "_Static_assert(makedev(0, 0) == RW_MSBX_CONSOLE_RDEV" in mm_s
     assert "_Static_assert(CS_ADHOC == RW_MSBX_CS_ADHOC" in mm_s
     assert "rw_msbx_should_grant_platform_binary(" in mm_s
+
+    # Wave-84: App Store stock-parity cpufamily MUST be non-SME (SM8750 Oryon has FEAT_SME=0).
+    w57d_patch = ROOT / "patches/xnu-12377/app-stock-parity-w57d.patch"
+    w57d_raw = w57d_patch.read_bytes()
+    assert b"\r" not in w57d_raw, f"CR found in {w57d_patch}"
+    w57d_s = w57d_raw.decode("utf-8")
+    assert "cpufamily = (int)CPUFAMILY_ARM_COLL;" in w57d_s
+    for sme_fam in (
+        "CPUFAMILY_ARM_TILOS",
+        "CPUFAMILY_ARM_THERA",
+        "CPUFAMILY_ARM_TUPAI",
+        "CPUFAMILY_ARM_TAHITI",
+        "CPUFAMILY_ARM_DONAN",
+        "CPUFAMILY_ARM_BRAVA",
+    ):
+        assert f"(int){sme_fam}" not in w57d_s, f"SME cpufamily {sme_fam} must not be exposed on SM8750"
     assert "rw_msbx_choose_validation_category(" in mm_s
     assert "rw_msbx_extract_teamid_from_entitlements(" in mm_s
     assert "rw_msbx_should_hide_jb_path(" in mm_s

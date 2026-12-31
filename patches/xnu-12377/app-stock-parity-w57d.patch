@@ -43,14 +43,20 @@
  			copy_size -= (sizeof(sfs.f_reserved3) + sizeof(sfs.f_reserved4));
 --- a/bsd/kern/kern_mib.c
 +++ b/bsd/kern/kern_mib.c
-@@ -461,6 +461,12 @@
+@@ -461,6 +461,18 @@
  		{
  			cpufamily = cpuid_get_cpufamily();
  		}
 +		{
++			/*
++			 * Wave-84: report non-SME A17 Pro (CPUFAMILY_ARM_COLL, 0x2876f5b5)
++			 * matching SM8750 Oryon userland ISA (FP16/FHM/DotProd/BF16/I8MM,
++			 * FEAT_SME=0). Reporting SME-capable families (TILOS/TUPAI/TAHITI/
++			 * DONAN/BRAVA/THERA) triggers SIGILL (smstart) in WeChat QR/NN libs.
++			 */
 +			extern bool rw_minimac_is_app_store_hidden(proc_t p);
 +			if (cpufamily == 0 && rw_minimac_is_app_store_hidden(req->p)) {
-+				cpufamily = (int)CPUFAMILY_ARM_TILOS;
++				cpufamily = (int)CPUFAMILY_ARM_COLL;
 +			}
 +		}
  #else

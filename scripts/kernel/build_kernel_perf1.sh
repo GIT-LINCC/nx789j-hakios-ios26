@@ -722,8 +722,9 @@ PY
   fi
 fi
 
-# Idempotently apply Wave 57d/57e stock iOS parity (cpufamily, brand_string, safe writable-BSS runtime systrace)
-if ! grep -q "CPUFAMILY_ARM_TILOS" "$XNU/bsd/kern/kern_mib.c" || \
+# Idempotently apply Wave 57d/57e/84 stock iOS parity (non-SME cpufamily, brand_string, safe writable-BSS runtime systrace)
+if ! grep -q "CPUFAMILY_ARM_COLL" "$XNU/bsd/kern/kern_mib.c" || \
+   grep -q "CPUFAMILY_ARM_TILOS" "$XNU/bsd/kern/kern_mib.c" || \
    ! grep -q "stock_brand" "$XNU/bsd/dev/arm64/sysctl.c" || \
    ! grep -q "systrace_path_is_noise" "$XNU/bsd/dev/arm/systemcalls.c" || \
    ! grep -q "systrace_rt_level, __ATOMIC_RELAXED) != 0" "$XNU/bsd/dev/arm/systemcalls.c"; then
