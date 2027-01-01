@@ -653,7 +653,91 @@ int main(void) {
         assert_near_deg(out_post.magneticHeading, out_pre.magneticHeading, 0.5, "w98_post_hard_shake_tilt_free");
     }
 
-    printf("  PASS: all 19 ASan+UBSan compass/WMM/hard-iron/QSH/still-lock/live-noise/hard-shake/ABI unit test groups PASSED\n");
+    /* 20. Wave-99: Kernel-calibrated mag (RW_LOC_MAG_ACC_QSH_CAL) with transient status=0/1 during
+     * asymmetric whip shake MUST NEVER re-arm fallback min/max box (eliminates 96 deg heading corruption!). */
+    {
+        struct rw_compass_state st;
+        struct rw_cl_client_heading out_pre, out_post;
+        rw_compass_init(&st);
+        rw_compass_update_accel_mg(&st, 0, 0, 1000);
+        /* True 148 deg SE: mx = -35.6*sin(148) = -18865, my = +35.6*cos(148) = -30190 */
+        for (int k = 0; k < 15; k++) {
+            assert(rw_compass_update_mag_mut(&st, -18865, -30190, -32500, 3 | RW_LOC_MAG_ACC_QSH_CAL));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780001000.0 + k * 0.02, &out_pre));
+        }
+        assert_near_deg(out_pre.magneticHeading, 148.0, 0.5, "w99_qsh_pre_148");
+        /* Simulate shake where akmlib temporarily emits status=0 (or 1) across a partial 120..260 deg arc */
+        for (int s = 0; s < 24; s++) {
+            double deg = 120.0 + (double)(s % 8) * 20.0;
+            double r = deg * M_PI / 180.0;
+            int32_t acc = ((s & 1) ? 0 : 1) | RW_LOC_MAG_ACC_QSH_CAL;
+            assert(rw_compass_update_mag_mut(&st, (int32_t)(-35600.0 * sin(r)),
+                (int32_t)(35600.0 * cos(r)), -32500, acc));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780001010.0 + s * 0.02, &out_post));
+        }
+        /* Return to exact 148 deg while status is STILL 0 -> zero min/max bias, exact 148 deg! */
+        for (int k = 0; k < 30; k++) {
+            assert(rw_compass_update_mag_mut(&st, -18865, -30190, -32500, 0 | RW_LOC_MAG_ACC_QSH_CAL));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780001020.0 + k * 0.02, &out_post));
+        }
+        assert(!st.bias_valid && !st.minmax_init);
+        assert_near_deg(out_post.magneticHeading, 148.0, 0.5, "w99_qsh_status0_no_corrupt");
+    }
+
+    /* 21. Wave-99: 9-axis ADSP rotv ENU quaternion -> exact cardinal headings, upright -Z,
+     * CMDeviceMotion NWU quaternion, violent shake <= 0.35 deg repeatability & 0.0 deg desk lock. */
+    {
+        struct rw_compass_state st;
+        struct rw_cl_client_heading out;
+        struct rw_cm_device_motion_arg dm;
+        struct rw_cm_device_motion_internal_arg dmi;
+        static const double kDegs[5] = { 0.0, 90.0, 148.0, 180.0, 270.0 };
+        for (int i = 0; i < 5; i++) {
+            double h = kDegs[i];
+            /* Yaw clockwise by h around +Z -> theta = -h -> qz = sin(-h/2), qw = cos(-h/2) */
+            double half = (-h * 0.5) * (M_PI / 180.0);
+            rw_compass_init(&st);
+            assert(rw_compass_update_rotv(&st, 0, 0, (int32_t)llround(sin(half) * 65536.0),
+                (int32_t)llround(cos(half) * 65536.0), 87, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780001100.0 + i, &out));
+            assert_near_deg(out.magneticHeading, h, 0.25, "w99_rotv_flat_cardinal");
+            assert(out.calibration == 3 && out.accuracy >= 4.0 && out.accuracy <= 6.0);
+        }
+        /* Upright portrait facing North (+90 deg around +X: qx=+0.7071, qw=+0.7071) */
+        rw_compass_init(&st);
+        assert(rw_compass_update_rotv(&st, 46341, 0, 0, 46341, 100, 3));
+        assert(rw_compass_compute_device_motion(&st, false, &dm, &dmi));
+        assert_near_deg((double)dm.heading, 0.0, 0.3, "w99_rotv_upright_North");
+        /* Violent shake followed by exact return to 148.0 deg -> <= 0.35 deg repeatability & still lock */
+        double half148 = (-148.0 * 0.5) * (M_PI / 180.0);
+        int32_t qz148 = (int32_t)llround(sin(half148) * 65536.0);
+        int32_t qw148 = (int32_t)llround(cos(half148) * 65536.0);
+        rw_compass_init(&st);
+        for (int k = 0; k < 12; k++) {
+            assert(rw_compass_update_rotv(&st, 0, 0, qz148, qw148, 87, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780001200.0 + k * 0.02, &out));
+        }
+        assert(st.still_locked);
+        double locked = out.magneticHeading;
+        assert_near_deg(locked, 148.0, 0.25, "w99_rotv_locked_148");
+        /* Violent tilted shake across 20 samples */
+        for (int s = 0; s < 20; s++) {
+            double ang = (s & 1) ? 35.0 : 295.0;
+            double hh = (-ang * 0.5) * (M_PI / 180.0);
+            assert(rw_compass_update_rotv(&st, (s & 1) ? 18000 : -18000, 0,
+                (int32_t)llround(sin(hh) * 62000.0), (int32_t)llround(cos(hh) * 62000.0), 120, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780001210.0 + s * 0.02, &out));
+        }
+        /* Return to exact 148.0 deg -> locks within 12 samples with <= 0.35 deg error */
+        for (int k = 0; k < 15; k++) {
+            assert(rw_compass_update_rotv(&st, 0, 0, qz148, qw148, 87, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780001220.0 + k * 0.02, &out));
+        }
+        assert(st.still_locked);
+        assert_near_deg(out.magneticHeading, locked, 0.35, "w99_rotv_post_shake_repeatability");
+    }
+
+    printf("  PASS: all 21 ASan+UBSan compass/WMM/hard-iron/QSH/rotv-9axis/still-lock/ABI unit test groups PASSED\n");
     return 0;
 }
 '''

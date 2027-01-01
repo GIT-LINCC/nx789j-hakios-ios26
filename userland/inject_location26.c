@@ -82,6 +82,20 @@ _Static_assert(sizeof(struct rw_loc_sensor_event) == 32u, "redwood_sensor_event 
 
 /* Shared on-demand IMU sequence ring ABI (matches bsd/dev/redwood_sensors.h verbatim). */
 #define RW_LOC_IMU_BATCH_MAX            32u
+#define RW_LOC_MAG_ACC_QSH_CAL          0x100   /* accuracy flag bit: kernel already applied ADSP mag_cal */
+
+struct rw_loc_rotv_sample {
+	uint64_t timestamp_abs;
+	uint64_t seq;
+	int32_t  qx_q16;
+	int32_t  qy_q16;
+	int32_t  qz_q16;
+	int32_t  qw_q16;
+	int32_t  acc_mrad;
+	int32_t  status;
+};
+
+_Static_assert(sizeof(struct rw_loc_rotv_sample) == 40u, "rw_loc_rotv_sample ABI must be 40 B");
 
 struct rw_loc_imu_sample {
 	uint64_t timestamp_abs;
@@ -327,8 +341,11 @@ rw_wmm2025_declination_deg(double lat_deg, double lon_deg)
 #define RW_COMP_EMA_ALPHA               0.25    /* smooth circular vector EMA */
 #define RW_COMP_STILL_ACCEL_G           0.045   /* L1 accel delta threshold for desk-still detection */
 #define RW_COMP_STILL_MAG_UT            6.5     /* L1 mag delta threshold covering ak0991x + fan 60 Hz noise */
-#define RW_COMP_STILL_DEADBAND_DEG      1.50    /* stationary heading hysteresis deadband (0 desk jitter, tight post-shake lock) */
-#define RW_COMP_STILL_BREAKOUT_DEG      4.50    /* immediate unlock if filtered heading rotates past 4.5 deg */
+#define RW_COMP_STILL_DEADBAND_DEG      1.50    /* 6-axis fallback stationary heading hysteresis deadband */
+#define RW_COMP_STILL_BREAKOUT_DEG      4.50    /* 6-axis fallback immediate unlock threshold */
+#define RW_COMP_ROTV_STILL_STEP_DEG     0.15    /* 9-axis rotv step threshold for desk-still detection */
+#define RW_COMP_ROTV_DEADBAND_DEG       0.35    /* 9-axis rotv razor-tight stationary deadband (<=0.4 deg) */
+#define RW_COMP_ROTV_BREAKOUT_DEG       1.20    /* 9-axis rotv immediate unlock threshold */
 
 /* CLDeviceOrientation values matching Apple CoreLocation CLDeviceOrientation */
 #define RW_CL_ORIENT_UNKNOWN            0
@@ -346,6 +363,14 @@ struct rw_compass_state {
 	double  filt_mx_ut, filt_my_ut, filt_mz_ut;
 	bool    filt_mag_init;
 	int32_t mag_accuracy;           /* SSC accuracy 0..3 */
+
+	/* Wave-99: Qualcomm ADSP 9-axis Rotation Vector (accel+gyro+mag ENU quaternion) */
+	bool    has_rotv;
+	double  rv_q[4];
+	int32_t rv_status;              /* 0..3 */
+	int32_t rv_acc_mrad;            /* estimated heading accuracy in milli-rad, or -1 */
+	bool    rv_deg_init;
+	double  rv_last_raw_deg;
 
 	/* Stationary detection (eliminates desk resting drift & 100 FPS needle twitch) */
 	double  last_accel_l1_g;
@@ -433,12 +458,38 @@ rw_compass_update_accel_mg(struct rw_compass_state *st, int32_t ax_mg, int32_t a
 	}
 }
 
-static __attribute__((unused)) bool
+static __attribute__((noinline, unused)) bool
+rw_compass_update_rotv(struct rw_compass_state *st, int32_t qx_q16, int32_t qy_q16,
+    int32_t qz_q16, int32_t qw_q16, int32_t acc_mrad, int32_t status)
+{
+	double q[4] = {
+		(double)qx_q16 / 65536.0, (double)qy_q16 / 65536.0,
+		(double)qz_q16 / 65536.0, (double)qw_q16 / 65536.0,
+	};
+	double n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+	double inv;
+
+	if (st == NULL || !isfinite(n2) || n2 < 0.64 || n2 > 1.44) {
+		return false;
+	}
+	inv = 1.0 / sqrt(n2);
+	for (int i = 0; i < 4; i++) {
+		st->rv_q[i] = q[i] * inv;
+	}
+	st->rv_acc_mrad = acc_mrad;
+	st->rv_status = (status < 0) ? 0 : ((status > 3) ? 3 : status);
+	st->has_rotv = true;
+	return true;
+}
+
+static __attribute__((noinline, unused)) bool
 rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t my_mut, int32_t mz_mut,
     int32_t accuracy)
 {
 	double m[3];
 	double span_x, span_y, span_z;
+	bool qsh_cal = ((accuracy & RW_LOC_MAG_ACC_QSH_CAL) != 0);
+	int32_t acc_lv = accuracy & 0xFF;
 
 	if (st == NULL) {
 		return false;
@@ -458,7 +509,7 @@ rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t m
 	st->raw_mx_ut = m[0];
 	st->raw_my_ut = m[1];
 	st->raw_mz_ut = m[2];
-	st->mag_accuracy = accuracy;
+	st->mag_accuracy = acc_lv;
 	st->has_mag = true;
 	st->mag_samples++;
 
@@ -470,13 +521,15 @@ rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t m
 	} else {
 		double dm = fabs(m[0] - st->filt_mx_ut) + fabs(m[1] - st->filt_my_ut) +
 		            fabs(m[2] - st->filt_mz_ut);
-		if (dm < RW_COMP_STILL_MAG_UT && st->last_accel_l1_g < RW_COMP_STILL_ACCEL_G) {
-			if (st->still_streak < 60u) {
-				st->still_streak++;
+		if (!st->has_rotv) {
+			if (dm < RW_COMP_STILL_MAG_UT && st->last_accel_l1_g < RW_COMP_STILL_ACCEL_G) {
+				if (st->still_streak < 60u) {
+					st->still_streak++;
+				}
+			} else {
+				st->still_streak = 0u;
+				st->still_locked = false;
 			}
-		} else {
-			st->still_streak = 0u;
-			st->still_locked = false;
 		}
 		double malpha = st->still_locked ? 0.03 : ((dm >= 8.0) ? 0.65 : 0.35);
 		st->filt_mx_ut += (m[0] - st->filt_mx_ut) * malpha;
@@ -485,17 +538,17 @@ rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t m
 	}
 
 	/*
-	 * Wave-97: When kernel / Qualcomm ADSP mag_cal delivers calibrated Earth-envelope readings
-	 * (accuracy >= 2 and |B| <= 80 uT), trust it directly and NEVER layer a second conflicting
-	 * min/max box on top (eliminates post-shake heading offset jumps!).
+	 * Wave-97/99: When kernel / Qualcomm ADSP mag_cal already calibrated the sample
+	 * (RW_LOC_MAG_ACC_QSH_CAL, even during transient status=0/1 shakes!) OR when accuracy>=2
+	 * inside Earth's envelope, NEVER layer a second conflicting min/max box on top.
 	 */
-	if (accuracy >= 2 && raw_norm <= RW_MAG_RAW_HI_TRIGGER_UT) {
+	if (qsh_cal || (acc_lv >= 2 && raw_norm <= RW_MAG_RAW_HI_TRIGGER_UT)) {
 		st->bias_m[0] = 0.0;
 		st->bias_m[1] = 0.0;
 		st->bias_m[2] = 0.0;
 		st->bias_valid = false;
 		st->minmax_init = false;
-	} else if (accuracy < 2 || raw_norm > RW_MAG_RAW_HI_TRIGGER_UT || st->minmax_init) {
+	} else if (acc_lv < 2 || raw_norm > RW_MAG_RAW_HI_TRIGGER_UT || st->minmax_init) {
 		if (!st->minmax_init) {
 			for (int i = 0; i < 3; i++) {
 				st->min_m[i] = m[i];
@@ -543,118 +596,130 @@ rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t m
  *   camera/-Z faces North): we smoothly project the reference axis from +Y (flat) to -Z (vertical)
  *   matching Apple Compass.app's seamless flat-to-upright transition!
  */
-static __attribute__((unused)) bool
+static __attribute__((noinline, unused)) bool
+rw_norm3(double *x, double *y, double *z)
+{
+	double n = sqrt((*x) * (*x) + (*y) * (*y) + (*z) * (*z));
+	if (!isfinite(n) || n < 1e-3) {
+		return false;
+	}
+	*x /= n;
+	*y /= n;
+	*z /= n;
+	return true;
+}
+
+static __attribute__((noinline, unused)) bool
 rw_compass_compute_heading_ex(struct rw_compass_state *st, int32_t heading_orient,
     double cf_abs_time, struct rw_cl_client_heading *out, double enu_opt[9])
 {
 	double mx, my, mz, b_norm;
-	double gx, gy, gz, g_norm;
-	double ex, ey, ez, e_norm;
+	double gx, gy, gz;
+	double ex, ey, ez;
 	double nx, ny, nz;
-	double rx, ry, rz;
+	double rx = 0.0, ry = 0.0, rz = 0.0;
 	double east_comp, north_comp, raw_deg, rad, smooth_deg;
-	double incl_deg, acc_deg;
+	double incl_deg = 0.0, acc_deg;
 	int32_t cal;
+	bool use_rotv;
+	bool z_offset_pending = false;
 
-	if (st == NULL || out == NULL || !st->has_mag) {
+	if (st == NULL || out == NULL || (!st->has_rotv && !st->has_mag)) {
 		return false;
 	}
-	mx = (st->filt_mag_init ? st->filt_mx_ut : st->raw_mx_ut) - (st->bias_valid ? st->bias_m[0] : 0.0);
-	my = (st->filt_mag_init ? st->filt_my_ut : st->raw_my_ut) - (st->bias_valid ? st->bias_m[1] : 0.0);
-	mz = (st->filt_mag_init ? st->filt_mz_ut : st->raw_mz_ut) - (st->bias_valid ? st->bias_m[2] : 0.0);
-	b_norm = sqrt(mx * mx + my * my + mz * mz);
-	if (!isfinite(b_norm) || b_norm < RW_MAG_FIELD_MIN_UT || b_norm > RW_MAG_RAW_MAX_UT) {
-		return false;
+	use_rotv = st->has_rotv;
+
+	if (st->has_mag) {
+		mx = (st->filt_mag_init ? st->filt_mx_ut : st->raw_mx_ut) - (st->bias_valid ? st->bias_m[0] : 0.0);
+		my = (st->filt_mag_init ? st->filt_my_ut : st->raw_my_ut) - (st->bias_valid ? st->bias_m[1] : 0.0);
+		mz = (st->filt_mag_init ? st->filt_mz_ut : st->raw_mz_ut) - (st->bias_valid ? st->bias_m[2] : 0.0);
+		b_norm = sqrt(mx * mx + my * my + mz * mz);
+	} else {
+		mx = 0.0; my = 0.0; mz = 0.0; b_norm = 0.0;
 	}
 
-	gx = st->ax_g;
-	gy = st->ay_g;
-	gz = st->az_g;
-	g_norm = sqrt(gx * gx + gy * gy + gz * gz);
-	if (!isfinite(g_norm) || g_norm < 1e-3) {
-		gx = 0.0;
-		gy = 0.0;
-		gz = 1.0;
-		g_norm = 1.0;
-	}
-	gx /= g_norm;
-	gy /= g_norm;
-	gz /= g_norm;
-
-	/*
-	 * Horizontal component B_horiz = |B - (B.g)g| is invariant to a constant Z-axis hard-iron
-	 * chassis offset (such as NX789J's ~169 uT fan/speaker Z bias while |B_horiz| ~= 39 uT).
-	 * Reject gross horizontal interference (> 150 uT) or weak horizontal field (< 5 uT).
-	 */
-	double b_up = mx * gx + my * gy + mz * gz;
-	double b_horiz = sqrt(fmax(0.0, b_norm * b_norm - b_up * b_up));
-	bool z_offset_pending = (b_norm > RW_MAG_FIELD_MAX_UT);
-	if (z_offset_pending && (b_horiz < RW_MAG_FIELD_MIN_UT || b_horiz > RW_MAG_FIELD_MAX_UT)) {
-		return false;
-	}
-
-	/* E = normalize(B x g) */
-	ex = my * gz - mz * gy;
-	ey = mz * gx - mx * gz;
-	ez = mx * gy - my * gx;
-	e_norm = sqrt(ex * ex + ey * ey + ez * ez);
-	if (!isfinite(e_norm) || e_norm < 1e-3) {
-		return false;
-	}
-	ex /= e_norm;
-	ey /= e_norm;
-	ez /= e_norm;
-
-	/* N = g x E (already unit length since g ⟂ E and both unit) */
-	nx = gy * ez - gz * ey;
-	ny = gz * ex - gx * ez;
-	nz = gx * ey - gy * ex;
-
-	/* Choose reference pointing axis in device frame based on CLDeviceOrientation & vertical tilt */
-	switch (heading_orient) {
-	case RW_CL_ORIENT_UPSIDE_DOWN:
-		rx = 0.0; ry = -1.0; rz = 0.0;
-		break;
-	case RW_CL_ORIENT_LANDSCAPE_LEFT:
-		rx = 1.0; ry = 0.0; rz = 0.0;
-		break;
-	case RW_CL_ORIENT_LANDSCAPE_RIGHT:
-		rx = -1.0; ry = 0.0; rz = 0.0;
-		break;
-	case RW_CL_ORIENT_PORTRAIT:
-	case RW_CL_ORIENT_UNKNOWN:
-	default:
-		/* Upright handheld (|gz| < 0.45): point along back camera (-Z) so screen faces user smoothly */
-		if (fabs(gz) < 0.45 && gy > 0.55) {
-			rx = 0.0; ry = 0.0; rz = -1.0;
-		} else {
-			rx = 0.0; ry = 1.0; rz = 0.0;
+	if (use_rotv) {
+		double qx = st->rv_q[0], qy = st->rv_q[1], qz = st->rv_q[2], qw = st->rv_q[3];
+		double x2 = 2.0 * qx, y2 = 2.0 * qy, z2 = 2.0 * qz;
+		double xx = x2 * qx, yy = y2 * qy, zz = z2 * qz;
+		double xy = x2 * qy, xz = x2 * qz, yz = y2 * qz;
+		double wx = x2 * qw, wy = y2 * qw, wz = z2 * qw;
+		ex = 1.0 - yy - zz; ey = xy - wz;       ez = xz + wy;
+		nx = xy + wz;       ny = 1.0 - xx - zz; nz = yz - wx;
+		gx = xz - wy;       gy = yz + wx;       gz = 1.0 - xx - yy;
+	} else {
+		if (!isfinite(b_norm) || b_norm < RW_MAG_FIELD_MIN_UT || b_norm > RW_MAG_RAW_MAX_UT) {
+			return false;
 		}
-		break;
+		gx = st->ax_g; gy = st->ay_g; gz = st->az_g;
+		if (!rw_norm3(&gx, &gy, &gz)) {
+			gx = 0.0; gy = 0.0; gz = 1.0;
+		}
+		ex = my * gz - mz * gy;
+		ey = mz * gx - mx * gz;
+		ez = mx * gy - my * gx;
+		if (!rw_norm3(&ex, &ey, &ez)) {
+			return false;
+		}
+		nx = gy * ez - gz * ey;
+		ny = gz * ex - gx * ez;
+		nz = gx * ey - gy * ex;
+	}
+
+	if (st->has_mag && isfinite(b_norm) && b_norm >= RW_MAG_FIELD_MIN_UT) {
+		double b_up = mx * gx + my * gy + mz * gz;
+		double b_horiz = sqrt(fmax(0.0, b_norm * b_norm - b_up * b_up));
+		z_offset_pending = (!use_rotv && b_norm > RW_MAG_FIELD_MAX_UT);
+		if (z_offset_pending && (b_horiz < RW_MAG_FIELD_MIN_UT || b_horiz > RW_MAG_FIELD_MAX_UT)) {
+			return false;
+		}
+		incl_deg = atan2(-b_up, b_horiz) * (180.0 / M_PI);
+	}
+
+	if (heading_orient == RW_CL_ORIENT_UPSIDE_DOWN) {
+		ry = -1.0;
+	} else if (heading_orient == RW_CL_ORIENT_LANDSCAPE_LEFT) {
+		rx = 1.0;
+	} else if (heading_orient == RW_CL_ORIENT_LANDSCAPE_RIGHT) {
+		rx = -1.0;
+	} else if (fabs(gz) < 0.45 && gy > 0.55) {
+		rz = -1.0;
+	} else {
+		ry = 1.0;
 	}
 
 	east_comp  = rx * ex + ry * ey + rz * ez;
 	north_comp = rx * nx + ry * ny + rz * nz;
 	raw_deg = rw_wrap_deg360(atan2(east_comp, north_comp) * (180.0 / M_PI));
 
-	/* Adaptive circular (sin, cos) vector EMA + converged stationary hysteresis lock:
-	 * only engages stationary deadband AFTER both accel/mag are motionless AND the filter
-	 * has converged within 0.35 deg of raw_deg (eliminates both desk jitter and post-shake
-	 * premature deadband offset). */
+	if (use_rotv) {
+		if (st->rv_deg_init && rw_angular_diff_deg(raw_deg, st->rv_last_raw_deg) < RW_COMP_ROTV_STILL_STEP_DEG) {
+			if (st->still_streak < 60u) st->still_streak++;
+		} else {
+			st->still_streak = 0u;
+			st->still_locked = false;
+		}
+		st->rv_last_raw_deg = raw_deg;
+		st->rv_deg_init = true;
+	}
+
+	double deadband_deg = use_rotv ? RW_COMP_ROTV_DEADBAND_DEG : RW_COMP_STILL_DEADBAND_DEG;
+	double breakout_deg = use_rotv ? RW_COMP_ROTV_BREAKOUT_DEG : RW_COMP_STILL_BREAKOUT_DEG;
 	rad = raw_deg * (M_PI / 180.0);
 	if (st->still_locked &&
 	    (st->still_streak < 4u || !st->pub_init ||
-	     rw_angular_diff_deg(raw_deg, st->pub_heading) >= RW_COMP_STILL_BREAKOUT_DEG)) {
+	     rw_angular_diff_deg(raw_deg, st->pub_heading) >= breakout_deg)) {
 		st->still_locked = false;
 	}
-	double c_alpha = st->still_locked ? 0.05 : ((st->still_streak >= 4u) ? 0.28 : 0.38);
+	double c_alpha = use_rotv ? (st->still_locked ? 0.12 : 0.72)
+	                          : (st->still_locked ? 0.05 : ((st->still_streak >= 4u) ? 0.28 : 0.38));
 	if (!st->heading_init) {
 		st->ema_sin = sin(rad);
 		st->ema_cos = cos(rad);
 		st->heading_init = true;
 	} else {
-		st->ema_sin = st->ema_sin * (1.0 - c_alpha) + sin(rad) * c_alpha;
-		st->ema_cos = st->ema_cos * (1.0 - c_alpha) + cos(rad) * c_alpha;
+		st->ema_sin += (sin(rad) - st->ema_sin) * c_alpha;
+		st->ema_cos += (cos(rad) - st->ema_cos) * c_alpha;
 		double norm_sc = sqrt(st->ema_sin * st->ema_sin + st->ema_cos * st->ema_cos);
 		if (norm_sc > 1e-4) {
 			st->ema_sin /= norm_sc;
@@ -663,7 +728,7 @@ rw_compass_compute_heading_ex(struct rw_compass_state *st, int32_t heading_orien
 	}
 	smooth_deg = rw_wrap_deg360(atan2(st->ema_sin, st->ema_cos) * (180.0 / M_PI));
 	if (st->still_locked) {
-		if (rw_angular_diff_deg(smooth_deg, st->pub_heading) >= RW_COMP_STILL_DEADBAND_DEG) {
+		if (rw_angular_diff_deg(smooth_deg, st->pub_heading) >= deadband_deg) {
 			st->still_locked = false;
 			st->pub_heading = smooth_deg;
 		} else {
@@ -672,29 +737,24 @@ rw_compass_compute_heading_ex(struct rw_compass_state *st, int32_t heading_orien
 	} else {
 		st->pub_heading = smooth_deg;
 		st->pub_init = true;
-		if (st->still_streak >= 8u &&
-		    st->last_accel_l1_g < 0.030 &&
-		    rw_angular_diff_deg(raw_deg, smooth_deg) < 0.35) {
+		if (st->still_streak >= 8u && (use_rotv || st->last_accel_l1_g < 0.030) &&
+		    rw_angular_diff_deg(raw_deg, smooth_deg) < (use_rotv ? 0.15 : 0.35)) {
 			st->still_locked = true;
 		}
 	}
 	st->last_mag_heading = smooth_deg;
 
-	/* Inclination (dip angle): positive downward in Northern hemisphere */
-	incl_deg = atan2(-b_up, b_horiz) * (180.0 / M_PI);
-
-	if (!z_offset_pending && st->mag_accuracy >= 3) {
-		acc_deg = 8.0;
-		cal = 3;
-	} else if (!z_offset_pending && (st->mag_accuracy == 2 || st->bias_valid)) {
-		acc_deg = 12.0;
-		cal = 2;
-	} else if (z_offset_pending || st->mag_accuracy == 1) {
-		acc_deg = 20.0;
-		cal = 1;
+	if (use_rotv) {
+		cal = (st->rv_status > st->mag_accuracy) ? st->rv_status : st->mag_accuracy;
+		if (cal <= 0) cal = 1;
+		acc_deg = (st->rv_acc_mrad > 0) ? ((double)st->rv_acc_mrad * (180.0 / (1000.0 * M_PI)))
+		                                : ((cal >= 3) ? 5.0 : ((cal == 2) ? 10.0 : 18.0));
+		if (acc_deg < 3.0) acc_deg = 3.0;
+		if (acc_deg > 25.0) acc_deg = 25.0;
 	} else {
-		acc_deg = 25.0;
-		cal = 1;
+		cal = (!z_offset_pending && st->mag_accuracy >= 3) ? 3 :
+		      (!z_offset_pending && (st->mag_accuracy == 2 || st->bias_valid)) ? 2 : 1;
+		acc_deg = (cal == 3) ? 8.0 : ((cal == 2) ? 12.0 : (z_offset_pending || st->mag_accuracy == 1 ? 20.0 : 25.0));
 	}
 
 	memset(out, 0, sizeof(*out));
@@ -1196,7 +1256,9 @@ rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gp
 	}
 #endif /* RW_LOC_HAS_EMBEDDED_EKF */
 
-	/* Single-sample spike/teleport guard with 3-frame consistent relocation acceptance */
+#if defined(RW_LOCATION_HOST_TEST) || RW_LOC_HAS_EMBEDDED_EKF
+	/* Single-sample spike/teleport guard with 3-frame consistent relocation acceptance
+	 * (in production dylib, /dev/redwood-gps already passes redwood_gnssd's full 6-DOF EKF). */
 	if (st->has_gnss && now_mono_ms >= st->gnss.mono_ms) {
 		double dt_s = (double)(now_mono_ms - st->gnss.mono_ms) * 1e-3;
 		if (dt_s < 0.25) {
@@ -1218,6 +1280,7 @@ rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gp
 			}
 		}
 	}
+#endif
 
 	st->outlier_streak = 0u;
 	memset(&st->gnss, 0, sizeof(st->gnss));
@@ -1432,6 +1495,7 @@ rw_loc_demand_for_enabled(int enabled_state, uint32_t pid)
 #define RW_LOC_SNSIOC_MAG_CTL           _IOWR('S', 3, struct rw_loc_imu_ctl)
 #define RW_LOC_SNSIOC_G_MAG_BATCH       _IOWR('S', 4, struct rw_loc_imu_batch)
 #define RW_LOC_SNSIOC_G_ACCEL_BATCH     _IOWR('S', 6, struct rw_loc_imu_batch)
+#define RW_LOC_SNSIOC_G_ROTV            _IOR('S', 8, struct rw_loc_rotv_sample)
 
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -1974,7 +2038,7 @@ rw_compass_reader_thread(void *arg)
 	uint32_t rearm_streak = 0u;
 	uint64_t accel_seq = 0ULL;
 	uint64_t mag_seq = 0ULL;
-	char stats_buf[1280];
+	uint64_t rotv_seq = 0ULL;
 
 	(void)arg;
 	pthread_setname_np("redwood compass");
@@ -2011,27 +2075,22 @@ rw_compass_reader_thread(void *arg)
 		bool updated_mag = false;
 		/* Non-destructive sequence-ring ioctls: zero contention with backboardd's evt_ring read(). */
 		if (fd >= 0 && mag_ctl_held) {
+			struct rw_loc_rotv_sample rv;
 			(void)rw_poll_imu_batch(fd, RW_LOC_SNSIOC_G_ACCEL_BATCH, &accel_seq, false);
 			updated_mag = rw_poll_imu_batch(fd, RW_LOC_SNSIOC_G_MAG_BATCH, &mag_seq, true);
-		} else {
-			/* Sysctl telemetry fallback if running on an older kernel without SNSIOC_MAG_CTL */
-			size_t slen = sizeof(stats_buf) - 1u;
-			if (sysctlbyname("hw.nx789j_sensor_stats", stats_buf, &slen, NULL, 0) == 0 && slen > 0u) {
-				int32_t ax = 0, ay = 0, az = 0, mx = 0, my = 0, mz = 0, macc = 0;
-				stats_buf[slen] = '\0';
+			if (ioctl(fd, RW_LOC_SNSIOC_G_ROTV, &rv) == 0 && rv.seq != rotv_seq) {
+				rotv_seq = rv.seq;
 				os_unfair_lock_lock(&g_loc_lock);
-				if (rw_parse_sensor_stats_accel(stats_buf, &ax, &ay, &az)) {
-					rw_compass_update_accel_mg(&g_compass, ax, ay, az);
-				}
-				if (rw_parse_sensor_stats_mag(stats_buf, &mx, &my, &mz, &macc)) {
-					updated_mag = rw_compass_update_mag_mut(&g_compass, mx, my, mz, macc);
+				if (rw_compass_update_rotv(&g_compass, rv.qx_q16, rv.qy_q16,
+				    rv.qz_q16, rv.qw_q16, rv.acc_mrad, rv.status)) {
+					updated_mag = true;
 				}
 				os_unfair_lock_unlock(&g_loc_lock);
 			}
 		}
 
 		if (updated_mag &&
-		    rw_rate_limit_allow(&has_last_emit, &last_emit_mono_ms, rw_mono_uptime_ms(), 100ULL)) {
+		    rw_rate_limit_allow(&has_last_emit, &last_emit_mono_ms, rw_mono_uptime_ms(), 50ULL)) {
 			struct rw_cl_client_heading ch;
 			uint64_t now_e_ms = rw_mono_uptime_ms();
 			bool still_now = false;

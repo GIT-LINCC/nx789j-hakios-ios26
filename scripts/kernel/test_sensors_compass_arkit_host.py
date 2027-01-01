@@ -466,6 +466,47 @@ int main(void) {
             int32_t qx = 0, qy = 0, qz = 0;
             assert(rw_qsh_cal_apply_3d(&qst, -16500, 61000, 128500, 5000000, &qx, &qy, &qz));
             assert(qx == 0 && qy == 30000 && qz == -40000);
+
+            /* Wave-99: off-diagonal axis-swap comp_matrix + 9-axis rotv Q16.16 decoder (FP_ARITH=0) */
+            struct rw_ssc_cal_event cev_rot;
+            memset(&cev_rot, 0, sizeof(cev_rot));
+            cev_rot.has_bias = true;
+            cev_rot.has_comp_matrix = true;
+            /* 90 deg XY rotation matrix [[0, -1, 0], [1, 0, 0], [0, 0, 1]] (diagonal sum = 1, zero on X/Y) */
+            cev_rot.comp_q16[1] = -65536;
+            cev_rot.comp_q16[3] =  65536;
+            cev_rot.comp_q16[8] =  65536;
+            cev_rot.has_status = true;
+            cev_rot.status = 3;
+            assert(rw_qsh_cal_ingest(&qst, &cev_rot, 1000000));
+            assert(qst.has_comp_matrix);
+            assert(rw_qsh_cal_apply_3d(&qst, 10000, 20000, -30000, 5000000, &qx, &qy, &qz));
+            assert(qx == -20000 && qy == 10000 && qz == -30000);
+
+            struct rw_ssc_std_event rev;
+            struct rw_rotv_sample rv;
+            memset(&rev, 0, sizeof(rev));
+            rev.count = 5u;
+            /* Flat facing East (90 deg CW around +Z -> q=(0, 0, -0.70710678, +0.70710678)) */
+            rev.raw_f32[0] = 0x00000000u; /* 0.0f */
+            rev.raw_f32[1] = 0x00000000u; /* 0.0f */
+            rev.raw_f32[2] = 0xbf3504f3u; /* -0.70710678f */
+            rev.raw_f32[3] = 0x3f3504f3u; /* +0.70710678f */
+            rev.raw_f32[4] = 0x3dcccccdU; /* 0.1f rad */
+            for (int k = 0; k < 5; k++) rev.val_valid[k] = true;
+            rev.val_milli[4] = 100;
+            rev.has_accuracy = true;
+            rev.accuracy = 3;
+            assert(rw_ssc_std_to_rotv_q16(&rev, &rv));
+            assert(rv.qx_q16 == 0 && rv.qy_q16 == 0);
+            assert(rv.qz_q16 < -46335 && rv.qz_q16 > -46347);
+            assert(rv.qw_q16 >  46335 && rv.qw_q16 <  46347);
+            assert(rv.acc_mrad == 100 && rv.status == 3);
+            /* Zero quaternion and NaN must be rejected */
+            rev.raw_f32[2] = 0u; rev.raw_f32[3] = 0u;
+            assert(!rw_ssc_std_to_rotv_q16(&rev, &rv));
+            rev.raw_f32[3] = 0x7fc00000u;
+            assert(!rw_ssc_std_to_rotv_q16(&rev, &rv));
         }
         assert(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 0u, false, false, false, false, true) == 1000u);
         assert(rw_sensors_worker_sleep_ms_w16(true,  0x0u, 0x3u, 0u, false, false, false, false, true) == 5000u);

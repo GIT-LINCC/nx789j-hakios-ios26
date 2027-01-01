@@ -255,12 +255,14 @@ struct rw_gyro_batch {
 #define RW_SENSOR_MAG_HZ_MAX            100u
 #define RW_SENSOR_MAG_HZ_DEFAULT        50u
 
+#define RW_MAG_ACC_QSH_CAL              0x100   /* accuracy flag bit: kernel already applied ADSP mag_cal */
+
 struct rw_mag_sample {
 	uint64_t timestamp_abs;                 /* mach_absolute_time() on SSC sample arrival */
 	int32_t  mx_mut;                        /* magnetic field X in milli-uT */
 	int32_t  my_mut;                        /* magnetic field Y in milli-uT */
 	int32_t  mz_mut;                        /* magnetic field Z in milli-uT */
-	int32_t  accuracy;                      /* SSC accuracy 0..3 */
+	int32_t  accuracy;                      /* low byte: SSC accuracy 0..3; bit8: RW_MAG_ACC_QSH_CAL */
 };
 
 struct rw_mag_ctl {
@@ -324,6 +326,25 @@ struct rw_prox_ctl {
 };
 
 #define SNSIOC_PROX_CTL                 _IOWR('S', 7, struct rw_prox_ctl)
+
+/*
+ * On-demand 9-axis QSH ADSP Rotation Vector ("rotv", qualcomm/sensinghub sns_rotv.proto):
+ * Subscribed strictly while magnetometer / compass clients are active (bright screen only,
+ * 0 idle/dark power). Reports unit quaternion (qx, qy, qz, qw) in Q16.16 (65536 = 1.0)
+ * mapping Device frame (+X right, +Y top, +Z out) to ENU (+X East, +Y North, +Z Up).
+ */
+struct rw_rotv_sample {
+	uint64_t timestamp_abs;                 /* mach_absolute_time() on SSC sample arrival */
+	uint64_t seq;                           /* monotonic sample sequence */
+	int32_t  qx_q16;                        /* unit quaternion X in Q16.16 */
+	int32_t  qy_q16;                        /* unit quaternion Y in Q16.16 */
+	int32_t  qz_q16;                        /* unit quaternion Z in Q16.16 */
+	int32_t  qw_q16;                        /* unit quaternion W (scalar) in Q16.16 */
+	int32_t  acc_mrad;                      /* estimated heading accuracy in milli-rad, or -1 */
+	int32_t  status;                        /* sns_std_sensor_sample_status 0..3 */
+};
+
+#define SNSIOC_G_ROTV                   _IOR('S', 8, struct rw_rotv_sample)
 
 /* ---- Decoded QMI & Protobuf structures (fixed size, zero heap) ---- */
 
@@ -580,6 +601,7 @@ void rw_qsh_cal_init(struct rw_qsh_cal_state *st);
 bool rw_qsh_cal_ingest(struct rw_qsh_cal_state *st, const struct rw_ssc_cal_event *ev, int32_t max_bias_milli);
 bool rw_qsh_cal_apply_3d(const struct rw_qsh_cal_state *st, int32_t rx, int32_t ry, int32_t rz,
          int32_t clamp_lim, int32_t *ox, int32_t *oy, int32_t *oz);
+bool rw_ssc_std_to_rotv_q16(const struct rw_ssc_std_event *ev, struct rw_rotv_sample *out);
 
 void rw_ssc_mount_matrix_identity(int32_t mat_q16[9]);
 bool rw_ssc_mount_matrix_is_valid(const int32_t mat_q16[9]);

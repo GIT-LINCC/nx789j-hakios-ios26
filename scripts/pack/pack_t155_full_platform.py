@@ -1405,7 +1405,9 @@ echo "  [7/12] redwood_gnssd (arm64e Wave-2 EKF) OK ($(stat -c%s "$BIN_OUT/redwo
 
 # 2.8 arm64e libredwood26_location.dylib (GNSS + compass bridge, zlib <= 12288 B guard)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
-  -Os -dynamiclib -Wall -Wextra -Wformat=2 -Wno-format-nonliteral -Werror \
+  -Os -fno-math-errno -fvisibility=hidden -fmerge-all-constants \
+  -fno-unwind-tables -fno-asynchronous-unwind-tables \
+  -dynamiclib -Wl,-dead_strip -Wall -Wextra -Wformat=2 -Wno-format-nonliteral -Werror \
   -install_name /redwood/lib/libredwood26_location.dylib \
   -I"$USR" -framework CoreFoundation -framework Foundation -lobjc -lm \
   "$USR/inject_location26.c" -o "$BIN_OUT/libredwood26_location.dylib"
