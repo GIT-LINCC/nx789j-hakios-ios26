@@ -48,9 +48,14 @@ enum {
 };
 
 enum {
-	kM2FlagFlipH             = 1ULL << 0,
-	kM2FlagFlipV             = 1ULL << 1,
-	kM2FlagRotate90          = 1ULL << 2, /* kIOSurfaceAcceleratorSymmetricTransformKey: CW 90° */
+	/* kIOSurfaceAcceleratorSymmetricTransformKey ABI (low 3 bits):
+	 *   bit 0 = FlipV, bit 1 = FlipH, bit 2 = Rotate CW 90 deg
+	 * Verified 16/16 against VideoToolbox CPU VTPixelRotationSession on iOS 26.6.2:
+	 *   0: id, 1: FlipV, 2: FlipH, 3: Rot180,
+	 *   4: CW90, 5: CW90+FlipV (=CCW90+FlipH), 6: CW90+FlipH, 7: CCW90. */
+	kM2FlagFlipV             = 1ULL << 0,
+	kM2FlagFlipH             = 1ULL << 1,
+	kM2FlagRotate90          = 1ULL << 2,
 	kM2FlagNearestFilter     = 1ULL << 7,
 	kM2FlagSkipAsyncCallback = 1ULL << 10,
 	kM2FlagAlphaOverride     = 1ULL << 18,
@@ -314,8 +319,10 @@ m2LogTransfer(const struct m2scaler_req * req, uint32_t sfmt, uint32_t sw, uint3
 		seen[nseen++] = key;
 	}
 	IOLog("MiniM2Scaler: %s: flags 0x%llx (h %u v %u rot90 %u) src %c%c%c%c %ux%u [%llu,%llu %llux%llu] -> "
-	    "dst %c%c%c%c %ux%u [%u,%u %ux%u]\n", name, req->flags, (unsigned) (req->flags & 1),
-	    (unsigned) ((req->flags >> 1) & 1), (unsigned) ((req->flags >> 2) & 1),
+	    "dst %c%c%c%c %ux%u [%u,%u %ux%u]\n", name, req->flags,
+	    (unsigned) ((req->flags & kM2FlagFlipH) != 0),
+	    (unsigned) ((req->flags & kM2FlagFlipV) != 0),
+	    (unsigned) ((req->flags & kM2FlagRotate90) != 0),
 	    (char) (sfmt >> 24), (char) (sfmt >> 16), (char) (sfmt >> 8), (char) sfmt, sw, sh,
 	    req->srcXFixed16 >> 16, req->srcYFixed16 >> 16, req->srcWFixed16 >> 16, req->srcHFixed16 >> 16,
 	    (char) (dfmt >> 24), (char) (dfmt >> 16), (char) (dfmt >> 8), (char) dfmt, dw0, dh0, dx, dy, dw, dh);

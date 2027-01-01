@@ -1686,7 +1686,7 @@ def main():
     assert "cam_warm_apply_pre(" in stream_src and "cam3ad_autofps_update(" in stream_src, "missing v12 warm-start & Auto-FPS in camera_device_stream.inc"
     assert "CAM3AD_F_CAP_FPS_15" in cam3ad_src and "CAM3AD_F_CAP_FPS_15" in stream_src, "missing Front UDC 15fps Auto-FPS flag"
     assert "cam3ad_autofps_front_update(" in c3cli_src and "cam3ad_autofps_front_update(" in stream_src, "missing Front UDC Auto-FPS state machine"
-    assert "int rdeg = 90;" in stream_src, "Front UDC OV16A1Q default ISP rotation must be 90 deg CW (silicon-verified upright)"
+    assert "int rdeg = 270;" in stream_src, "Front UDC OV16A1Q default ISP rotation must be 270 deg (upright after MiniM2Scaler FlipV/FlipH ABI fix)"
     assert "vid_cfg_device_orientation_correction_enabled" in inj_src and "preview_stitcher_set_rot" in inj_src, "missing V53 preview orientation hook in inject_torch26.c"
     assert "isp->rotate_deg == 90 || isp->rotate_deg == 270" in isp_src.split("isp_render_bgra(")[1][:600], "isp_render_bgra must honor 90/270 rotation"
     print("  trial-155/156 v12 + Front UDC low-light/90-orient/BGRA-rot invariants PASS")

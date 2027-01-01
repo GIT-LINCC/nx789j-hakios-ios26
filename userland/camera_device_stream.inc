@@ -1801,9 +1801,11 @@ stream_switch_rot_cached(struct cam_flag_ttl_slot *slot, const char *env_name, c
 	}
 	char buf[16];
 	const char *rv = rigging_switch_value(env_name, path, buf, sizeof(buf));
-	/* NX789J OV16A1Q: silicon-verified with Camera.app (BWPreviewStitcherNode rot=0,
-	 * deviceOrientationCorrectionEnabled=0) that rdeg=90 renders upright in portrait. */
-	int rdeg = 90;
+	/* NX789J OV16A1Q physical mount is 270 deg landscape (CCW90): produces upright portrait
+	 * pixels across Camera.app (BWPreviewStitcherNode rot=0 + FlipH), FaceTime TX/RX
+	 * (BWPixelTransferNode 270 + VCImageRotationConverter 90 + FlipH), and 3rd-party SDKs
+	 * once MiniM2Scaler kM2FlagFlipV/kM2FlagFlipH ABI bits match Apple's SymmetricTransform. */
+	int rdeg = 270;
 	if (rv != NULL) {
 		int parsed = atoi(rv);
 		if (parsed == 0 || parsed == 90 || parsed == 180 || parsed == 270) {

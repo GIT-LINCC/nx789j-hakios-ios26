@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -146,12 +147,141 @@ test_crop_and_bounds_clamping(void)
 	assert(!fbPrepareRect(16, 16, 32, 32, -1, 0, 10, 10, 0, 0, 10, 10, &L));
 }
 
+static void
+test_m2_symmetric_transform_16_matrix(void)
+{
+	/* Verify all 16 (rot={0,90,180,270} x post-flipH={0,1} x post-flipV={0,1}) cases
+	 * across Apple kIOSurfaceAcceleratorSymmetricTransformKey ABI (bit0=FlipV, bit1=FlipH,
+	 * bit2=CW90) on fast 1:1 (1/2/4-byte), scaled, and CSC coordinate loops. */
+	const uint32_t SW = 6, SH = 4; /* asymmetric rectangle catches any W/H swap bug */
+	uint32_t src4[6 * 4];
+	uint16_t src2[6 * 4];
+	uint8_t  src1[6 * 4];
+	for (uint32_t y = 0; y < SH; y++) {
+		for (uint32_t x = 0; x < SW; x++) {
+			uint8_t v = (uint8_t)(y * 16u + x + 1u);
+			src1[y * SW + x] = v;
+			src2[y * SW + x] = (uint16_t)((uint16_t)v << 8 | (uint16_t)(v ^ 0x5au));
+			src4[y * SW + x] = 0xff000000u | ((uint32_t)v << 16) | ((uint32_t)x << 8) | y;
+		}
+	}
+
+	static const uint32_t base_xform[4] = { 0u, 4u, 3u, 7u }; /* 0, CW90, 180, CCW90 */
+	for (int r = 0; r < 4; r++) {
+		const uint32_t DW = (r & 1) ? SH : SW;
+		const uint32_t DH = (r & 1) ? SW : SH;
+		for (int fh = 0; fh < 2; fh++) {
+			for (int fv = 0; fv < 2; fv++) {
+				/* Apple SymmetricTransform ABI: bit0 = FlipV, bit1 = FlipH, bit2 = CW90 */
+				uint32_t xform = base_xform[r] ^ (fv ? 1u : 0u) ^ (fh ? 2u : 0u);
+				bool rot90 = (xform & M2_FLAG_ROT90) != 0u;
+				bool flipH = (xform & M2_FLAG_FLIPH) != 0u;
+				bool flipV = (xform & M2_FLAG_FLIPV) != 0u;
+
+				/* Reference: forward rotation first, then post-rotation flipH / flipV */
+				uint8_t ref1[24];
+				uint16_t ref2[24];
+				uint32_t ref4[24];
+				memset(ref1, 0, sizeof(ref1));
+				memset(ref2, 0, sizeof(ref2));
+				memset(ref4, 0, sizeof(ref4));
+				for (uint32_t sy = 0; sy < SH; sy++) {
+					for (uint32_t sx = 0; sx < SW; sx++) {
+						uint32_t rx, ry;
+						if (r == 0) { rx = sx; ry = sy; }
+						else if (r == 1) { rx = SH - 1u - sy; ry = sx; }      /* CW90 */
+						else if (r == 2) { rx = SW - 1u - sx; ry = SH - 1u - sy; } /* 180 */
+						else { rx = sy; ry = SW - 1u - sx; }                  /* CCW90 */
+						uint32_t dx = fh ? (DW - 1u - rx) : rx;
+						uint32_t dy = fv ? (DH - 1u - ry) : ry;
+						ref1[dy * DW + dx] = src1[sy * SW + sx];
+						ref2[dy * DW + dx] = src2[sy * SW + sx];
+						ref4[dy * DW + dx] = src4[sy * SW + sx];
+					}
+				}
+
+				/* 1) Scaled / CSC coordinate formula used by MiniM2Scaler.cpp */
+				uint8_t dst1_gen[24];
+				uint32_t dst4_gen[24];
+				for (uint32_t y = 0; y < DH; y++) {
+					uint32_t uy = flipV ? (DH - 1u - y) : y;
+					for (uint32_t x = 0; x < DW; x++) {
+						uint32_t ux = flipH ? (DW - 1u - x) : x;
+						uint32_t tx = rot90 ? uy : ux;
+						uint32_t ty = rot90 ? (DW - 1u - ux) : uy;
+						assert(tx < SW && ty < SH);
+						dst1_gen[y * DW + x] = src1[ty * SW + tx];
+						dst4_gen[y * DW + x] = src4[ty * SW + tx];
+					}
+				}
+				assert(memcmp(dst1_gen, ref1, (size_t)DW * DH) == 0);
+				assert(memcmp(dst4_gen, ref4, (size_t)DW * DH * 4u) == 0);
+
+				/* 2) Fast 1:1 m2ScalePlane loop (1B / 2B / 4B) */
+				uint8_t dst1_fast[24];
+				uint16_t dst2_fast[24];
+				uint32_t dst4_fast[24];
+				for (uint32_t y = 0; y < DH; y++) {
+					uint32_t uy = flipV ? (DH - 1u - y) : y;
+					if (!rot90) {
+						if (!flipH) {
+							memcpy(&dst1_fast[y * DW], &src1[uy * SW], DW);
+							memcpy(&dst2_fast[y * DW], &src2[uy * SW], DW * 2u);
+							memcpy(&dst4_fast[y * DW], &src4[uy * SW], DW * 4u);
+						} else {
+							for (uint32_t x = 0; x < DW; x++) {
+								dst1_fast[y * DW + x] = src1[uy * SW + (DW - 1u - x)];
+								dst2_fast[y * DW + x] = src2[uy * SW + (DW - 1u - x)];
+								dst4_fast[y * DW + x] = src4[uy * SW + (DW - 1u - x)];
+							}
+						}
+					} else {
+						bool revY = !flipH;
+						for (uint32_t x = 0; x < DW; x++) {
+							uint32_t sy = revY ? (DW - 1u - x) : x;
+							dst1_fast[y * DW + x] = src1[sy * SW + uy];
+							dst2_fast[y * DW + x] = src2[sy * SW + uy];
+							dst4_fast[y * DW + x] = src4[sy * SW + uy];
+						}
+					}
+				}
+				assert(memcmp(dst1_fast, ref1, (size_t)DW * DH) == 0);
+				assert(memcmp(dst2_fast, ref2, (size_t)DW * DH * 2u) == 0);
+				assert(memcmp(dst4_fast, ref4, (size_t)DW * DH * 4u) == 0);
+			}
+		}
+	}
+
+	/* Explicit FaceTime VCImageRotationConverter(90, FlipH=1 -> xform=6) check:
+	 * CCW90 landscape input (HEAD at x=0, LEAR at y=SH-1) -> upright mirror (HEAD at y=0, LEAR at x=DW-1). */
+	const uint32_t xf_ft = 6u; /* CW90 | FlipH */
+	bool rot90 = (xf_ft & M2_FLAG_ROT90) != 0u;
+	bool flipH = (xf_ft & M2_FLAG_FLIPH) != 0u;
+	bool flipV = (xf_ft & M2_FLAG_FLIPV) != 0u;
+	const uint32_t FT_DW = SH, FT_DH = SW; /* 4x6 portrait */
+	uint8_t ft_out[24];
+	for (uint32_t y = 0; y < FT_DH; y++) {
+		uint32_t uy = flipV ? (FT_DH - 1u - y) : y;
+		for (uint32_t x = 0; x < FT_DW; x++) {
+			uint32_t ux = flipH ? (FT_DW - 1u - x) : x;
+			uint32_t tx = rot90 ? uy : ux;
+			uint32_t ty = rot90 ? (FT_DW - 1u - ux) : uy;
+			ft_out[y * FT_DW + x] = src1[ty * SW + tx];
+		}
+	}
+	/* src1(tx=0, ty=SH/2) [HEAD=LEFT] must land at dst(x=SH/2, y=0) [HEAD=TOP] */
+	assert(ft_out[0u * FT_DW + (SH / 2u)] == src1[(SH / 2u) * SW + 0u]);
+	/* src1(tx=SW/2, ty=SH-1) [LEAR=BOTTOM] must land at dst(x=FT_DW-1, y=SW/2) [LEAR=RIGHT] */
+	assert(ft_out[(SW / 2u) * FT_DW + (FT_DW - 1u)] == src1[(SH - 1u) * SW + (SW / 2u)]);
+}
+
 int
 main(void)
 {
 	test_format_predicates();
 	test_8bit_and_10bit_yuv_with_ui_overlay();
 	test_crop_and_bounds_clamping();
+	test_m2_symmetric_transform_16_matrix();
 	printf("TEST_FB_YUV_HOST_PASS\n");
 	return 0;
 }
@@ -170,6 +300,15 @@ def main() -> int:
     assert "if (ret == kIOReturnSuccess && req->callback != 0 && (req->flags & kM2FlagSkipAsyncCallback) == 0)" in m2_src
     assert "if (ew > 1u || eh > 1u)" in m2_src
     assert "return (sTiled || dTiled) ? kIOReturnUnsupported : kIOReturnBadArgument;" in m2_src
+    m_fv = re.search(r"kM2FlagFlipV\s*=\s*1ULL\s*<<\s*(\d+)", m2_src)
+    m_fh = re.search(r"kM2FlagFlipH\s*=\s*1ULL\s*<<\s*(\d+)", m2_src)
+    m_r9 = re.search(r"kM2FlagRotate90\s*=\s*1ULL\s*<<\s*(\d+)", m2_src)
+    assert m_fv and m_fh and m_r9, "missing kM2Flag{FlipV,FlipH,Rotate90} enum definitions"
+    bit_fv, bit_fh, bit_r9 = int(m_fv.group(1)), int(m_fh.group(1)), int(m_r9.group(1))
+    assert (bit_fv, bit_fh, bit_r9) == (0, 1, 2), (
+        f"MiniM2Scaler SymmetricTransform ABI bits mismatch: got FlipV={bit_fv} FlipH={bit_fh} Rot90={bit_r9}, expected (0,1,2)"
+    )
+    assert "(req->flags & kM2FlagFlipH)" in m2_src and "(req->flags & kM2FlagFlipV)" in m2_src
     assert '#include "MiniFramebufferYuv.inc"' in fb_src
     assert "showLayers(swap, surfaces, set, report, &layers, &recorded);" in fb_src
     assert "fCompRow = IONewZero(uint32_t, fPanelWidth);" in fb_src
@@ -179,9 +318,9 @@ def main() -> int:
     assert 'CFSTR("HEVC_Main_AutoLevel")' in inj_src
     for name, txt in [("MiniM2Scaler.cpp", m2_src), ("MiniFramebufferYuv.inc", yuv_src), ("inject_torch26.c", inj_src)]:
         assert "annibale" not in txt.lower(), f"forbidden branding in {name}"
-    print("[PASS] source invariants (MiniM2Scaler async UAF guard, MiniFramebufferYuv, HEVC_Main SDR, branding)")
+    print("[PASS] source invariants (MiniM2Scaler FlipV/FlipH/Rot90 ABI + async UAF guard, MiniFramebufferYuv, HEVC_Main SDR, branding)")
 
-    # 2. Compile & run ASan+UBSan C harness against MiniFramebufferYuv.inc
+    # 2. Compile & run ASan+UBSan C harness against MiniFramebufferYuv.inc + 16-case MiniM2Scaler transform matrix
     cc = os.environ.get("HOST_CC", "clang")
     with tempfile.TemporaryDirectory(prefix="fb_yuv_host_") as td:
         cfile = Path(td) / "harness.c"
@@ -190,6 +329,9 @@ def main() -> int:
         cmd = [
             cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-DM2_FLAG_FLIPV=(1u << {bit_fv})",
+            f"-DM2_FLAG_FLIPH=(1u << {bit_fh})",
+            f"-DM2_FLAG_ROT90=(1u << {bit_r9})",
             f"-I{inc_dir}", str(cfile), "-o", str(exe),
         ]
         subprocess.run(cmd, check=True)
