@@ -325,6 +325,10 @@ rw_wmm2025_declination_deg(double lat_deg, double lon_deg)
 #define RW_ACCEL_MAX_G                  2.20
 #define RW_COMP_HARD_IRON_SPAN_UT       15.0    /* min axis span before trusting adaptive bias */
 #define RW_COMP_EMA_ALPHA               0.25    /* smooth circular vector EMA */
+#define RW_COMP_STILL_ACCEL_G           0.045   /* L1 accel delta threshold for desk-still detection */
+#define RW_COMP_STILL_MAG_UT            6.5     /* L1 mag delta threshold covering ak0991x + fan 60 Hz noise */
+#define RW_COMP_STILL_DEADBAND_DEG      2.00    /* stationary heading hysteresis deadband (0 desk jitter) */
+#define RW_COMP_STILL_BREAKOUT_DEG      4.50    /* immediate unlock if filtered heading rotates past 4.5 deg */
 
 /* CLDeviceOrientation values matching Apple CoreLocation CLDeviceOrientation */
 #define RW_CL_ORIENT_UNKNOWN            0
@@ -339,9 +343,16 @@ struct rw_compass_state {
 
 	bool    has_mag;
 	double  raw_mx_ut, raw_my_ut, raw_mz_ut;
+	double  filt_mx_ut, filt_my_ut, filt_mz_ut;
+	bool    filt_mag_init;
 	int32_t mag_accuracy;           /* SSC accuracy 0..3 */
 
-	/* Running adaptive hard-iron min/max estimator */
+	/* Stationary detection (eliminates desk resting drift & 100 FPS needle twitch) */
+	double  last_accel_l1_g;
+	uint8_t still_streak;
+	bool    still_locked;
+
+	/* Running adaptive hard-iron min/max estimator (fallback only when uncalibrated) */
 	bool    minmax_init;
 	double  min_m[3];
 	double  max_m[3];
@@ -349,11 +360,13 @@ struct rw_compass_state {
 	bool    bias_valid;
 	uint32_t mag_samples;
 
-	/* Circular EMA smoothed heading */
+	/* Circular EMA smoothed heading + stationary hysteresis latch */
 	bool    heading_init;
 	double  ema_sin;
 	double  ema_cos;
 	double  last_mag_heading;
+	bool    pub_init;
+	double  pub_heading;
 
 	/* Optional latest Wi-Fi WPS lat/lon for trueHeading */
 	bool    has_location;
@@ -403,12 +416,20 @@ rw_compass_update_accel_mg(struct rw_compass_state *st, int32_t ax_mg, int32_t a
 		st->ax_g = ax;
 		st->ay_g = ay;
 		st->az_g = az;
+		st->last_accel_l1_g = 0.0;
 		st->has_accel = true;
 	} else {
-		/* Low-pass gravity vector (alpha = 0.25) to reject hand jitter */
-		st->ax_g = st->ax_g * 0.75 + ax * 0.25;
-		st->ay_g = st->ay_g * 0.75 + ay * 0.25;
-		st->az_g = st->az_g * 0.75 + az * 0.25;
+		double da = fabs(ax - st->ax_g) + fabs(ay - st->ay_g) + fabs(az - st->az_g);
+		double alpha = (da < RW_COMP_STILL_ACCEL_G) ? 0.10 : 0.28;
+		st->last_accel_l1_g = da;
+		if (da >= RW_COMP_STILL_ACCEL_G) {
+			st->still_streak = 0u;
+			st->still_locked = false;
+		}
+		/* Adaptive low-pass gravity vector: tight when resting on desk, crisp when tilting */
+		st->ax_g = st->ax_g * (1.0 - alpha) + ax * alpha;
+		st->ay_g = st->ay_g * (1.0 - alpha) + ay * alpha;
+		st->az_g = st->az_g * (1.0 - alpha) + az * alpha;
 	}
 }
 
@@ -441,48 +462,63 @@ rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t m
 	st->has_mag = true;
 	st->mag_samples++;
 
-	/*
-	 * Update running hard-iron min/max whenever SSC reports uncalibrated accuracy (< 3)
-	 * OR when raw |B| exceeds Earth's natural geomagnetic envelope (> 80 uT, e.g. NX789J
-	 * ak0991x chassis Z-offset ~173 uT reported with accuracy=3).
-	 */
-	if (accuracy < 3 || raw_norm > RW_MAG_RAW_HI_TRIGGER_UT || st->minmax_init) {
-		if (accuracy >= 3 && raw_norm <= RW_MAG_RAW_HI_TRIGGER_UT && !st->bias_valid) {
-			/* Cleanly calibrated Earth-envelope reading with no prior bias needed */
-			st->bias_m[0] = 0.0;
-			st->bias_m[1] = 0.0;
-			st->bias_m[2] = 0.0;
-			st->minmax_init = false;
-		} else {
-			if (!st->minmax_init) {
-				for (int i = 0; i < 3; i++) {
-					st->min_m[i] = m[i];
-					st->max_m[i] = m[i];
-				}
-				st->minmax_init = true;
-			} else {
-				for (int i = 0; i < 3; i++) {
-					if (m[i] < st->min_m[i]) st->min_m[i] = m[i];
-					if (m[i] > st->max_m[i]) st->max_m[i] = m[i];
-				}
-			}
-			span_x = st->max_m[0] - st->min_m[0];
-			span_y = st->max_m[1] - st->min_m[1];
-			span_z = st->max_m[2] - st->min_m[2];
-			if (span_x >= RW_COMP_HARD_IRON_SPAN_UT &&
-			    span_y >= RW_COMP_HARD_IRON_SPAN_UT) {
-				st->bias_m[0] = 0.5 * (st->min_m[0] + st->max_m[0]);
-				st->bias_m[1] = 0.5 * (st->min_m[1] + st->max_m[1]);
-				st->bias_m[2] = (span_z >= RW_COMP_HARD_IRON_SPAN_UT) ?
-				    0.5 * (st->min_m[2] + st->max_m[2]) : 0.0;
-				st->bias_valid = true;
-			}
-		}
+	if (!st->filt_mag_init) {
+		st->filt_mx_ut = m[0];
+		st->filt_my_ut = m[1];
+		st->filt_mz_ut = m[2];
+		st->filt_mag_init = true;
 	} else {
+		double dm = fabs(m[0] - st->filt_mx_ut) + fabs(m[1] - st->filt_my_ut) +
+		            fabs(m[2] - st->filt_mz_ut);
+		if (dm < RW_COMP_STILL_MAG_UT && st->last_accel_l1_g < RW_COMP_STILL_ACCEL_G) {
+			if (st->still_streak < 60u) {
+				st->still_streak++;
+			}
+		} else {
+			st->still_streak = 0u;
+			st->still_locked = false;
+		}
+		double malpha = st->still_locked ? 0.03 : ((dm >= 8.0) ? 0.65 : 0.35);
+		st->filt_mx_ut += (m[0] - st->filt_mx_ut) * malpha;
+		st->filt_my_ut += (m[1] - st->filt_my_ut) * malpha;
+		st->filt_mz_ut += (m[2] - st->filt_mz_ut) * malpha;
+	}
+
+	/*
+	 * Wave-97: When kernel / Qualcomm ADSP mag_cal delivers calibrated Earth-envelope readings
+	 * (accuracy >= 2 and |B| <= 80 uT), trust it directly and NEVER layer a second conflicting
+	 * min/max box on top (eliminates post-shake heading offset jumps!).
+	 */
+	if (accuracy >= 2 && raw_norm <= RW_MAG_RAW_HI_TRIGGER_UT) {
 		st->bias_m[0] = 0.0;
 		st->bias_m[1] = 0.0;
 		st->bias_m[2] = 0.0;
 		st->bias_valid = false;
+		st->minmax_init = false;
+	} else if (accuracy < 2 || raw_norm > RW_MAG_RAW_HI_TRIGGER_UT || st->minmax_init) {
+		if (!st->minmax_init) {
+			for (int i = 0; i < 3; i++) {
+				st->min_m[i] = m[i];
+				st->max_m[i] = m[i];
+			}
+			st->minmax_init = true;
+		} else {
+			for (int i = 0; i < 3; i++) {
+				if (m[i] < st->min_m[i]) st->min_m[i] = m[i];
+				if (m[i] > st->max_m[i]) st->max_m[i] = m[i];
+			}
+		}
+		span_x = st->max_m[0] - st->min_m[0];
+		span_y = st->max_m[1] - st->min_m[1];
+		span_z = st->max_m[2] - st->min_m[2];
+		if (span_x >= RW_COMP_HARD_IRON_SPAN_UT &&
+		    span_y >= RW_COMP_HARD_IRON_SPAN_UT) {
+			st->bias_m[0] = 0.5 * (st->min_m[0] + st->max_m[0]);
+			st->bias_m[1] = 0.5 * (st->min_m[1] + st->max_m[1]);
+			st->bias_m[2] = (span_z >= RW_COMP_HARD_IRON_SPAN_UT) ?
+			    0.5 * (st->min_m[2] + st->max_m[2]) : 0.0;
+			st->bias_valid = true;
+		}
 	}
 	return true;
 }
@@ -523,9 +559,9 @@ rw_compass_compute_heading_ex(struct rw_compass_state *st, int32_t heading_orien
 	if (st == NULL || out == NULL || !st->has_mag) {
 		return false;
 	}
-	mx = st->raw_mx_ut - (st->bias_valid ? st->bias_m[0] : 0.0);
-	my = st->raw_my_ut - (st->bias_valid ? st->bias_m[1] : 0.0);
-	mz = st->raw_mz_ut - (st->bias_valid ? st->bias_m[2] : 0.0);
+	mx = (st->filt_mag_init ? st->filt_mx_ut : st->raw_mx_ut) - (st->bias_valid ? st->bias_m[0] : 0.0);
+	my = (st->filt_mag_init ? st->filt_my_ut : st->raw_my_ut) - (st->bias_valid ? st->bias_m[1] : 0.0);
+	mz = (st->filt_mag_init ? st->filt_mz_ut : st->raw_mz_ut) - (st->bias_valid ? st->bias_m[2] : 0.0);
 	b_norm = sqrt(mx * mx + my * my + mz * mz);
 	if (!isfinite(b_norm) || b_norm < RW_MAG_FIELD_MIN_UT || b_norm > RW_MAG_RAW_MAX_UT) {
 		return false;
@@ -601,15 +637,24 @@ rw_compass_compute_heading_ex(struct rw_compass_state *st, int32_t heading_orien
 	north_comp = rx * nx + ry * ny + rz * nz;
 	raw_deg = rw_wrap_deg360(atan2(east_comp, north_comp) * (180.0 / M_PI));
 
-	/* Circular (sin, cos) vector EMA smoothing -- zero wraparound discontinuity across 359 <-> 0 deg */
+	/* Adaptive circular (sin, cos) vector EMA + converged stationary hysteresis lock:
+	 * only engages stationary deadband AFTER both accel/mag are motionless AND the filter
+	 * has converged within 0.35 deg of raw_deg (eliminates both desk jitter and post-shake
+	 * premature deadband offset). */
 	rad = raw_deg * (M_PI / 180.0);
+	if (st->still_locked &&
+	    (st->still_streak < 4u || !st->pub_init ||
+	     rw_angular_diff_deg(raw_deg, st->pub_heading) >= RW_COMP_STILL_BREAKOUT_DEG)) {
+		st->still_locked = false;
+	}
+	double c_alpha = st->still_locked ? 0.05 : ((st->still_streak >= 4u) ? 0.28 : 0.38);
 	if (!st->heading_init) {
 		st->ema_sin = sin(rad);
 		st->ema_cos = cos(rad);
 		st->heading_init = true;
 	} else {
-		st->ema_sin = st->ema_sin * (1.0 - RW_COMP_EMA_ALPHA) + sin(rad) * RW_COMP_EMA_ALPHA;
-		st->ema_cos = st->ema_cos * (1.0 - RW_COMP_EMA_ALPHA) + cos(rad) * RW_COMP_EMA_ALPHA;
+		st->ema_sin = st->ema_sin * (1.0 - c_alpha) + sin(rad) * c_alpha;
+		st->ema_cos = st->ema_cos * (1.0 - c_alpha) + cos(rad) * c_alpha;
 		double norm_sc = sqrt(st->ema_sin * st->ema_sin + st->ema_cos * st->ema_cos);
 		if (norm_sc > 1e-4) {
 			st->ema_sin /= norm_sc;
@@ -617,6 +662,21 @@ rw_compass_compute_heading_ex(struct rw_compass_state *st, int32_t heading_orien
 		}
 	}
 	smooth_deg = rw_wrap_deg360(atan2(st->ema_sin, st->ema_cos) * (180.0 / M_PI));
+	if (st->still_locked) {
+		if (rw_angular_diff_deg(smooth_deg, st->pub_heading) >= RW_COMP_STILL_DEADBAND_DEG) {
+			st->still_locked = false;
+			st->pub_heading = smooth_deg;
+		} else {
+			smooth_deg = st->pub_heading;
+		}
+	} else {
+		st->pub_heading = smooth_deg;
+		st->pub_init = true;
+		if (st->still_streak >= 8u &&
+		    rw_angular_diff_deg(raw_deg, smooth_deg) < 0.45) {
+			st->still_locked = true;
+		}
+	}
 	st->last_mag_heading = smooth_deg;
 
 	/* Inclination (dip angle): positive downward in Northern hemisphere */
@@ -1905,6 +1965,9 @@ rw_compass_reader_thread(void *arg)
 	int gps_fd = -1;
 	bool has_last_emit = false;
 	uint64_t last_emit_mono_ms = 0u;
+	bool has_pub = false;
+	double last_pub_deg = 0.0;
+	uint64_t last_pub_ms = 0ULL;
 	bool mag_ctl_held = false;
 	uint32_t empty_streak = 0u;
 	uint32_t rearm_streak = 0u;
@@ -1969,13 +2032,24 @@ rw_compass_reader_thread(void *arg)
 		if (updated_mag &&
 		    rw_rate_limit_allow(&has_last_emit, &last_emit_mono_ms, rw_mono_uptime_ms(), 100ULL)) {
 			struct rw_cl_client_heading ch;
+			uint64_t now_e_ms = rw_mono_uptime_ms();
+			bool still_now = false;
 			os_unfair_lock_lock(&g_loc_lock);
 			bool ok = rw_compass_compute_heading(&g_compass,
 			    rw_loc_normalize_heading_orient(g_heading_orient),
 			    (double)CFAbsoluteTimeGetCurrent(), &ch);
+			still_now = (g_compass.still_streak >= 4u);
 			os_unfair_lock_unlock(&g_loc_lock);
 			if (ok) {
-				rw_dispatch_heading_on_main(ch);
+				bool unchanged_still = still_now && has_pub &&
+				    rw_angular_diff_deg(ch.magneticHeading, last_pub_deg) < 0.05 &&
+				    now_e_ms >= last_pub_ms && (now_e_ms - last_pub_ms) < 1500ULL;
+				if (!unchanged_still) {
+					has_pub = true;
+					last_pub_deg = ch.magneticHeading;
+					last_pub_ms = now_e_ms;
+					rw_dispatch_heading_on_main(ch);
+				}
 			}
 		}
 

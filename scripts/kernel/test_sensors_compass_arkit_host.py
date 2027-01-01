@@ -415,6 +415,58 @@ int main(void) {
         int32_t pre_x = mox;
         assert(rw_mag_cal_update(&mcal, -20500 - (45000 * 130) / 100, 32900, 168700, &mox, &moy, &moz, &macc));
         assert(mcal.spike_rejects == 1u && mcal.env_resets == 0u && mox < -30000 && pre_x > 30000);
+        /* Wave 97: Stationary zero-drift guard (1024 desk-still noisy samples MUST NOT shrink bounds or drag bias!) */
+        int32_t saved_bx = mcal.bias_mut[0], saved_by = mcal.bias_mut[1], saved_bz = mcal.bias_mut[2];
+        int32_t saved_minx = mcal.min_mut[0], saved_maxx = mcal.max_mut[0];
+        for (int s = 0; s < 1024; s++) {
+            int32_t jitter = ((s & 1) ? 400 : -400);
+            assert(rw_mag_cal_update(&mcal, -20500 - (45000 * 130) / 100 + jitter, 32900 - jitter, 168700 + jitter,
+                &mox, &moy, &moz, &macc));
+        }
+        assert(mcal.bias_mut[0] == saved_bx && mcal.bias_mut[1] == saved_by && mcal.bias_mut[2] == saved_bz);
+        assert(mcal.min_mut[0] == saved_minx && mcal.max_mut[0] == saved_maxx);
+
+        /* Wave 97: QSH sns_cal_event (msg_id=1022) pure-integer decode + Sc = CM*((S.*SF)-B) verification */
+        {
+            int32_t qv = 0;
+            assert(rw_f32_bits_to_q16(0x3F800000u, &qv) && qv == 65536);
+            assert(rw_f32_bits_to_q16(0xBF000000u, &qv) && qv == -32768);
+            assert(rw_f32_bits_to_q16(0x00000000u, &qv) && qv == 0);
+            assert(!rw_f32_bits_to_q16(0x7FC00000u, &qv)); /* NaN */
+            assert(!rw_f32_bits_to_q16(0x47000000u, &qv)); /* 32768.0 >= INT32_MAX/65536 overflow */
+
+            /* Packed sns_cal_event: bias=(-16.5, 31.0, 168.5), scale=(1.0, 1.0, 1.0), status=3, cal_id=7 */
+            uint8_t pb[64];
+            size_t p = 0u;
+            uint32_t b_bits[3] = { 0xC1840000u, 0x41F80000u, 0x43288000u }; /* -16.5f, 31.0f, 168.5f */
+            uint32_t s_bits[3] = { 0x3F800000u, 0x3F800000u, 0x3F800000u }; /* 1.0f, 1.0f, 1.0f */
+            pb[p++] = (1u << 3) | 2u; pb[p++] = 12u;
+            for (int i = 0; i < 3; i++) {
+                pb[p++] = (uint8_t)(b_bits[i] & 0xFFu); pb[p++] = (uint8_t)((b_bits[i] >> 8) & 0xFFu);
+                pb[p++] = (uint8_t)((b_bits[i] >> 16) & 0xFFu); pb[p++] = (uint8_t)((b_bits[i] >> 24) & 0xFFu);
+            }
+            pb[p++] = (2u << 3) | 2u; pb[p++] = 12u;
+            for (int i = 0; i < 3; i++) {
+                pb[p++] = (uint8_t)(s_bits[i] & 0xFFu); pb[p++] = (uint8_t)((s_bits[i] >> 8) & 0xFFu);
+                pb[p++] = (uint8_t)((s_bits[i] >> 16) & 0xFFu); pb[p++] = (uint8_t)((s_bits[i] >> 24) & 0xFFu);
+            }
+            pb[p++] = (4u << 3) | 0u; pb[p++] = 3u;
+            pb[p++] = (5u << 3) | 5u; pb[p++] = 7u; pb[p++] = 0u; pb[p++] = 0u; pb[p++] = 0u;
+
+            struct rw_ssc_cal_event cev;
+            assert(rw_ssc_pb_decode_cal_event(pb, p, &cev));
+            assert(cev.has_bias && cev.bias_milli[0] == -16500 && cev.bias_milli[1] == 31000 && cev.bias_milli[2] == 168500);
+            assert(cev.has_scale && cev.scale_q16[0] == 65536 && cev.scale_q16[1] == 65536 && cev.scale_q16[2] == 65536);
+            assert(cev.has_status && cev.status == 3 && cev.has_cal_id && cev.cal_id == 7u);
+
+            struct rw_qsh_cal_state qst;
+            rw_qsh_cal_init(&qst);
+            assert(rw_qsh_cal_ingest(&qst, &cev, 1000000));
+            assert(qst.valid && qst.status == 3);
+            int32_t qx = 0, qy = 0, qz = 0;
+            assert(rw_qsh_cal_apply_3d(&qst, -16500, 61000, 128500, 5000000, &qx, &qy, &qz));
+            assert(qx == 0 && qy == 30000 && qz == -40000);
+        }
         assert(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 0u, false, false, false, false, true) == 1000u);
         assert(rw_sensors_worker_sleep_ms_w16(true,  0x0u, 0x3u, 0u, false, false, false, false, true) == 5000u);
         assert(!rw_als_cold_boot_ready(0u, 1u, true, 20000ULL, 1000ULL, 1000ULL));

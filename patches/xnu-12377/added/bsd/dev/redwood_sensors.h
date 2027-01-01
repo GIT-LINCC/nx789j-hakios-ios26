@@ -92,6 +92,7 @@
 #define RW_SSC_MSG_SUID_EVENT           768u            /* SNS_SUID_MSGID_SNS_SUID_EVENT (on SUID_LOOKUP) */
 #define RW_SSC_MSG_PHYS_CONFIG_EVENT    768u            /* SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_PHYSICAL_CONFIG_EVENT */
 #define RW_SSC_MSG_PROX_EVENT           769u            /* SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT */
+#define RW_SSC_MSG_CAL_EVENT            1022u           /* SNS_CAL_MSGID_SNS_CAL_EVENT (qualcomm/sensinghub sns_cal.proto) */
 #define RW_SSC_MSG_STD_EVENT            1025u           /* SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_EVENT */
 #define RW_SSC_MSG_PROX_EVENT_REC       1031u           /* SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT_RECURRENT */
 
@@ -389,6 +390,33 @@ struct rw_ssc_prox_event {
 	bool    has_near;
 };
 
+/* Decoded QSH sns_cal_event (msg_id=1022, qualcomm/sensinghub apis/proto/sns_cal.proto) */
+struct rw_ssc_cal_event {
+	bool     has_bias;
+	int32_t  bias_milli[3];                 /* milli-uT (mag_cal) or milli-rad/s (gyro_cal) */
+	bool     has_scale;
+	int32_t  scale_q16[3];                  /* Q16.16 diagonal scale_factor (65536 = 1.0) */
+	bool     has_comp_matrix;
+	int32_t  comp_q16[9];                   /* Q16.16 row-major 3x3 comp_matrix */
+	bool     has_status;
+	int32_t  status;                        /* sns_std_sensor_sample_status 0..3 */
+	bool     has_cal_id;
+	uint32_t cal_id;
+};
+
+/* Live QSH ADSP calibration state (applied via Sc = CM * ((S .* SF) - B), FP_ARITH=0) */
+struct rw_qsh_cal_state {
+	bool     valid;
+	int32_t  status;                        /* 0..3 */
+	uint32_t cal_id;
+	uint32_t events;
+	int32_t  bias_milli[3];
+	bool     has_scale;
+	int32_t  scale_q16[3];
+	bool     has_comp_matrix;
+	int32_t  comp_q16[9];
+};
+
 typedef void (*rw_ssc_event_cb_t)(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
     uint64_t timestamp, const uint8_t *payload, size_t payload_len);
 
@@ -495,9 +523,11 @@ struct rw_mag_cal {
 	uint8_t  quad_mask[3];                  /* 4-quadrant coverage bits for XY/XZ/YZ planes (anti-90-deg false lock) */
 	uint16_t blend_q8;                      /* smooth 0..256 initial-lock blend (anti-step needle whip) */
 	uint32_t accepted_samples;
+	uint32_t moving_samples;                /* samples with genuine rotation (gates decay; 0 stationary drift) */
 	uint32_t spike_rejects;                 /* transient spikes rejected without poisoning */
 	uint32_t env_resets;                    /* confirmed magnetic environment shift resets */
 	int32_t  radius_mut;                    /* calibrated geomagnetic radius estimate (milli-uT) */
+	int32_t  last_raw_mut[3];               /* previous accepted raw sample for stationary detection */
 	int32_t  ema_mut[3];                    /* fast baseline tracker for spike innovation gate */
 	int32_t  jump_anchor_mut[3];            /* candidate new-environment anchor */
 	int32_t  min_mut[3];                    /* tracked lower envelope (milli-uT) */
@@ -517,6 +547,7 @@ struct rw_mag_cal {
 /* ---- Pure-C protocol, math & state-machine API (tested on host & linked in kernel) ---- */
 
 bool     rw_f32_bits_to_milli(uint32_t bits, int64_t *out_milli);
+bool     rw_f32_bits_to_q16(uint32_t bits, int32_t *out_q16);
 uint32_t rw_milli_to_f32_bits(uint32_t milli_pos);
 
 int  rw_ssc_qmi_encode_req(uint16_t txn_id, const uint8_t *pb, uint16_t pb_len,
@@ -541,8 +572,14 @@ int  rw_ssc_pb_decode_event_msg(const uint8_t *pb, size_t pb_len, rw_ssc_event_c
 bool rw_ssc_pb_decode_suid_event(const uint8_t *payload, size_t len, struct rw_ssc_suid_event *out);
 bool rw_ssc_pb_decode_attr_event(const uint8_t *payload, size_t len, struct rw_ssc_attr_info *out);
 bool rw_ssc_pb_decode_std_sensor_event(const uint8_t *payload, size_t len, struct rw_ssc_std_event *out);
+bool rw_ssc_pb_decode_cal_event(const uint8_t *payload, size_t len, struct rw_ssc_cal_event *out);
 bool rw_ssc_pb_decode_prox_event(const uint8_t *payload, size_t len, struct rw_ssc_prox_event *out);
 bool rw_ssc_pb_decode_resampler_cfg_event(const uint8_t *payload, size_t len, uint32_t *rate_mhz_out);
+
+void rw_qsh_cal_init(struct rw_qsh_cal_state *st);
+bool rw_qsh_cal_ingest(struct rw_qsh_cal_state *st, const struct rw_ssc_cal_event *ev, int32_t max_bias_milli);
+bool rw_qsh_cal_apply_3d(const struct rw_qsh_cal_state *st, int32_t rx, int32_t ry, int32_t rz,
+         int32_t clamp_lim, int32_t *ox, int32_t *oy, int32_t *oz);
 
 void rw_ssc_mount_matrix_identity(int32_t mat_q16[9]);
 bool rw_ssc_mount_matrix_is_valid(const int32_t mat_q16[9]);

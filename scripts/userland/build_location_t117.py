@@ -400,6 +400,7 @@ def build_dylib(out_dylib: Path = DEFAULT_OUT_DYLIB) -> Dict[str, object]:
         str(SRC_C),
     ]
     subprocess.run(cmd, env=BUILD_ENV, check=True)
+    subprocess.run(["strip", "-x", str(out_dylib)], env=BUILD_ENV, check=True)
     subprocess.run(["codesign", "-f", "-s", "-", str(out_dylib)], env=BUILD_ENV, check=True)
     subprocess.run(["codesign", "-v", str(out_dylib)], env=BUILD_ENV, check=True)
     os.chmod(out_dylib, 0o755)

@@ -1409,6 +1409,7 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -install_name /redwood/lib/libredwood26_location.dylib \
   -I"$USR" -framework CoreFoundation -framework Foundation -lobjc -lm \
   "$USR/inject_location26.c" -o "$BIN_OUT/libredwood26_location.dylib"
+strip -x "$BIN_OUT/libredwood26_location.dylib"
 "$CODESIGN" -f -s - "$BIN_OUT/libredwood26_location.dylib"
 "$CODESIGN" -v "$BIN_OUT/libredwood26_location.dylib"
 file "$BIN_OUT/libredwood26_location.dylib" | grep -q "arm64e (caps: PAC00)"

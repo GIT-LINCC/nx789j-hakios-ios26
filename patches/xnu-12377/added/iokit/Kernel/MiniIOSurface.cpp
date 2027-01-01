@@ -133,6 +133,10 @@ static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 0);
 /* Boot-arg surf_keep_b3a8=1 (v58-w6 compiled-in default 1, overridable via surf_keep_b3a8=0):
  * preserve 2-plane 'b3a8' (RGB10A8_2P_XR10) for Metal/RenderBox icons. */
 static TUNABLE(uint32_t, gSurfaceKeepB3a8, "surf_keep_b3a8", 1);
+/* Boot-arg surf_keep_w30r=1 (Wave-97 compiled-in default 1, overridable via surf_keep_w30r=0):
+ * preserve 'w30r'/'w30R' (BGR10_XR / BGR10_XR_sRGB) for non-backboardd-fullscreen Metal surfaces
+ * (ClockKitUI Watch faces, P3 CAMetalLayer drawables) backed by NativeMetal bit-exact XR10 shadow. */
+static TUNABLE(uint32_t, gSurfaceKeepW30r, "surf_keep_w30r", 1);
 /* Boot-arg surf_keep_l10r=1 (w58f compiled-in default 1, overridable via surf_keep_l10r=0):
  * preserve single-plane 'l10r' (kCVPixelFormatType_ARGB2101010LEPacked / MTLPixelFormatBGR10A2Unorm)
  * for non-backboardd-fullscreen Metal clients (e.g. HDR/ST.2084 CAMetalLayer drawables in AAA games)
@@ -740,6 +744,7 @@ defaultBytesPerElement(uint32_t format)
 	case FOURCC('L', '0', '0', 'h'):
 		return 2;
 	case FOURCC('R', 'G', 'h', 'A'):
+	case FOURCC('w', '4', '0', 'a'):
 		return 8;
 	case FOURCC('R', 'G', 'f', 'A'):
 		return 16;
@@ -881,7 +886,20 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 *   flattening full-screen backboardd swap surfaces so DPU scanout stays plain BGRA.
 	 */
 	if (format == 'w30r' || format == 'w30R') {
-		format = 'BGRA';
+		bool keep = false;
+		if (gSurfaceKeepW30r != 0) {
+			char procname[32] = "?";
+			proc_selfname(procname, sizeof(procname));
+			/* Preserve 32-bit 'w30r' (BGR10_XR / BGR10_XR_sRGB) for non-backboardd-fullscreen
+			 * Metal surfaces (Watch faces / ClockKitUI / P3 apps) while keeping full-screen
+			 * backboardd swap surfaces flattened to plain BGRA for 8-bit DPU scanout. */
+			if (!(strcmp(procname, "backboardd") == 0 && width >= 1000 && height >= 1000)) {
+				keep = true;
+			}
+		}
+		if (!keep) {
+			format = 'BGRA';
+		}
 	} else if (format == 'l10r') {
 		bool keep = false;
 		if (gSurfaceKeepL10r != 0) {

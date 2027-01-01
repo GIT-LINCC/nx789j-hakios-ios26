@@ -155,6 +155,48 @@ rw_f32_bits_to_milli(uint32_t bits, int64_t *out_milli)
 }
 
 /*
+ * Convert IEEE-754 binary32 bit pattern into rounded Q16.16 fixed-point (65536 = 1.0).
+ * Rejects NaN, +/-Inf, and values whose |value| >= 32768.0 (pure integer, FP_ARITH=0).
+ */
+bool
+rw_f32_bits_to_q16(uint32_t bits, int32_t *out_q16)
+{
+	uint32_t sign = (bits >> 31) & 1u;
+	uint32_t exp = (bits >> 23) & 0xFFu;
+	uint32_t frac = bits & 0x7FFFFFu;
+	uint64_t num, mag;
+	int e;
+
+	if (out_q16 == NULL || exp == 0xFFu) {
+		return false;
+	}
+	if (exp == 0u) {
+		*out_q16 = 0;
+		return true;
+	}
+	num = (uint64_t)((1u << 23) | frac);
+	e = (int)exp - 134; /* exp - 127 - 23 + 16 */
+	if (e >= 0) {
+		if (e > 7) {
+			return false;
+		}
+		mag = num << (unsigned)e;
+	} else {
+		unsigned sh = (unsigned)(-e);
+		if (sh >= 64u) {
+			mag = 0ULL;
+		} else {
+			mag = (num >> sh) + ((num >> (sh - 1u)) & 1ULL);
+		}
+	}
+	if (mag > 0x7FFFFFFFULL) {
+		return false;
+	}
+	*out_q16 = sign ? -(int32_t)mag : (int32_t)mag;
+	return true;
+}
+
+/*
  * Encode positive milli-units (milli_pos / 1000.0) into IEEE-754 binary32 bit pattern.
  * Used for SscEnableConfigRequest.sample_rate (e.g. 20000 -> 20.0f = 0x41a00000).
  */
@@ -1250,6 +1292,288 @@ rw_ssc_pb_decode_std_sensor_event(const uint8_t *payload, size_t len, struct rw_
 	return out->count > 0u || out->has_accuracy;
 }
 
+static bool
+pb_decode_cal_float_vec(const uint8_t *sl, size_t sl_len, bool is_q16,
+    int32_t *dst, uint32_t max_n, uint32_t *cnt, bool *all_ok)
+{
+	if ((sl_len & 3u) != 0u) {
+		return false;
+	}
+	for (size_t off = 0u; off < sl_len; off += 4u) {
+		uint32_t bits = rd_le32(sl + off);
+		if (*cnt < max_n) {
+			if (is_q16) {
+				int32_t qv = 0;
+				if (!rw_f32_bits_to_q16(bits, &qv)) {
+					*all_ok = false;
+				}
+				dst[*cnt] = qv;
+			} else {
+				int64_t mv = 0;
+				if (!rw_f32_bits_to_milli(bits, &mv) || mv < -2000000000LL || mv > 2000000000LL) {
+					*all_ok = false;
+				} else {
+					dst[*cnt] = (int32_t)mv;
+				}
+			}
+		}
+		(*cnt)++;
+	}
+	return true;
+}
+
+/*
+ * Decode QSH SNS_CAL_MSGID_SNS_CAL_EVENT (msg_id=1022, qualcomm/sensinghub sns_cal.proto):
+ *   field 1: repeated float bias (uT for mag_cal, rad/s for gyro_cal)
+ *   field 2: repeated float scale_factor (3 floats)
+ *   field 3: repeated float comp_matrix (9 floats, row-major 3x3)
+ *   field 4: required sns_std_sensor_sample_status status (varint 0..3)
+ *   field 5: optional fixed32 cal_id
+ * Supports both packed (wire type 2) and unpacked (wire type 5) repeated floats.
+ */
+bool
+rw_ssc_pb_decode_cal_event(const uint8_t *payload, size_t len, struct rw_ssc_cal_event *out)
+{
+	const uint8_t *p, *end;
+	uint32_t bias_n = 0u, scale_n = 0u, comp_n = 0u;
+	bool bias_ok = true, scale_ok = true, comp_ok = true;
+
+	if (payload == NULL || out == NULL || len == 0u) {
+		return false;
+	}
+	p = payload;
+	end = payload + len;
+	memset(out, 0, sizeof(*out));
+	while (p < end) {
+		uint64_t tag = 0ULL;
+		uint32_t field, wt;
+
+		if (!pb_read_varint(&p, end, &tag)) {
+			return false;
+		}
+		field = (uint32_t)(tag >> 3);
+		wt = (uint32_t)(tag & 7u);
+		if (field == 1u && wt == PB_WT_BYTES) {
+			const uint8_t *sl = NULL;
+			size_t sl_len = 0u;
+			if (!pb_read_slice(&p, end, &sl, &sl_len) ||
+			    !pb_decode_cal_float_vec(sl, sl_len, false, out->bias_milli, 3u, &bias_n, &bias_ok)) {
+				return false;
+			}
+		} else if (field == 1u && wt == PB_WT_FIXED32) {
+			uint8_t tmp[4];
+			uint32_t bits = 0u;
+			if (!pb_read_fixed32(&p, end, &bits)) {
+				return false;
+			}
+			wr_le32(tmp, bits);
+			(void)pb_decode_cal_float_vec(tmp, 4u, false, out->bias_milli, 3u, &bias_n, &bias_ok);
+		} else if (field == 2u && wt == PB_WT_BYTES) {
+			const uint8_t *sl = NULL;
+			size_t sl_len = 0u;
+			if (!pb_read_slice(&p, end, &sl, &sl_len) ||
+			    !pb_decode_cal_float_vec(sl, sl_len, true, out->scale_q16, 3u, &scale_n, &scale_ok)) {
+				return false;
+			}
+		} else if (field == 2u && wt == PB_WT_FIXED32) {
+			uint8_t tmp[4];
+			uint32_t bits = 0u;
+			if (!pb_read_fixed32(&p, end, &bits)) {
+				return false;
+			}
+			wr_le32(tmp, bits);
+			(void)pb_decode_cal_float_vec(tmp, 4u, true, out->scale_q16, 3u, &scale_n, &scale_ok);
+		} else if (field == 3u && wt == PB_WT_BYTES) {
+			const uint8_t *sl = NULL;
+			size_t sl_len = 0u;
+			if (!pb_read_slice(&p, end, &sl, &sl_len) ||
+			    !pb_decode_cal_float_vec(sl, sl_len, true, out->comp_q16, 9u, &comp_n, &comp_ok)) {
+				return false;
+			}
+		} else if (field == 3u && wt == PB_WT_FIXED32) {
+			uint8_t tmp[4];
+			uint32_t bits = 0u;
+			if (!pb_read_fixed32(&p, end, &bits)) {
+				return false;
+			}
+			wr_le32(tmp, bits);
+			(void)pb_decode_cal_float_vec(tmp, 4u, true, out->comp_q16, 9u, &comp_n, &comp_ok);
+		} else if (field == 4u && wt == PB_WT_VARINT) {
+			uint64_t v = 0ULL;
+			if (!pb_read_varint(&p, end, &v)) {
+				return false;
+			}
+			out->status = (v > 3ULL) ? 3 : (int32_t)v;
+			out->has_status = true;
+		} else if (field == 5u && wt == PB_WT_FIXED32) {
+			uint32_t v = 0u;
+			if (!pb_read_fixed32(&p, end, &v)) {
+				return false;
+			}
+			out->cal_id = v;
+			out->has_cal_id = true;
+		} else if (field == 5u && wt == PB_WT_VARINT) {
+			uint64_t v = 0ULL;
+			if (!pb_read_varint(&p, end, &v)) {
+				return false;
+			}
+			out->cal_id = (uint32_t)v;
+			out->has_cal_id = true;
+		} else {
+			if (!pb_skip_field(&p, end, wt)) {
+				return false;
+			}
+		}
+	}
+	out->has_bias = (bias_n >= 3u && bias_ok);
+	out->has_scale = (scale_n >= 3u && scale_ok);
+	out->has_comp_matrix = (comp_n >= 9u && comp_ok);
+	return out->has_status || out->has_bias || out->has_scale || out->has_comp_matrix;
+}
+
+void
+rw_qsh_cal_init(struct rw_qsh_cal_state *st)
+{
+	if (st != NULL) {
+		memset(st, 0, sizeof(*st));
+	}
+}
+
+bool
+rw_qsh_cal_ingest(struct rw_qsh_cal_state *st, const struct rw_ssc_cal_event *ev, int32_t max_bias_milli)
+{
+	bool bias_nonzero = false;
+	bool scale_ok = false;
+	bool comp_ok = false;
+
+	if (st == NULL || ev == NULL || max_bias_milli <= 0) {
+		return false;
+	}
+	st->events++;
+	if (ev->has_cal_id) {
+		st->cal_id = ev->cal_id;
+	}
+	if (ev->has_bias) {
+		for (unsigned i = 0u; i < 3u; i++) {
+			int64_t ab = (ev->bias_milli[i] < 0) ? -(int64_t)ev->bias_milli[i] : (int64_t)ev->bias_milli[i];
+			if (ab > (int64_t)max_bias_milli) {
+				return false;
+			}
+			if (ab >= 1LL) {
+				bias_nonzero = true;
+			}
+		}
+	}
+	if (ev->has_scale) {
+		scale_ok = true;
+		for (unsigned i = 0u; i < 3u; i++) {
+			if (ev->scale_q16[i] < 16384 || ev->scale_q16[i] > 262144) {
+				scale_ok = false;
+				break;
+			}
+		}
+	}
+	if (ev->has_comp_matrix) {
+		int64_t diag_abs = 0;
+		comp_ok = true;
+		for (unsigned i = 0u; i < 9u; i++) {
+			int64_t ae = (ev->comp_q16[i] < 0) ? -(int64_t)ev->comp_q16[i] : (int64_t)ev->comp_q16[i];
+			if (ae > 262144LL) {
+				comp_ok = false;
+				break;
+			}
+		}
+		if (comp_ok) {
+			for (unsigned d = 0u; d < 3u; d++) {
+				int64_t v = ev->comp_q16[d * 4u];
+				diag_abs += (v < 0) ? -v : v;
+			}
+			if (diag_abs < 32768LL) {
+				comp_ok = false;
+			}
+		}
+	}
+
+	int32_t st_lv = ev->has_status ? ev->status : 0;
+	if (st_lv < 0) {
+		st_lv = 0;
+	}
+	if (st_lv > 3) {
+		st_lv = 3;
+	}
+	/* Ignore empty UNRELIABLE(0) initial heartbeat that carries zero bias and no matrix/scale */
+	if (st_lv == 0 && !bias_nonzero && !scale_ok && !comp_ok) {
+		return false;
+	}
+	if (ev->has_bias) {
+		for (unsigned i = 0u; i < 3u; i++) {
+			st->bias_milli[i] = ev->bias_milli[i];
+		}
+	}
+	st->has_scale = scale_ok;
+	if (scale_ok) {
+		for (unsigned i = 0u; i < 3u; i++) {
+			st->scale_q16[i] = ev->scale_q16[i];
+		}
+	}
+	st->has_comp_matrix = comp_ok;
+	if (comp_ok) {
+		for (unsigned i = 0u; i < 9u; i++) {
+			st->comp_q16[i] = ev->comp_q16[i];
+		}
+	}
+	st->status = st_lv;
+	st->valid = true;
+	return true;
+}
+
+static inline int64_t
+rw_q16_div_round(int64_t prod)
+{
+	return (prod >= 0) ? ((prod + 32768LL) / 65536LL) : ((prod - 32768LL) / 65536LL);
+}
+
+/*
+ * Apply Qualcomm QSH calibration equation (sns_cal.proto):
+ *   Sc = CM * ((S .* SF) - B)
+ * Pure 64-bit integer arithmetic (FP_ARITH=0).
+ */
+bool
+rw_qsh_cal_apply_3d(const struct rw_qsh_cal_state *st, int32_t rx, int32_t ry, int32_t rz,
+    int32_t clamp_lim, int32_t *ox, int32_t *oy, int32_t *oz)
+{
+	int64_t s[3] = { (int64_t)rx, (int64_t)ry, (int64_t)rz };
+	int64_t t[3];
+	int64_t o[3];
+
+	if (st == NULL || !st->valid || clamp_lim <= 0) {
+		if (ox != NULL) *ox = rx;
+		if (oy != NULL) *oy = ry;
+		if (oz != NULL) *oz = rz;
+		return false;
+	}
+	for (unsigned i = 0u; i < 3u; i++) {
+		int64_t v = st->has_scale ? rw_q16_div_round(s[i] * (int64_t)st->scale_q16[i]) : s[i];
+		t[i] = v - (int64_t)st->bias_milli[i];
+	}
+	if (st->has_comp_matrix) {
+		for (unsigned r = 0u; r < 3u; r++) {
+			int64_t acc = (int64_t)st->comp_q16[r * 3u + 0u] * t[0] +
+			              (int64_t)st->comp_q16[r * 3u + 1u] * t[1] +
+			              (int64_t)st->comp_q16[r * 3u + 2u] * t[2];
+			o[r] = rw_q16_div_round(acc);
+		}
+	} else {
+		o[0] = t[0];
+		o[1] = t[1];
+		o[2] = t[2];
+	}
+	if (ox != NULL) *ox = (o[0] < -(int64_t)clamp_lim) ? -clamp_lim : ((o[0] > (int64_t)clamp_lim) ? clamp_lim : (int32_t)o[0]);
+	if (oy != NULL) *oy = (o[1] < -(int64_t)clamp_lim) ? -clamp_lim : ((o[1] > (int64_t)clamp_lim) ? clamp_lim : (int32_t)o[1]);
+	if (oz != NULL) *oz = (o[2] < -(int64_t)clamp_lim) ? -clamp_lim : ((o[2] > (int64_t)clamp_lim) ? clamp_lim : (int32_t)o[2]);
+	return true;
+}
+
 bool
 rw_ssc_pb_decode_prox_event(const uint8_t *payload, size_t len, struct rw_ssc_prox_event *out)
 {
@@ -2310,6 +2634,7 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 
 	if (!cal->initialized) {
 		for (unsigned i = 0u; i < 3u; i++) {
+			cal->last_raw_mut[i] = raw[i];
 			cal->ema_mut[i] = raw[i];
 			cal->min_mut[i] = raw[i];
 			cal->max_mut[i] = raw[i];
@@ -2319,6 +2644,7 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 		cal->initialized = true;
 		cal->has_clean = true;
 		cal->accepted_samples = 1u;
+		cal->moving_samples = 0u;
 		if (out_x != NULL) *out_x = raw[0];
 		if (out_y != NULL) *out_y = raw[1];
 		if (out_z != NULL) *out_z = raw[2];
@@ -2389,6 +2715,7 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 			cal->env_resets++;
 			rw_mag_cal_reset(cal);
 			for (unsigned i = 0u; i < 3u; i++) {
+				cal->last_raw_mut[i] = raw[i];
 				cal->ema_mut[i] = raw[i];
 				cal->min_mut[i] = raw[i];
 				cal->max_mut[i] = raw[i];
@@ -2397,6 +2724,7 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 			cal->initialized = true;
 			cal->has_clean = true;
 			cal->accepted_samples = 1u;
+			cal->moving_samples = 0u;
 			if (out_x != NULL) *out_x = raw[0];
 			if (out_y != NULL) *out_y = raw[1];
 			if (out_z != NULL) *out_z = raw[2];
@@ -2418,38 +2746,54 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 
 	cal->jump_streak = 0u;
 	cal->accepted_samples++;
+	int64_t step_l1 = rw_mag_abs64((int64_t)raw[0] - (int64_t)cal->last_raw_mut[0]) +
+	                  rw_mag_abs64((int64_t)raw[1] - (int64_t)cal->last_raw_mut[1]) +
+	                  rw_mag_abs64((int64_t)raw[2] - (int64_t)cal->last_raw_mut[2]);
+	bool is_moving = (step_l1 >= 3000LL); /* >= 3.0 uT L1 change -> genuine rotation, not desk noise */
+	bool bounds_changed = false;
 	for (unsigned i = 0u; i < 3u; i++) {
+		cal->last_raw_mut[i] = raw[i];
 		if (on_cal_shell) {
 			cal->ema_mut[i] = raw[i];
 		} else {
 			cal->ema_mut[i] += (int32_t)(((int64_t)raw[i] - (int64_t)cal->ema_mut[i]) / 2LL);
 		}
-		if (raw[i] < cal->min_mut[i]) {
-			cal->min_mut[i] = raw[i];
-		}
-		if (raw[i] > cal->max_mut[i]) {
-			cal->max_mut[i] = raw[i];
+		if (cal->level < 2u || is_moving) {
+			if (raw[i] < cal->min_mut[i]) {
+				cal->min_mut[i] = raw[i];
+				bounds_changed = true;
+			}
+			if (raw[i] > cal->max_mut[i]) {
+				cal->max_mut[i] = raw[i];
+				bounds_changed = true;
+			}
 		}
 	}
 
-	/* Self-healing gentle inward relaxation prevents permanent box widening from minor disturbances */
-	if ((cal->accepted_samples % RW_MAG_CAL_DECAY_STRIDE) == 0u) {
-		for (unsigned i = 0u; i < 3u; i++) {
-			int64_t span = (int64_t)cal->max_mut[i] - (int64_t)cal->min_mut[i];
-			if (span > (int64_t)RW_MAG_CAL_MIN_SPAN_MUT) {
-				int64_t shrink = span / 128LL;
-				int64_t max_sh = (span - (int64_t)RW_MAG_CAL_MIN_SPAN_MUT) / 2LL;
-				if (shrink < 50LL) {
-					shrink = 50LL;
+	/* Wave-97 anti-stationary-drift guard: NEVER shrink [min, max] while phone sits motionless
+	 * on a desk (previously dragged mid=(min+max)/2 toward raw by 250 m-uT every 2.1 s!).
+	 * Only relax over-widened (>120 uT, above 2x Earth field) disturbance envelopes while genuinely rotating. */
+	if (is_moving) {
+		cal->moving_samples++;
+		if ((cal->moving_samples % RW_MAG_CAL_DECAY_STRIDE) == 0u) {
+			for (unsigned i = 0u; i < 3u; i++) {
+				int64_t span = (int64_t)cal->max_mut[i] - (int64_t)cal->min_mut[i];
+				if (span > 120000LL) {
+					int64_t shrink = span / 128LL;
+					int64_t max_sh = (span - 120000LL) / 2LL;
+					if (shrink < 50LL) {
+						shrink = 50LL;
+					}
+					if (shrink > 250LL) {
+						shrink = 250LL;
+					}
+					if (shrink > max_sh) {
+						shrink = max_sh;
+					}
+					cal->min_mut[i] += (int32_t)shrink;
+					cal->max_mut[i] -= (int32_t)shrink;
+					bounds_changed = true;
 				}
-				if (shrink > 250LL) {
-					shrink = 250LL;
-				}
-				if (shrink > max_sh) {
-					shrink = max_sh;
-				}
-				cal->min_mut[i] += (int32_t)shrink;
-				cal->max_mut[i] -= (int32_t)shrink;
 			}
 		}
 	}
@@ -2507,38 +2851,40 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 
 	if (can_lock) {
 		bool first_lock = (cal->level < 2u);
-		int64_t mean_span = span_sum / (int64_t)valid_axes;
-		for (unsigned i = 0u; i < 3u; i++) {
-			if (axis_ok[i]) {
-				int32_t tb = clamp_i32(mid[i], -RW_MAG_CAL_MAX_MUT, RW_MAG_CAL_MAX_MUT);
-				if (first_lock) {
-					cal->bias_mut[i] = tb;
-				} else {
-					cal->bias_mut[i] += (int32_t)(((int64_t)tb - (int64_t)cal->bias_mut[i]) / 4LL);
-				}
-				int64_t ts = (mean_span * (int64_t)RW_MAG_CAL_SCALE_ONE + span[i] / 2LL) / span[i];
-				int32_t ts32 = clamp_i32(ts, RW_MAG_CAL_SCALE_MIN, RW_MAG_CAL_SCALE_MAX);
-				if (first_lock) {
-					cal->scale_q12[i] = ts32;
-				} else {
-					cal->scale_q12[i] += (int32_t)(((int64_t)ts32 - (int64_t)cal->scale_q12[i]) / 8LL);
-				}
-			} else {
-				/* Unrotated axis with large static chassis hard-iron (e.g. NX789J +169 uT Z) */
-				if (mid[i] > (int64_t)RW_MAG_CAL_Z_STATIC_BIAS_MUT ||
-				    mid[i] < -(int64_t)RW_MAG_CAL_Z_STATIC_BIAS_MUT) {
+		if (first_lock || bounds_changed || is_moving) {
+			int64_t mean_span = span_sum / (int64_t)valid_axes;
+			for (unsigned i = 0u; i < 3u; i++) {
+				if (axis_ok[i]) {
 					int32_t tb = clamp_i32(mid[i], -RW_MAG_CAL_MAX_MUT, RW_MAG_CAL_MAX_MUT);
 					if (first_lock) {
 						cal->bias_mut[i] = tb;
 					} else {
 						cal->bias_mut[i] += (int32_t)(((int64_t)tb - (int64_t)cal->bias_mut[i]) / 4LL);
 					}
+					int64_t ts = (mean_span * (int64_t)RW_MAG_CAL_SCALE_ONE + span[i] / 2LL) / span[i];
+					int32_t ts32 = clamp_i32(ts, RW_MAG_CAL_SCALE_MIN, RW_MAG_CAL_SCALE_MAX);
+					if (first_lock) {
+						cal->scale_q12[i] = ts32;
+					} else {
+						cal->scale_q12[i] += (int32_t)(((int64_t)ts32 - (int64_t)cal->scale_q12[i]) / 8LL);
+					}
+				} else {
+					/* Unrotated axis with large static chassis hard-iron (e.g. NX789J +169 uT Z) */
+					if (mid[i] > (int64_t)RW_MAG_CAL_Z_STATIC_BIAS_MUT ||
+					    mid[i] < -(int64_t)RW_MAG_CAL_Z_STATIC_BIAS_MUT) {
+						int32_t tb = clamp_i32(mid[i], -RW_MAG_CAL_MAX_MUT, RW_MAG_CAL_MAX_MUT);
+						if (first_lock) {
+							cal->bias_mut[i] = tb;
+						} else {
+							cal->bias_mut[i] += (int32_t)(((int64_t)tb - (int64_t)cal->bias_mut[i]) / 4LL);
+						}
+					}
+					cal->scale_q12[i] = RW_MAG_CAL_SCALE_ONE;
 				}
-				cal->scale_q12[i] = RW_MAG_CAL_SCALE_ONE;
 			}
+			cal->radius_mut = clamp_i32(mean_span / 2LL, 10000, RW_MAG_CAL_MAX_MUT);
+			cal->level = (valid_axes >= 3 && full_planes >= 2u) ? 3u : 2u;
 		}
-		cal->radius_mut = clamp_i32(mean_span / 2LL, 10000, RW_MAG_CAL_MAX_MUT);
-		cal->level = (valid_axes >= 3 && full_planes >= 2u) ? 3u : 2u;
 		if (cal->blend_q8 < RW_MAG_CAL_BLEND_ONE) {
 			uint16_t nb = (uint16_t)(cal->blend_q8 + RW_MAG_CAL_BLEND_STEP);
 			cal->blend_q8 = (nb > RW_MAG_CAL_BLEND_ONE) ? (uint16_t)RW_MAG_CAL_BLEND_ONE : nb;
@@ -6519,6 +6865,12 @@ static struct {
 
 	struct rw_sensor_slot   slots[RW_SENSOR_COUNT];
 
+	/* Wave-97: On-demand Qualcomm QSH ADSP calibration virtual sensors ("mag_cal", "gyro_cal") */
+	struct rw_sensor_slot   mag_cal_slot;
+	struct rw_sensor_slot   gyro_cal_slot;
+	struct rw_qsh_cal_state qsh_mag_cal;
+	struct rw_qsh_cal_state qsh_gyro_cal;
+
 	/* Latest decoded telemetry */
 	bool                    accel_valid;
 	int32_t                 accel_raw_mps2_milli[3];
@@ -6740,6 +7092,22 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			if (sev.suid_count > 0u) {
 				g_sns.registry_found = true;
 			}
+		} else if (strcmp(sev.data_type, "mag_cal") == 0) {
+			if (sev.suid_count > 0u) {
+				g_sns.mag_cal_slot.suid_count = sev.suid_count;
+				if (!g_sns.mag_cal_slot.discovered) {
+					g_sns.mag_cal_slot.suid = sev.suids[0];
+					g_sns.mag_cal_slot.discovered = true;
+				}
+			}
+		} else if (strcmp(sev.data_type, "gyro_cal") == 0) {
+			if (sev.suid_count > 0u) {
+				g_sns.gyro_cal_slot.suid_count = sev.suid_count;
+				if (!g_sns.gyro_cal_slot.discovered) {
+					g_sns.gyro_cal_slot.suid = sev.suids[0];
+					g_sns.gyro_cal_slot.discovered = true;
+				}
+			}
 		} else {
 			int idx = sensors_find_slot_by_type(sev.data_type);
 			if (idx >= 0 && sev.suid_count > 0u) {
@@ -6843,6 +7211,32 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 		int idx = sensors_find_slot_by_suid_locked(suid);
 		if (idx >= 0) {
 			g_sns.slots[idx].cfg_events++;
+		}
+		lck_mtx_unlock(&sensors_lock);
+		return;
+	}
+
+	/* 3b. QSH calibration event (msg_id == 1022 on "mag_cal" / "gyro_cal" SUID) */
+	if (msg_id == RW_SSC_MSG_CAL_EVENT && payload != NULL && payload_len != 0u) {
+		struct rw_ssc_cal_event cev;
+
+		if (!rw_ssc_pb_decode_cal_event(payload, payload_len, &cev)) {
+			lck_mtx_lock(&sensors_lock);
+			g_sns.rx_bad++;
+			lck_mtx_unlock(&sensors_lock);
+			return;
+		}
+		lck_mtx_lock(&sensors_lock);
+		if (g_sns.mag_cal_slot.discovered &&
+		    suid.low == g_sns.mag_cal_slot.suid.low &&
+		    suid.high == g_sns.mag_cal_slot.suid.high) {
+			g_sns.mag_cal_slot.samples++;
+			(void)rw_qsh_cal_ingest(&g_sns.qsh_mag_cal, &cev, 1000000);
+		} else if (g_sns.gyro_cal_slot.discovered &&
+		    suid.low == g_sns.gyro_cal_slot.suid.low &&
+		    suid.high == g_sns.gyro_cal_slot.suid.high) {
+			g_sns.gyro_cal_slot.samples++;
+			(void)rw_qsh_cal_ingest(&g_sns.qsh_gyro_cal, &cev, 5000);
 		}
 		lck_mtx_unlock(&sensors_lock);
 		return;
@@ -6952,17 +7346,34 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			int32_t my = clamp_i32(ev.val_milli[1], -5000000, 5000000);
 			int32_t mz = clamp_i32(ev.val_milli[2], -5000000, 5000000);
 			int32_t cx = mx, cy = my, cz = mz, cal_acc = 0;
+			int32_t ring_acc;
 			uint64_t ts_abs = rw_qtimer_sync_map_cont(&g_sns.qtsync, timestamp,
 			    now_cont, now_abs, &g_sns.mag_last_ts);
 
-			g_sns.mag_mut[0] = mx;
-			g_sns.mag_mut[1] = my;
-			g_sns.mag_mut[2] = mz;
 			g_sns.mag_acc = ev.has_accuracy ? ev.accuracy : 0;
 			g_sns.mag_valid = true;
-			(void)rw_mag_cal_update(&g_sns.mag_cal, mx, my, mz, &cx, &cy, &cz, &cal_acc);
-			int32_t ring_acc = (g_sns.mag_cal.level >= 2u && cal_acc > g_sns.mag_acc) ?
-			    cal_acc : g_sns.mag_acc;
+			if (g_sns.qsh_mag_cal.valid) {
+				/* Prefer Qualcomm ADSP 3D sphere-fit + persist-backed mag_cal (Sc = CM*((S.*SF)-B)) */
+				(void)rw_qsh_cal_apply_3d(&g_sns.qsh_mag_cal, mx, my, mz, 5000000, &cx, &cy, &cz);
+				int64_t cux = (int64_t)cx / 1000LL;
+				int64_t cuy = (int64_t)cy / 1000LL;
+				int64_t cuz = (int64_t)cz / 1000LL;
+				int64_t cn2 = cux * cux + cuy * cuy + cuz * cuz;
+				ring_acc = g_sns.qsh_mag_cal.status;
+				if (ring_acc == 0 && cn2 >= 225LL && cn2 <= 7225LL) {
+					ring_acc = 1; /* persisted ADSP bias inside Earth envelope 15..85 uT */
+				}
+				g_sns.mag_mut[0] = cx;
+				g_sns.mag_mut[1] = cy;
+				g_sns.mag_mut[2] = cz;
+			} else {
+				g_sns.mag_mut[0] = mx;
+				g_sns.mag_mut[1] = my;
+				g_sns.mag_mut[2] = mz;
+				(void)rw_mag_cal_update(&g_sns.mag_cal, mx, my, mz, &cx, &cy, &cz, &cal_acc);
+				ring_acc = (g_sns.mag_cal.level >= 2u && cal_acc > g_sns.mag_acc) ?
+				    cal_acc : g_sns.mag_acc;
+			}
 			{
 				struct rw_mag_sample *ms =
 				    &g_sns.mag_ring[g_sns.mag_seq & (RW_MAG_RING_SIZE - 1u)];
@@ -6986,6 +7397,9 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			uint64_t ts_abs = rw_qtimer_sync_map_cont(&g_sns.qtsync, timestamp,
 			    now_cont, now_abs, &g_sns.gyro_last_ts);
 
+			if (g_sns.qsh_gyro_cal.valid) {
+				(void)rw_qsh_cal_apply_3d(&g_sns.qsh_gyro_cal, rx, ry, rz, 35000, &rx, &ry, &rz);
+			}
 			rw_ssc_apply_mount_matrix_mrad(g_sns.slots[RW_SENSOR_GYRO].attr.mount_q16,
 			    rx, ry, rz, &gx, &gy, &gz);
 			g_sns.gyro_mrad[0] = gx;
@@ -7407,6 +7821,28 @@ sensors_run_stage1(bool reg_updates, bool force_log)
 		}
 	}
 
+	/* 2b. Discover QSH calibration virtual sensors ("mag_cal", "gyro_cal") for on-demand use */
+	{
+		static const char *const kCalTypes[2] = { "mag_cal", "gyro_cal" };
+		for (unsigned c = 0u; c < 2u && !g_sns.stopping; c++) {
+			for (unsigned pass = 0u; pass < 2u && !g_sns.stopping; pass++) {
+				bool def_only = (pass == 0u);
+				lck_mtx_lock(&sensors_lock);
+				bool already = (c == 0u) ? g_sns.mag_cal_slot.discovered : g_sns.gyro_cal_slot.discovered;
+				seq = g_sns.suid_reply_seq;
+				lck_mtx_unlock(&sensors_lock);
+				if (already) {
+					break;
+				}
+				len = rw_ssc_pb_encode_suid_req(kCalTypes[c],
+				    (!def_only && reg_updates), def_only, pb, sizeof(pb));
+				if (sensors_send_pb(pb, len)) {
+					sensors_wait_seq_change(&g_sns.suid_reply_seq, seq, SENSOR_PROBE_WAIT_MS);
+				}
+			}
+		}
+	}
+
 	/* 3. Read-only GET_ATTRIBUTES (msg_id=1) for every newly discovered sensor */
 	found_total = sensors_fetch_missing_attrs();
 	lck_mtx_lock(&sensors_lock);
@@ -7600,6 +8036,32 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 	lck_mtx_unlock(&sensors_lock);
 	if (reason != NULL && (strcmp(reason, "shutdown") == 0 || strcmp(reason, "stale-watchdog") == 0)) {
 		sensors_say("sensors: unsubscribed %s (%s)\n", kSensorTypes[kind], reason);
+	}
+}
+
+static void
+sensors_cal_set_sub(struct rw_sensor_slot *slot, bool want)
+{
+	uint8_t pb[RW_SSC_MAX_REQ_PB];
+	struct rw_ssc_suid uid;
+	bool disc, cur;
+	int len;
+
+	lck_mtx_lock(&sensors_lock);
+	disc = slot->discovered;
+	cur = slot->subscribed;
+	uid = slot->suid;
+	lck_mtx_unlock(&sensors_lock);
+
+	if (!disc || cur == want) {
+		return;
+	}
+	len = want ? rw_ssc_pb_encode_enable_onchange(uid, pb, sizeof(pb))
+	           : rw_ssc_pb_encode_disable(uid, pb, sizeof(pb));
+	if (len > 0 && sensors_send_pb(pb, len)) {
+		lck_mtx_lock(&sensors_lock);
+		slot->subscribed = want;
+		lck_mtx_unlock(&sensors_lock);
 	}
 }
 
@@ -8901,6 +9363,12 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			sensors_unsubscribe_slot(RW_SENSOR_GYRO,
 			    dark ? "panel-off" : (gyro_stale ? "stale-watchdog" : "idle"));
 		}
+		if ((want & RW_SENSOR_EN_MAG) == 0u) {
+			sensors_cal_set_sub(&g_sns.mag_cal_slot, false);
+		}
+		if (!want_gyro) {
+			sensors_cal_set_sub(&g_sns.gyro_cal_slot, false);
+		}
 
 		/* Subscribe newly requested sensors (or reconfigure accel/mag/gyro rate & batching) */
 		if ((want & RW_SENSOR_EN_ACCEL) != 0u &&
@@ -8911,12 +9379,18 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		if ((want & RW_SENSOR_EN_ALS) != 0u && (active & RW_SENSOR_EN_ALS) == 0u) {
 			sensors_subscribe_slot(RW_SENSOR_ALS, 0u, want_als_batch_us);
 		}
+		if ((want & RW_SENSOR_EN_MAG) != 0u) {
+			sensors_cal_set_sub(&g_sns.mag_cal_slot, true);
+		}
 		if ((want & RW_SENSOR_EN_MAG) != 0u &&
 		    ((active & RW_SENSOR_EN_MAG) == 0u || mag_hz != mag_applied_hz)) {
 			sensors_subscribe_slot(RW_SENSOR_MAG, mag_hz ? mag_hz : 10u, 0u);
 		}
 		if ((want & RW_SENSOR_EN_PROX) != 0u && (active & RW_SENSOR_EN_PROX) == 0u) {
 			sensors_subscribe_slot(RW_SENSOR_PROX, 0u, 0u);
+		}
+		if (want_gyro) {
+			sensors_cal_set_sub(&g_sns.gyro_cal_slot, true);
 		}
 		if (want_gyro && (!gyro_sub || gyro_hz != gyro_applied_hz)) {
 			sensors_subscribe_slot(RW_SENSOR_GYRO, gyro_hz, 0u);
@@ -8985,6 +9459,8 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 	}
 
 	/* Clean teardown while QRTR/FastRPC GLINK channels are still up */
+	sensors_cal_set_sub(&g_sns.mag_cal_slot, false);
+	sensors_cal_set_sub(&g_sns.gyro_cal_slot, false);
 	sensors_unsubscribe_slot(RW_SENSOR_ACCEL, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_GYRO, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_ALS, "shutdown");
@@ -9078,6 +9554,15 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		    (unsigned)g_sns.mag_cal.level, g_sns.mag_cal.spike_rejects,
 		    g_sns.mag_cal.env_resets,
 		    g_sns.mag_cal.scale_q12[0], g_sns.mag_cal.scale_q12[1], g_sns.mag_cal.scale_q12[2]);
+	}
+	if (g_sns.mag_cal_slot.discovered || g_sns.gyro_cal_slot.discovered) {
+		pos = buf_append(buf, sizeof(buf), pos, "qcal=(m=%u:%d,b=%d/%d/%d,e=%u,g=%u:%d) ",
+		    g_sns.qsh_mag_cal.valid ? 1u : 0u, g_sns.qsh_mag_cal.status,
+		    g_sns.qsh_mag_cal.bias_milli[0] / 1000,
+		    g_sns.qsh_mag_cal.bias_milli[1] / 1000,
+		    g_sns.qsh_mag_cal.bias_milli[2] / 1000,
+		    g_sns.qsh_mag_cal.events,
+		    g_sns.qsh_gyro_cal.valid ? 1u : 0u, g_sns.qsh_gyro_cal.status);
 	}
 	if (g_sns.gyro_valid || g_sns.gyro_client_refs > 0u) {
 		pos = buf_append(buf, sizeof(buf), pos, "gyro_mrad=(%d,%d,%d,a=%d,refs=%u,seq=%llu) ",
@@ -9286,6 +9771,8 @@ redwood_sensors_service_event(bool arrived, uint32_t node, uint32_t port)
 			g_sns.slots[i].subscribed = false;
 			g_sns.slots[i].attr_tries = 0u;
 		}
+		g_sns.mag_cal_slot.subscribed = false;
+		g_sns.gyro_cal_slot.subscribed = false;
 	}
 	g_sns.ctl_seq++;
 	wakeup(&g_sns);
@@ -9344,6 +9831,10 @@ redwood_sensors_adsp_up(void)
 	rw_als_filter_init(&g_sns.als_filter);
 	rw_qtimer_sync_init(&g_sns.qtsync);
 	rw_mag_cal_init(&g_sns.mag_cal);
+	rw_qsh_cal_init(&g_sns.qsh_mag_cal);
+	rw_qsh_cal_init(&g_sns.qsh_gyro_cal);
+	memset(&g_sns.mag_cal_slot, 0, sizeof(g_sns.mag_cal_slot));
+	memset(&g_sns.gyro_cal_slot, 0, sizeof(g_sns.gyro_cal_slot));
 	g_sns.accel_last_ts = 0ULL;
 	g_sns.gyro_last_ts = 0ULL;
 	g_sns.mag_last_ts = 0ULL;

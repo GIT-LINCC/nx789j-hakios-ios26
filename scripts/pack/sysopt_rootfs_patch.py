@@ -711,6 +711,11 @@ JETSAM_XPCSERVICE_UPDATES: dict[str, dict[str, Any]] = {
         "InactiveHardMemoryLimit": 64,
         "JetsamPriority": 60,
     },
+    # Wave-97: raise XPCService.Override 150/150 -> 256/192 MiB to stop EXC_RESOURCE corpse dumps in Watch Face Gallery
+    "com.apple.NTKFaceSnapshotService": {
+        "ActiveSoftMemoryLimit": 256,
+        "InactiveHardMemoryLimit": 192,
+    },
     # v24 Files.app / FileProvider XPCServices (escape 6/6 MiB XPCService Global hard cap)
     "com.apple.DocumentManagerCore.Downloads": {
         "ActiveSoftMemoryLimit": 32,

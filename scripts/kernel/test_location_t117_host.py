@@ -529,7 +529,102 @@ int main(void) {
     assert(rw_loc_demand_for_enabled(0, 420u) == 0ULL);
     assert(rw_loc_demand_for_enabled(1, 0u) == 0ULL);
 
-    printf("  PASS: all 15 ASan+UBSan compass/WMM/hard-iron/concurrency/ABI/toggle unit test groups PASSED\n");
+    /* 16. Wave-97: QSH-calibrated Earth-envelope readings clear userland double-cal & return repeatably after shakes */
+    {
+        struct rw_compass_state st;
+        struct rw_cl_client_heading out1, out2;
+        rw_compass_init(&st);
+        rw_compass_update_accel_mg(&st, 0, 0, 1000);
+        /* Point at 45 deg (NE): mx = -30*sin(45) = -21213, my = +30*cos(45) = +21213 */
+        for (int k = 0; k < 15; k++) {
+            assert(rw_compass_update_mag_mut(&st, -21213, 21213, -40000, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000400.0 + k, &out1));
+        }
+        assert(!st.bias_valid && !st.minmax_init);
+        assert_near_deg(out1.magneticHeading, 45.0, 0.5, "qsh_pre_shake_45");
+        /* Simulate two asymmetric shakes (never completing 360 deg), then return to exact 45 deg */
+        for (int s = 0; s < 12; s++) {
+            double deg = (s % 2 == 0) ? 160.0 : 210.0;
+            double r = deg * M_PI / 180.0;
+            assert(rw_compass_update_mag_mut(&st, (int32_t)(-30000.0 * sin(r)), (int32_t)(30000.0 * cos(r)), -40000, 2));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000420.0 + s, &out2));
+        }
+        for (int k = 0; k < 25; k++) {
+            assert(rw_compass_update_mag_mut(&st, -21213, 21213, -40000, 2));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000450.0 + k, &out2));
+        }
+        assert(!st.bias_valid);
+        assert_near_deg(out2.magneticHeading, out1.magneticHeading, 0.5, "qsh_post_shake_repeatability");
+    }
+
+    /* 17. Wave-97: Desk resting noise (+-15 mg accel, +-0.8 uT mag) -> 0.0 deg drift, then crisp 45 deg turn */
+    {
+        struct rw_compass_state st;
+        struct rw_cl_client_heading out;
+        rw_compass_init(&st);
+        for (int k = 0; k < 10; k++) {
+            rw_compass_update_accel_mg(&st, 12, 48, 998);
+            assert(rw_compass_update_mag_mut(&st, -21213, 21213, -40000, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000500.0 + k, &out));
+        }
+        double locked_deg = out.magneticHeading;
+        for (int k = 0; k < 100; k++) {
+            int sgn = (k % 3 == 0) ? 1 : ((k % 3 == 1) ? -1 : 0);
+            rw_compass_update_accel_mg(&st, 12 + sgn * 14, 48 - sgn * 12, 998 + sgn * 6);
+            assert(rw_compass_update_mag_mut(&st, -21213 + sgn * 600, 21213 - sgn * 500, -40000 + sgn * 700, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000520.0 + k, &out));
+            assert(rw_angular_diff_deg(out.magneticHeading, locked_deg) < 0.01);
+        }
+        /* Rotate to 90 deg (due East) -> immediately exits stationary lock and tracks cleanly */
+        for (int k = 0; k < 15; k++) {
+            rw_compass_update_accel_mg(&st, 0, 0, 1000);
+            assert(rw_compass_update_mag_mut(&st, -30000, 0, -40000, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000700.0 + k, &out));
+        }
+        assert_near_deg(out.magneticHeading, 90.0, 1.5, "post_still_turn_East");
+    }
+
+    /* 18. Wave-97b: Live-captured NX789J desk ak0991x+fan noise (+-1.5 uT, |Bh|=21 uT) locks to 0.0 deg drift,
+     * then unlocks cleanly on a smooth flat 15 deg table rotation with ZERO accel impulse. */
+    {
+        static const int32_t live_a[8][3] = {
+            {15,19,998},{20,29,1000},{9,31,993},{17,24,999},
+            {12,24,997},{14,30,1000},{14,19,994},{22,19,994}
+        };
+        static const int32_t live_m[8][3] = {
+            {-18200,-9500,-9600},{-18400,-10000,-9900},{-17600,-7700,-11000},{-18400,-9200,-11800},
+            {-18800,-8100,-12400},{-17800,-10600,-10000},{-19100,-10700,-11500},{-20300,-10300,-11600}
+        };
+        struct rw_compass_state st;
+        struct rw_cl_client_heading out;
+        rw_compass_init(&st);
+        double locked_deg = -1.0;
+        for (int k = 0; k < 160; k++) {
+            int j = k & 7;
+            rw_compass_update_accel_mg(&st, live_a[j][0], live_a[j][1], live_a[j][2]);
+            assert(rw_compass_update_mag_mut(&st, live_m[j][0], live_m[j][1], live_m[j][2], 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000800.0 + k * 0.02, &out));
+            if (k == 40) {
+                assert(st.still_locked);
+                locked_deg = out.magneticHeading;
+            } else if (k > 40) {
+                assert(st.still_locked);
+                assert(rw_angular_diff_deg(out.magneticHeading, locked_deg) < 0.01);
+            }
+        }
+        /* Smooth flat 25 deg table rotation (no accel lift): unlocks and tracks accurately */
+        double target_rad = (locked_deg + 25.0) * M_PI / 180.0;
+        int32_t rmx = (int32_t)(-21000.0 * sin(target_rad));
+        int32_t rmy = (int32_t)( 21000.0 * cos(target_rad));
+        for (int k = 0; k < 30; k++) {
+            rw_compass_update_accel_mg(&st, 15, 24, 997);
+            assert(rw_compass_update_mag_mut(&st, rmx, rmy, -11000, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000810.0 + k * 0.02, &out));
+        }
+        assert_near_deg(out.magneticHeading, rw_wrap_deg360(locked_deg + 25.0), 1.5, "flat_table_rotate_unlock");
+    }
+
+    printf("  PASS: all 18 ASan+UBSan compass/WMM/hard-iron/QSH/still-lock/live-noise/ABI unit test groups PASSED\n");
     return 0;
 }
 '''
