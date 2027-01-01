@@ -327,7 +327,7 @@ rw_wmm2025_declination_deg(double lat_deg, double lon_deg)
 #define RW_COMP_EMA_ALPHA               0.25    /* smooth circular vector EMA */
 #define RW_COMP_STILL_ACCEL_G           0.045   /* L1 accel delta threshold for desk-still detection */
 #define RW_COMP_STILL_MAG_UT            6.5     /* L1 mag delta threshold covering ak0991x + fan 60 Hz noise */
-#define RW_COMP_STILL_DEADBAND_DEG      2.00    /* stationary heading hysteresis deadband (0 desk jitter) */
+#define RW_COMP_STILL_DEADBAND_DEG      1.50    /* stationary heading hysteresis deadband (0 desk jitter, tight post-shake lock) */
 #define RW_COMP_STILL_BREAKOUT_DEG      4.50    /* immediate unlock if filtered heading rotates past 4.5 deg */
 
 /* CLDeviceOrientation values matching Apple CoreLocation CLDeviceOrientation */
@@ -420,13 +420,13 @@ rw_compass_update_accel_mg(struct rw_compass_state *st, int32_t ax_mg, int32_t a
 		st->has_accel = true;
 	} else {
 		double da = fabs(ax - st->ax_g) + fabs(ay - st->ay_g) + fabs(az - st->az_g);
-		double alpha = (da < RW_COMP_STILL_ACCEL_G) ? 0.10 : 0.28;
+		double alpha = st->still_locked ? 0.08 : 0.30;
 		st->last_accel_l1_g = da;
 		if (da >= RW_COMP_STILL_ACCEL_G) {
 			st->still_streak = 0u;
 			st->still_locked = false;
 		}
-		/* Adaptive low-pass gravity vector: tight when resting on desk, crisp when tilting */
+		/* Adaptive low-pass gravity vector: crisp convergence until still_locked, tight once locked */
 		st->ax_g = st->ax_g * (1.0 - alpha) + ax * alpha;
 		st->ay_g = st->ay_g * (1.0 - alpha) + ay * alpha;
 		st->az_g = st->az_g * (1.0 - alpha) + az * alpha;
@@ -673,7 +673,8 @@ rw_compass_compute_heading_ex(struct rw_compass_state *st, int32_t heading_orien
 		st->pub_heading = smooth_deg;
 		st->pub_init = true;
 		if (st->still_streak >= 8u &&
-		    rw_angular_diff_deg(raw_deg, smooth_deg) < 0.45) {
+		    st->last_accel_l1_g < 0.030 &&
+		    rw_angular_diff_deg(raw_deg, smooth_deg) < 0.35) {
 			st->still_locked = true;
 		}
 	}

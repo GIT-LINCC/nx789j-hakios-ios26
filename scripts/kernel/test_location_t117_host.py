@@ -624,7 +624,36 @@ int main(void) {
         assert_near_deg(out.magneticHeading, rw_wrap_deg360(locked_deg + 25.0), 1.5, "flat_table_rotate_unlock");
     }
 
-    printf("  PASS: all 18 ASan+UBSan compass/WMM/hard-iron/QSH/still-lock/live-noise/ABI unit test groups PASSED\n");
+    /* 19. Wave-98: Violent 1.8g tilted shake followed by flat desk return -> gravity LPF converges
+     * rapidly before still_locked engages (< 0.5 deg residual heading offset, 0.0 deg desk drift). */
+    {
+        struct rw_compass_state st;
+        struct rw_cl_client_heading out_pre, out_post;
+        rw_compass_init(&st);
+        for (int k = 0; k < 20; k++) {
+            rw_compass_update_accel_mg(&st, 0, 0, 1000);
+            assert(rw_compass_update_mag_mut(&st, -21213, 21213, -40000, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000900.0 + k * 0.02, &out_pre));
+        }
+        assert_near_deg(out_pre.magneticHeading, 45.0, 0.3, "w98_pre_hard_shake");
+        /* Violent 1.8g tilted whip shakes */
+        for (int s = 0; s < 16; s++) {
+            int sgn = (s & 1) ? 1 : -1;
+            rw_compass_update_accel_mg(&st, sgn * 950, -sgn * 800, 1250);
+            assert(rw_compass_update_mag_mut(&st, sgn * 28000, -sgn * 15000, -35000, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000902.0 + s * 0.02, &out_post));
+        }
+        /* Place back flat at exact original 45 deg heading */
+        for (int k = 0; k < 30; k++) {
+            rw_compass_update_accel_mg(&st, 0, 0, 1000);
+            assert(rw_compass_update_mag_mut(&st, -21213, 21213, -40000, 3));
+            assert(rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000905.0 + k * 0.02, &out_post));
+        }
+        assert(st.still_locked);
+        assert_near_deg(out_post.magneticHeading, out_pre.magneticHeading, 0.5, "w98_post_hard_shake_tilt_free");
+    }
+
+    printf("  PASS: all 19 ASan+UBSan compass/WMM/hard-iron/QSH/still-lock/live-noise/hard-shake/ABI unit test groups PASSED\n");
     return 0;
 }
 '''
