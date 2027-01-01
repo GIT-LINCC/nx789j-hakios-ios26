@@ -172,6 +172,12 @@
 - [x] **P3-8k. 第三方应用专项：Triangle 卡第一屏排查**
   - [x] **Triangle 卡第一屏（确认为设计如此）**：真机与源码核实 `com.redwood.triangle` 为内置的 10 帧静态 Metal 启动自检工具（渲染蓝底橙色静止三角形，`LAYER_RC=0`），首屏静止属正常预期而非卡死。
 
+- [ ] **P3-8l. 设置「屏幕使用时间」全链路与底部悬浮搜索栏修复**（`ScreenTime` / `UsageTracking` / `Preferences` / `Spotlight`）
+  - [ ] **设置 → 屏幕使用时间进入卡顿很久**：排查 `ScreenTimeAgent` / `UsageTrackingAgent` / `xpc-sink` 阻塞导致的页面长时间卡死，按需净化恢复链路并确保空闲 0% CPU。
+  - [ ] **负一屏（Today View）屏幕使用时间小组件无法正常显示**：排查 `ScreenTimeWidgetExtension` / `chronod` / `UsageTracking` 数据与渲染链路并恢复正常展示。
+  - [ ] **屏幕使用时间 → 「App 与网站活动」打开即闪退**：采集真机 `.ips` 崩溃日志定位根因并根治闪退。
+  - [ ] **设置底部悬浮搜索栏无法正常搜索（如搜「真北」无结果）**：复查 v29/v30 设置搜索注入与索引链路在 iOS 26 底部悬浮搜索栏的失效原因并彻底修通。
+
 - [ ] **P4-9. 相机影像全链路对齐原厂（置底最后处理）**（`cam3ad` / `hakios_dada_camera.c` / `camera_*`）
   - **目标**：严格遵循 [CAMERA_STOCK_PARITY_RULES.md](cam_eval/CAMERA_STOCK_PARITY_RULES.md)，补齐主摄 OIS 光学防抖闭环、户外逆光/极暗夜景/人像及 M4 OFE+IPE 参数包对齐原厂（5 级同 RAW 对账 `SSIM >= 0.92`, `ΔE00 < 2.5`；需真机连线同步采集原厂安卓同机位 RAW）。
 
