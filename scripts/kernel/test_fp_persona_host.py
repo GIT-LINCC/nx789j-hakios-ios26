@@ -108,6 +108,11 @@ def gate1_static_and_lf() -> str:
         "g_fp_in_add_image_register",
         "rw_fp_vm_image_wants_probe",
         "rw_fp_mi_image_wants_probe",
+        "rw_fp_is_assetsd_prog",
+        "rw_fp_assetsd_should_fallback_ebusy",
+        "rw_fp_assetsd_format_tmp_path",
+        "rw_fp_assetsd_image_wants_probe",
+        "secureMoveItemAtURL:toURL:capabilities:error:",
     ):
         assert tok in fp_txt, f"Missing token {tok!r} in {INJECT_FP_C}"
     # Role 4 must never touch voicememod or cameracaptured, and never link VoiceMemos.framework
@@ -157,7 +162,8 @@ def gate1_static_and_lf() -> str:
         "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview",
         'old_fp_entry_v4 = old_fp_entry_v3 + " VoiceMemos"',
         'old_fp_entry_v5 = old_fp_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"',
-        'fp_entry = old_fp_entry_v5 + " com.apple.DocumentManager.Service"',
+        'old_fp_entry_v6 = old_fp_entry_v5 + " com.apple.DocumentManager.Service"',
+        'fp_entry = old_fp_entry_v6 + " assetsd"',
         "_userPreferenceIsSpatialCapture",
         "com.apple.MobileInstallationHelperService",
         "copyVolumeInfo:forURL:error:",
@@ -603,7 +609,46 @@ int main(void)
 	assert(rw_fp_mi_image_wants_probe(false, false, RW_FP_MH_BUNDLE, false, NULL));
 	assert(!rw_fp_verbose_enabled(NULL) && !rw_fp_verbose_enabled("0") && rw_fp_verbose_enabled("1"));
 
-	printf("  PASS: inject_fp26.c fileproviderd + runningboardd persona lookup matrix (ASan+UBSan clean)\n");
+	/* 7. Wave 95 Role 6: assetsd HFSX secureMoveItemAtURL EBUSY seclusion fallback matrix */
+	assert(rw_fp_is_assetsd_prog("assetsd") == true);
+	assert(rw_fp_is_assetsd_prog("assetsd2") == false);
+	assert(rw_fp_is_assetsd_prog("Photos") == false);
+	assert(rw_fp_is_assetsd_prog(NULL) == false);
+	assert(rw_fp_assetsd_should_fallback_ebusy(
+	    "/private/var/mobile/Media/PhotoData/tmp/render.heic",
+	    "/private/var/mobile/Media/PhotoData/Mutations/DCIM/100APPLE/IMG_0001/Adjustments/FullSizeRender.jpg",
+	    "NSPOSIXErrorDomain", 16L) == true);
+	assert(rw_fp_assetsd_should_fallback_ebusy(
+	    "/var/mobile/tmp/a.heic", "/private/var/mobile/Media/b.jpg",
+	    "NSPOSIXErrorDomain", 16L) == true);
+	assert(rw_fp_assetsd_should_fallback_ebusy(
+	    "/private/var/mobile/a", "/private/var/mobile/b",
+	    "NSPOSIXErrorDomain", 2L) == false);
+	assert(rw_fp_assetsd_should_fallback_ebusy(
+	    "/private/var/mobile/a", "/private/var/mobile/b",
+	    "NSCocoaErrorDomain", 16L) == false);
+	assert(rw_fp_assetsd_should_fallback_ebusy(
+	    "/System/Library/a", "/private/var/mobile/b",
+	    "NSPOSIXErrorDomain", 16L) == false);
+	assert(rw_fp_assetsd_should_fallback_ebusy(
+	    "/private/var/mobile/same", "/private/var/mobile/same",
+	    "NSPOSIXErrorDomain", 16L) == false);
+	char atmp[160];
+	assert(rw_fp_assetsd_format_tmp_path(
+	    "/private/var/mobile/Media/PhotoData/Mutations/Adjustments/FullSizeRender.jpg",
+	    1234, 7u, atmp, sizeof(atmp)) == true);
+	assert(strcmp(atmp,
+	    "/private/var/mobile/Media/PhotoData/Mutations/Adjustments/.rw_secmove_1234_7.tmp") == 0);
+	assert(rw_fp_assetsd_format_tmp_path("/private/var/mobile/../etc/x", 1234, 1u, atmp, sizeof(atmp)) == false);
+	assert(rw_fp_assetsd_format_tmp_path("/tmp/x", 1234, 1u, atmp, sizeof(atmp)) == false);
+	assert(rw_fp_assetsd_format_tmp_path("/private/var/mobile/a", 0, 1u, atmp, sizeof(atmp)) == false);
+	assert(rw_fp_assetsd_format_tmp_path("/private/var/mobile/a", 1234, 1u, atmp, 32u) == false);
+	assert(rw_fp_assetsd_image_wants_probe(false, false, 6u, true, "PhotoLibraryServicesCore") == true);
+	assert(rw_fp_assetsd_image_wants_probe(false, false, 6u, true, "UIKitCore") == false);
+	assert(rw_fp_assetsd_image_wants_probe(true, false, 6u, true, "PhotoLibraryServicesCore") == false);
+	assert(rw_fp_assetsd_image_wants_probe(false, true, 6u, true, "PhotoLibraryServicesCore") == false);
+
+	printf("  PASS: inject_fp26.c fileproviderd + runningboardd + assetsd lookup matrix (ASan+UBSan clean)\n");
 	return 0;
 }
 '''

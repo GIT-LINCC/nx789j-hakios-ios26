@@ -1860,8 +1860,38 @@ int main(void) {
     assert(rw_proc_is_icloud_kc_only("accountsd") == false);
     assert(rw_proc_is_icloud_kc_only("appleaccountd") == false);
     assert(rw_proc_is_icloud_kc_only("itunescloudd") == false);
+    assert(rw_proc_is_icloud_kc_only("gamed") == false);
+    assert(rw_proc_is_icloud_kc_only("Games") == false);
+    assert(rw_proc_is_icloud_kc_only("Podcasts") == false);
+    assert(rw_proc_is_icloud_kc_only("Books") == false);
+    assert(rw_proc_is_icloud_kc_only("bookassetd") == false);
+    assert(rw_proc_is_icloud_kc_only("remindd") == true);
+    assert(rw_proc_is_icloud_kc_only("homed") == true);
+    assert(rw_proc_is_icloud_kc_only("findmylocated") == true);
+    assert(rw_proc_is_icloud_kc_only("findmydeviced") == true);
+    assert(rw_proc_is_icloud_kc_only("fmflocatord") == true);
+    assert(rw_proc_is_icloud_kc_only("FindMy") == true);
+    assert(rw_proc_is_icloud_kc_only("searchpartyd") == true);
     assert(rw_proc_is_icloud_kc_only("") == false);
     assert(rw_proc_is_icloud_kc_only(NULL) == false);
+
+    /* Wave 95 (P3-8i): shared AMS store/media proc classification */
+    assert(rw_store_is_store_proc("AppStore") == true);
+    assert(rw_store_is_store_proc("Games") == true);
+    assert(rw_store_is_store_proc("gamed") == true);
+    assert(rw_store_is_store_proc("Podcasts") == true);
+    assert(rw_store_is_store_proc("Books") == true);
+    assert(rw_store_is_store_proc("bookassetd") == true);
+    assert(rw_store_is_store_proc("findmylocated") == false);
+    assert(rw_store_is_store_proc("remindd") == false);
+    assert(rw_store_is_store_proc(NULL) == false);
+    assert(rw_store_needs_kc_compat("Games") == true);
+    assert(rw_store_needs_kc_compat("gamed") == true);
+    assert(rw_store_needs_kc_compat("Podcasts") == true);
+    assert(rw_store_needs_kc_compat("Books") == true);
+    assert(rw_store_needs_kc_compat("bookassetd") == true);
+    assert(rw_store_needs_kc_compat("akd") == true);
+    assert(rw_store_needs_kc_compat("SpringBoard") == false);
 
     /* Stage 2D: cloudd-only dual-persona normalization & C2 HTTP/3 opt-out */
     assert(rw_proc_is_cloudd_only("cloudd") == true);
@@ -2081,6 +2111,13 @@ int main(void) {
         assert(rw_proc_wants_icloud_identity_align("cdpd") == true);
         assert(rw_proc_wants_icloud_identity_align("icloudmailagent") == true);
         assert(rw_proc_wants_icloud_identity_align("mstreamd") == true);
+        assert(rw_proc_wants_icloud_identity_align("remindd") == true);
+        assert(rw_proc_wants_icloud_identity_align("homed") == true);
+        assert(rw_proc_wants_icloud_identity_align("findmylocated") == true);
+        assert(rw_proc_wants_icloud_identity_align("findmydeviced") == true);
+        assert(rw_proc_wants_icloud_identity_align("fmflocatord") == true);
+        assert(rw_proc_wants_icloud_identity_align("FindMy") == true);
+        assert(rw_proc_wants_icloud_identity_align("searchpartyd") == true);
         assert(rw_proc_wants_baa_hooks("com.apple.sbd") == true);
         assert(rw_proc_wants_baa_hooks("bird") == true);
         assert(rw_proc_wants_baa_hooks("cloudphotod") == true);
@@ -2091,6 +2128,13 @@ int main(void) {
         assert(rw_proc_wants_baa_hooks("cdpd") == true);
         assert(rw_proc_wants_baa_hooks("icloudmailagent") == true);
         assert(rw_proc_wants_baa_hooks("mstreamd") == true);
+        assert(rw_proc_wants_baa_hooks("remindd") == true);
+        assert(rw_proc_wants_baa_hooks("homed") == true);
+        assert(rw_proc_wants_baa_hooks("findmylocated") == true);
+        assert(rw_proc_wants_baa_hooks("findmydeviced") == true);
+        assert(rw_proc_wants_baa_hooks("fmflocatord") == true);
+        assert(rw_proc_wants_baa_hooks("FindMy") == true);
+        assert(rw_proc_wants_baa_hooks("searchpartyd") == true);
         assert(rw_proc_is_icloud_kc_only("icloudmailagent") == true);
         assert(rw_proc_is_icloud_kc_only("mstreamd") == true);
         assert(rw_proc_is_dav_daemon("dataaccessd") == true);

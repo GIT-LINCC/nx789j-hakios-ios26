@@ -50,6 +50,15 @@
  *          - -[MIExecutableBundle validateSinfWithError:] (installd only):
  *            ignores MIInstallerErrorDomain Code=120/174 (FairPlay -42056/-42057) when no FP silicon.
  *          - -[MIInstallOptions performAPFSClone] -> NO.
+ *   6. Photos assetsd HFSX secluded-move EBUSY fallback:
+ *      - "assetsd":
+ *        With VOL_CAP_INT_CLONE enabled on HFSX /private/var (for FPFS),
+ *        +[PLFileUtilities secureMoveItemAtURL:toURL:capabilities:error:] skips its HFS+
+ *        EBUSY retry loop and invokes renamex_np(..., RENAME_SECLUDE) only once, failing with
+ *        NSPOSIXErrorDomain Code=16 (EBUSY) when Photos/Markup still holds a transient fd on
+ *        render.*.HEIC (turning edited photos gray/white). Swizzles that class method: calls
+ *        original first; on EBUSY on /private/var, retries briefly then falls back to atomic
+ *        secluded copyfile(COPYFILE_EXCL) to a fresh sibling inode + rename() + unlink(src).
  *
  * Zero private framework hard links (otool -L links only libobjc + libSystem; RunningBoard is
  * resolved dynamically via dlopen(RTLD_LAZY) only when RBPersonaManager is not yet loaded).
@@ -114,6 +123,12 @@ rw_fp_is_mi_prog(const char *progname)
 	return strcmp(progname, "com.apple.MobileInstallationHelperService") == 0 ||
 	    strcmp(progname, "installd") == 0 ||
 	    strcmp(progname, "installcoordinationd") == 0;
+}
+
+static inline bool
+rw_fp_is_assetsd_prog(const char *progname)
+{
+	return progname != NULL && strcmp(progname, "assetsd") == 0;
 }
 
 /* Spatial bypass is on unless HAKIOS_VM_SPATIAL is exactly "1". */
@@ -395,6 +410,7 @@ rw_fp_mi_map_staging_mode(int staging_mode)
  * 23G90 InstalledContentLibrary HFSX DataProtection (ENOTSUP=45 under CONFIG_PROTECT=0)
  * and installd SINF FairPlay validation (MIInstallerErrorDomain 120=-42056, 174=-42057).
  */
+#define RW_FP_POSIX_EBUSY           16L
 #define RW_FP_POSIX_ENOTSUP         45L
 #define RW_FP_MI_ERR_SINF_NOT_VALID 120L
 #define RW_FP_MI_ERR_SINF_MISSING   174L
@@ -599,9 +615,84 @@ rw_fp_mi_image_wants_probe(bool in_register, bool all_hooked, uint32_t filetype,
 	    strcmp(base_name, "AppInstallCoordinator") == 0;
 }
 
+static inline bool
+rw_fp_assetsd_should_fallback_ebusy(const char *src_path, const char *dst_path,
+    const char *domain, long code)
+{
+	if (domain == NULL || strcmp(domain, "NSPOSIXErrorDomain") != 0 || code != RW_FP_POSIX_EBUSY) {
+		return false;
+	}
+	if (!rw_fp_mi_is_private_var_path(src_path) || !rw_fp_mi_is_private_var_path(dst_path)) {
+		return false;
+	}
+	if (strcmp(src_path, dst_path) == 0) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_fp_assetsd_format_tmp_path(const char *dst_path, int pid, uint32_t seq,
+    char *out, size_t cap)
+{
+	size_t pos = 0u;
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (dst_path == NULL || dst_path[0] != '/' || pid <= 0 || out == NULL || cap < 64u) {
+		return false;
+	}
+	if (!rw_fp_mi_is_private_var_path(dst_path)) {
+		return false;
+	}
+	const char *slash = strrchr(dst_path, '/');
+	if (slash == NULL || slash == dst_path || slash[1] == '\0') {
+		return false;
+	}
+	size_t dir_len = (size_t)(slash - dst_path);
+	if (dir_len + 40u >= cap) {
+		return false;
+	}
+	/* Reject traversal components in parent directory. */
+	size_t seg_start = 1u;
+	for (size_t i = 1u; i <= dir_len; i++) {
+		if (i == dir_len || dst_path[i] == '/') {
+			size_t slen = i - seg_start;
+			if (slen == 2u && dst_path[seg_start] == '.' && dst_path[seg_start + 1u] == '.') {
+				return false;
+			}
+			seg_start = i + 1u;
+		}
+	}
+	rw_fp_append_bytes(out, cap, &pos, dst_path, dir_len);
+	rw_fp_append_cstr(out, cap, &pos, "/.rw_secmove_");
+	rw_fp_append_dec(out, cap, &pos, pid);
+	rw_fp_append_cstr(out, cap, &pos, "_");
+	rw_fp_append_dec(out, cap, &pos, (int)(seq & 0x7fffffffu));
+	rw_fp_append_cstr(out, cap, &pos, ".tmp");
+	return pos > dir_len + 18u && pos < cap;
+}
+
+static inline bool
+rw_fp_assetsd_image_wants_probe(bool in_register, bool all_hooked, uint32_t filetype,
+    bool has_dylib_id, const char *base_name)
+{
+	if (in_register || all_hooked) {
+		return false;
+	}
+	if (filetype == RW_FP_MH_BUNDLE) {
+		return true;
+	}
+	if (!has_dylib_id || base_name == NULL || base_name[0] == '\0') {
+		return false;
+	}
+	return strstr(base_name, "PhotoLibraryServices") != NULL;
+}
+
 #ifndef RW_FP26_HOST_TEST
 
 #include <arpa/inet.h>
+#include <copyfile.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -1757,6 +1848,162 @@ rw_fp_install_mi_hooks(void)
 	(void)rw_fp_mi_try_install();
 }
 
+/* ---- Role 6: assetsd (HFSX PLFileUtilities secureMoveItemAtURL EBUSY seclusion fallback) ---- */
+
+typedef BOOL (*rw_fp_pl_secure_move_fn)(Class self, SEL _cmd, id src_url, id dst_url,
+    id caps, id *err);
+
+static rw_fp_pl_secure_move_fn g_orig_pl_secure_move;
+static int g_assetsd_secure_move_hooked;
+static uint32_t g_assetsd_tmp_seq;
+
+static bool
+rw_fp_assetsd_secluded_copy_move(const char *src_path, const char *dst_path)
+{
+	struct stat st;
+	char tmp_path[1088];
+	uint32_t seq;
+
+	/* Preserve RENAME_SECLUDE invariants: regular file only, single hard link. */
+	if (lstat(src_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1u) {
+		return false;
+	}
+	seq = __atomic_fetch_add(&g_assetsd_tmp_seq, 1u, __ATOMIC_RELAXED) + 1u;
+	if (!rw_fp_assetsd_format_tmp_path(dst_path, (int)getpid(), seq, tmp_path, sizeof(tmp_path))) {
+		return false;
+	}
+	if (copyfile(src_path, tmp_path, NULL,
+	    COPYFILE_DATA | COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_EXCL) != 0) {
+		(void)unlink(tmp_path);
+		if (copyfile(src_path, tmp_path, NULL, COPYFILE_DATA | COPYFILE_EXCL) != 0) {
+			(void)unlink(tmp_path);
+			return false;
+		}
+		(void)chmod(tmp_path, st.st_mode & 0777u);
+	}
+	if (rename(tmp_path, dst_path) != 0) {
+		(void)unlink(tmp_path);
+		return false;
+	}
+	(void)unlink(src_path);
+	return true;
+}
+
+static BOOL
+rw_fp_hook_pl_secure_move(Class self, SEL _cmd, id src_url, id dst_url, id caps, id *err)
+{
+	rw_fp_pl_secure_move_fn orig = __atomic_load_n(&g_orig_pl_secure_move, __ATOMIC_ACQUIRE);
+	id local_err = nil;
+	BOOL ok;
+
+	if (orig == NULL) {
+		return NO;
+	}
+	ok = orig(self, _cmd, src_url, dst_url, caps, &local_err);
+	if (ok != NO) {
+		if (err != NULL) {
+			*err = local_err;
+		}
+		return ok;
+	}
+	if (local_err != nil && src_url != nil && dst_url != nil) {
+		const char *src_path = rw_fp_mi_url_fsrep(src_url);
+		const char *dst_path = rw_fp_mi_url_fsrep(dst_url);
+		const char *dom = NULL;
+		long code = 0L;
+
+		rw_fp_error_domain_and_code(local_err, &dom, &code);
+		if (rw_fp_assetsd_should_fallback_ebusy(src_path, dst_path, dom, code)) {
+			/* First try brief backoff matching Apple's stock HFS+ loop (63 ms total). */
+			static const useconds_t delays[6] = { 1000u, 2000u, 4000u, 8000u, 16000u, 32000u };
+			for (size_t i = 0u; i < 6u; i++) {
+				id retry_err = nil;
+				(void)usleep(delays[i]);
+				if (orig(self, _cmd, src_url, dst_url, caps, &retry_err) != NO) {
+					if (err != NULL) {
+						*err = nil;
+					}
+					return YES;
+				}
+				const char *rdom = NULL;
+				long rcode = 0L;
+				rw_fp_error_domain_and_code(retry_err, &rdom, &rcode);
+				if (rdom == NULL || strcmp(rdom, "NSPOSIXErrorDomain") != 0 ||
+				    rcode != RW_FP_POSIX_EBUSY) {
+					local_err = retry_err;
+					break;
+				}
+			}
+			/* Still EBUSY: create a brand-new secluded inode via atomic copy+rename+unlink. */
+			if (rw_fp_assetsd_secluded_copy_move(src_path, dst_path)) {
+				if (err != NULL) {
+					*err = nil;
+				}
+				return YES;
+			}
+		}
+	}
+	if (err != NULL) {
+		*err = local_err;
+	}
+	return NO;
+}
+
+static bool
+rw_fp_assetsd_try_install(void)
+{
+	if (__atomic_load_n(&g_assetsd_secure_move_hooked, __ATOMIC_ACQUIRE) != 0) {
+		return true;
+	}
+	Class cls = objc_getClass("PLFileUtilities");
+	if (cls == Nil) {
+		return false;
+	}
+	Method m = class_getClassMethod(cls,
+	    sel_registerName("secureMoveItemAtURL:toURL:capabilities:error:"));
+	if (m == NULL) {
+		return false;
+	}
+	int expect = 0;
+	if (__atomic_compare_exchange_n(&g_assetsd_secure_move_hooked, &expect, 1, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		IMP prev = method_getImplementation(m);
+		__atomic_store_n(&g_orig_pl_secure_move, (rw_fp_pl_secure_move_fn)prev, __ATOMIC_RELEASE);
+		(void)method_setImplementation(m, (IMP)rw_fp_hook_pl_secure_move);
+	}
+	return __atomic_load_n(&g_assetsd_secure_move_hooked, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void
+rw_fp_assetsd_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)slide;
+	bool in_reg = __atomic_load_n(&g_fp_in_add_image_register, __ATOMIC_ACQUIRE) != 0;
+	bool done = __atomic_load_n(&g_assetsd_secure_move_hooked, __ATOMIC_ACQUIRE) != 0;
+	if (in_reg || done) {
+		return;
+	}
+	uint32_t ftype = 0u;
+	const char *base = NULL;
+	rw_fp_image_inspect(mh, &ftype, &base);
+	if (!rw_fp_assetsd_image_wants_probe(false, false, ftype, base != NULL, base)) {
+		return;
+	}
+	(void)rw_fp_assetsd_try_install();
+}
+
+static void
+rw_fp_install_assetsd_hooks(void)
+{
+	if (rw_fp_assetsd_try_install()) {
+		return;
+	}
+	__atomic_store_n(&g_fp_in_add_image_register, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(rw_fp_assetsd_add_image);
+	__atomic_store_n(&g_fp_in_add_image_register, 0, __ATOMIC_RELEASE);
+	(void)rw_fp_assetsd_try_install();
+}
+
 __attribute__((constructor))
 static void
 rw_fp26_init(void)
@@ -1774,6 +2021,8 @@ rw_fp26_init(void)
 		rw_fp_install_voicememos_hooks();
 	} else if (rw_fp_is_mi_prog(prog)) {
 		rw_fp_install_mi_hooks();
+	} else if (rw_fp_is_assetsd_prog(prog)) {
+		rw_fp_install_assetsd_hooks();
 	}
 }
 

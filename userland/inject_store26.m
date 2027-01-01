@@ -2310,7 +2310,14 @@ rw_proc_wants_baa_hooks(const char *proc)
 	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
 	       strcmp(proc, "cdpd") == 0 ||
 	       strcmp(proc, "icloudmailagent") == 0 ||
-	       strcmp(proc, "mstreamd") == 0;
+	       strcmp(proc, "mstreamd") == 0 ||
+	       strcmp(proc, "remindd") == 0 ||
+	       strcmp(proc, "homed") == 0 ||
+	       strcmp(proc, "findmylocated") == 0 ||
+	       strcmp(proc, "findmydeviced") == 0 ||
+	       strcmp(proc, "fmflocatord") == 0 ||
+	       strcmp(proc, "FindMy") == 0 ||
+	       strcmp(proc, "searchpartyd") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -2756,7 +2763,7 @@ rw_proc_is_cdpd_only(const char *proc)
 
 /*
  * Stage 2B/2C Tier-1 non-ADP iCloud & PCS MasterKey daemons requiring ONLY
- * akpu->cku keychain compat (zero AppStore/Mescal/FairPlay/Anisette/VFX/rehook overhead).
+ * akpu->cku keychain compat (+ optional iCloud identity align; zero AppStore/Mescal/FairPlay/VFX overhead).
  */
 static inline __attribute__((unused)) bool
 rw_proc_is_icloud_kc_only(const char *proc)
@@ -2775,7 +2782,48 @@ rw_proc_is_icloud_kc_only(const char *proc)
 	       strcmp(proc, "syncdefaultsd") == 0 ||
 	       strcmp(proc, "icloudmailagent") == 0 ||
 	       strcmp(proc, "mstreamd") == 0 ||
-	       strcmp(proc, "gamed") == 0;
+	       strcmp(proc, "remindd") == 0 ||
+	       strcmp(proc, "homed") == 0 ||
+	       strcmp(proc, "findmylocated") == 0 ||
+	       strcmp(proc, "findmydeviced") == 0 ||
+	       strcmp(proc, "fmflocatord") == 0 ||
+	       strcmp(proc, "FindMy") == 0 ||
+	       strcmp(proc, "searchpartyd") == 0;
+}
+
+/*
+ * Store/AMS media apps & daemons requiring full AMSMescal/AMSAnisette/Storefront/FP-guard hooks.
+ */
+static inline __attribute__((unused)) bool
+rw_store_is_store_proc(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "AppStore") == 0 ||
+	       strcmp(proc, "accountsd") == 0 ||
+	       strcmp(proc, "appstored") == 0 ||
+	       strcmp(proc, "amsaccountsd") == 0 ||
+	       strcmp(proc, "amsengagementd") == 0 ||
+	       strcmp(proc, "storekitd") == 0 ||
+	       strcmp(proc, "jetpackassetd") == 0 ||
+	       strcmp(proc, "itunesstored") == 0 ||
+	       strcmp(proc, "Games") == 0 ||
+	       strcmp(proc, "gamed") == 0 ||
+	       strcmp(proc, "Podcasts") == 0 ||
+	       strcmp(proc, "Books") == 0 ||
+	       strcmp(proc, "bookassetd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_needs_kc_compat(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "akd") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0 ||
+	       rw_store_is_store_proc(proc);
 }
 
 static inline __attribute__((unused)) bool
@@ -3317,7 +3365,14 @@ rw_proc_wants_icloud_identity_align(const char *proc)
 	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
 	       strcmp(proc, "cdpd") == 0 ||
 	       strcmp(proc, "icloudmailagent") == 0 ||
-	       strcmp(proc, "mstreamd") == 0;
+	       strcmp(proc, "mstreamd") == 0 ||
+	       strcmp(proc, "remindd") == 0 ||
+	       strcmp(proc, "homed") == 0 ||
+	       strcmp(proc, "findmylocated") == 0 ||
+	       strcmp(proc, "findmydeviced") == 0 ||
+	       strcmp(proc, "fmflocatord") == 0 ||
+	       strcmp(proc, "FindMy") == 0 ||
+	       strcmp(proc, "searchpartyd") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -20605,23 +20660,11 @@ redwood_store26_init(void)
 		}
 		return;
 	}
-	g_is_store_proc = g_is_appstore || g_is_accountsd ||
-	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
-	    strcmp(g_proc, "amsengagementd") == 0 ||
-	    strcmp(g_proc, "storekitd") == 0 ||
-	    strcmp(g_proc, "jetpackassetd") == 0 ||
-	    strcmp(g_proc, "itunesstored") == 0;
+	g_is_store_proc = rw_store_is_store_proc(g_proc);
 	if (rw_store_proc_needs_storefront(g_is_store_proc)) {
 		rw_load_storefront();
 	}
-	g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
-	    g_is_appstore ||
-	    strcmp(g_proc, "itunesstored") == 0 ||
-	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
-	    strcmp(g_proc, "amsengagementd") == 0 ||
-	    strcmp(g_proc, "storekitd") == 0;
+	g_needs_kc_compat = rw_store_needs_kc_compat(g_proc);
 
 	rw_install_all_objc_hooks();
 	if (g_wants_vfx) {

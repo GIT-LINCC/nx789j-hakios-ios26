@@ -81,14 +81,14 @@ def gate1_static_and_embedded_ast(repo: Path) -> None:
     ast.parse(pack_txt, filename=str(pack_p))
     ast.parse(self_p.read_text(encoding="utf-8"), filename=str(self_p))
 
-    for tag in ("PYREUSE", "PYXPC", "PYJB", "PYSEC", "PYPASSD", "PYCALLHIST"):
+    for tag in ("PYREUSE", "PYXPC", "PYJB", "PYSEC", "PYPASSD", "PYCALLHIST", "PYAPPDAEMONS"):
         code = extract_heredoc(pack_txt, tag)
         ast.parse(code, filename=f"pack_t155_full_platform.py:{tag}")
 
     subprocess.run(["bash", "-n", str(build_sh)], check=True)
     btxt = build_sh.read_text(encoding="utf-8")
     assert "test_dualboot_wave30_pack_xpc_jb_ufs_host.py" in btxt
-    print("  [PASS] Gate 1: CR=0, AST + 6 embedded heredocs (PYREUSE/PYXPC/PYJB/PYSEC/PYPASSD/PYCALLHIST) + bash -n OK")
+    print("  [PASS] Gate 1: CR=0, AST + 7 embedded heredocs (PYREUSE/PYXPC/PYJB/PYSEC/PYPASSD/PYCALLHIST/PYAPPDAEMONS) + bash -n OK")
 
 
 def gate2_reuse_remote_meta_refresh(repo: Path) -> None:
@@ -238,14 +238,14 @@ def gate3_xpc_sink_expansion_and_collision_audit(repo: Path) -> None:
 
     # 1. Verify exact Wave 30 expansion counts, StatusKit held-only invariant, and idempotency
     w30_svcs = pack_mod.XPC_SINK_WAVE30_IMMEDIATE_SERVICES
-    assert len(w30_svcs) == len(set(w30_svcs)) == 41, f"Expected 41 unique Wave 30 services, got {len(w30_svcs)}"
+    assert len(w30_svcs) == len(set(w30_svcs)) == 35, f"Expected 35 unique Wave 30 services, got {len(w30_svcs)}"
     out1, rep1 = pack_mod.patch_xpc_sink_noise_plist(raw_base)
     assert rep1["changed"] is True
     assert rep1["mach_services_orig"] == 13
-    assert rep1["mach_services_total"] == 54 <= 64
+    assert rep1["mach_services_total"] == 48 <= 64
     assert rep1["immediate_orig"] == 6
-    assert rep1["immediate_total"] == 47
-    assert len(rep1["added_mach_services"]) == 41
+    assert rep1["immediate_total"] == 41
+    assert len(rep1["added_mach_services"]) == 35
     assert rep1["skipped_active_collisions"] == []
 
     doc1 = plistlib.loads(out1)
@@ -269,14 +269,14 @@ def gate3_xpc_sink_expansion_and_collision_audit(repo: Path) -> None:
     # 2. Active daemon collision skipping
     out_skip, rep_skip = pack_mod.patch_xpc_sink_noise_plist(
         raw_base,
-        active_mach_services={"com.apple.nfcd.hwmanager", "com.apple.homed.xpc"},
+        active_mach_services={"com.apple.nfcd.hwmanager", "com.apple.photoanalysisd"},
     )
-    assert rep_skip["skipped_active_collisions"] == ["com.apple.homed.xpc", "com.apple.nfcd.hwmanager"]
+    assert rep_skip["skipped_active_collisions"] == ["com.apple.nfcd.hwmanager", "com.apple.photoanalysisd"]
     doc_skip = plistlib.loads(out_skip)
     assert "com.apple.nfcd.hwmanager" not in doc_skip["MachServices"]
-    assert "com.apple.homed.xpc" not in doc_skip["MachServices"]
+    assert "com.apple.photoanalysisd" not in doc_skip["MachServices"]
 
-    # 3. Fail-closed forbidden denylist (all 13 redline classes, incl. CallHistorySyncHelper)
+    # 3. Fail-closed forbidden denylist (all redline classes, incl. CallHistorySyncHelper & Wave 95 restored daemons)
     for bad in (
         "com.apple.accessibility.AXSpringBoardServer",
         "com.apple.wifi.manager",
@@ -292,6 +292,12 @@ def gate3_xpc_sink_expansion_and_collision_audit(repo: Path) -> None:
         "com.apple.commcenter.coretelephony.xpc",
         "com.apple.StatusKit.local",
         "com.apple.CallHistorySyncHelper",
+        "com.apple.gamed",
+        "com.apple.remindd",
+        "com.apple.homed.xpc",
+        "com.apple.icloud.findmydeviced",
+        "com.apple.icloud.searchpartyd.ownersession",
+        "com.apple.searchparty.managedperipheral",
     ):
         rejected = False
         try:

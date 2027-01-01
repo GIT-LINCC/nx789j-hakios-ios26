@@ -298,6 +298,58 @@ def test_unit_policies() -> None:
     assert "com.apple.cloudd" in sk_on["ImmediateRejectServices"]
     assert srp.patch_xpc_sink_plist(sk_on_b, sink_statuskit=True)[0] == sk_on_b
 
+    # 7. Wave 95: stock on-demand system-app daemons & sanitized homed (strictly 0 wake storms)
+    assert len(srp.STOCK_ONDEMAND_APP_DAEMON_FILES) == 10
+    assert len(srp.STOCK_ONDEMAND_APP_DAEMON_LABELS) == 10
+    sp_raw = plistlib.dumps({
+        "Label": "com.apple.icloud.searchpartyd",
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "LaunchEvents": {"com.apple.bluetooth.discovery": {"x": {}}, "com.apple.xpc.activity": {"y": {}}},
+        "MachServices": {
+            "com.apple.aps.searchpartyd": True,
+            "com.apple.icloud.searchpartyd.aps": True,
+            "com.apple.findmy.push.com.apple.findmy.localfindable": True,
+            "com.apple.private.alloy.fmd.local-idswake": True,
+            "com.apple.usernotifications.delegate.com.apple.FindMySafetyAlertsNotifications": True,
+            "com.apple.icloud.searchpartyd.ownersession": True,
+            "com.apple.icloud.searchpartyd.beaconmanager": True,
+        },
+        "UserName": "mobile",
+    }, fmt=plistlib.FMT_XML)
+    sp_b, sp_rep = srp.patch_stock_ondemand_app_daemon_plist(sp_raw)
+    sp_d = plistlib.loads(sp_b)
+    assert sp_d["Disabled"] is False and sp_d["RunAtLoad"] is False
+    assert sp_d["EnablePressuredExit"] is True and sp_d["EnableTransactions"] is True
+    assert "KeepAlive" not in sp_d and "LaunchEvents" not in sp_d
+    assert sp_rep["kept_services"] == [
+        "com.apple.icloud.searchpartyd.beaconmanager",
+        "com.apple.icloud.searchpartyd.ownersession",
+    ]
+    assert len(sp_rep["dropped_services"]) == 5
+    assert srp.patch_stock_ondemand_app_daemon_plist(sp_b)[0] == sp_b
+
+    fmf_raw = plistlib.dumps({
+        "Label": "com.apple.icloud.fmflocatord",
+        "LaunchEvents": {"com.apple.xpc.activity": {"a": {}}},
+        "MachServices": {
+            "com.apple.icloud.fmflocatord": True,
+            "com.apple.icloud.fmflocatord.APSTokenWatcher.prod": True,
+            "com.apple.icloud.fmflocatord.aps-production": True,
+            "com.apple.private.alloy.fmflocator-idswake": True,
+        },
+        "UserName": "mobile",
+    }, fmt=plistlib.FMT_XML)
+    fmf_b, fmf_rep = srp.patch_stock_ondemand_app_daemon_plist(fmf_raw)
+    assert fmf_rep["kept_services"] == ["com.apple.icloud.fmflocatord"]
+    assert len(fmf_rep["dropped_services"]) == 3
+
+    hm_b, hm_rep = srp.patch_homed_plist(homed_raw)
+    hm_d = plistlib.loads(hm_b)
+    assert hm_d["Disabled"] is False and hm_d["RunAtLoad"] is False and hm_d["EnablePressuredExit"] is True
+    assert "KeepAlive" not in hm_d and "LaunchEvents" not in hm_d and "AppIntents" not in hm_d
+    assert hm_rep["kept_services"] == ["com.apple.homed.xpc"]
+
     # Rollback (sink_statuskit=False): strips all 4 StatusKit MachServices so active StatusKitAgent has 0 collisions
     sk_off_b, sk_off_rep = srp.patch_xpc_sink_plist(sk_on_b, sink_statuskit=False)
     sk_off = plistlib.loads(sk_off_b)
@@ -547,7 +599,16 @@ def test_real_stage2_468_plists() -> None:
         }))
         (ld2 / "com.apple.homed.plist").write_bytes(plistlib.dumps({
             "Label": "com.apple.homed",
-            "MachServices": {"com.apple.homed.xpc": True},
+            "KeepAlive": True,
+            "MachServices": {
+                "com.apple.homed.xpc": True,
+                "com.apple.aps.homekit": True,
+                "com.apple.homekit.pairedsync": True,
+            },
+        }))
+        (ld2 / "com.apple.homeenergyd.plist").write_bytes(plistlib.dumps({
+            "Label": "com.apple.homeenergyd",
+            "MachServices": {"com.apple.homeenergyd.xpc": True},
         }))
         sink_src = plistlib.loads(SINK_PLIST.read_bytes())
         sink_src["MachServices"]["com.apple.SecureBackupDaemon.concurrent"] = True
@@ -560,8 +621,12 @@ def test_real_stage2_468_plists() -> None:
         r_s2c = srp.apply_to_launch_daemons_dir(ld2, bt_mode="on-demand", dry_run=False)
         assert r_s2c["audit"]["mach_collisions"] == {}, r_s2c["audit"]["mach_collisions"]
         assert r_s2c["audit"]["respawn_risks"] == [], r_s2c["audit"]["respawn_risks"]
-        assert "com.apple.homed.plist" in r_s2c["cloudkit_storm_disabled"]
+        assert "com.apple.homeenergyd.plist" in r_s2c["cloudkit_storm_disabled"]
+        assert "com.apple.homed.plist" not in r_s2c["cloudkit_storm_disabled"]
         assert "com.apple.ckdiscretionaryd.plist" not in r_s2c["cloudkit_storm_disabled"]
+        hm_out = plistlib.loads((ld2 / "com.apple.homed.plist").read_bytes())
+        assert hm_out.get("Disabled") is False and hm_out.get("RunAtLoad") is False and hm_out.get("EnablePressuredExit") is True
+        assert "KeepAlive" not in hm_out and sorted((hm_out.get("MachServices") or {}).keys()) == ["com.apple.homed.xpc"]
         ck_out = plistlib.loads((ld2 / "com.apple.ckdiscretionaryd.plist").read_bytes())
         assert ck_out.get("Disabled") is False and "com.apple.ckdiscretionaryd" in (ck_out.get("MachServices") or {})
         sink_out = plistlib.loads((ld2 / "com.redwood.xpc-sink.plist").read_bytes())
@@ -571,7 +636,7 @@ def test_real_stage2_468_plists() -> None:
         snap_s2c = {p.name: p.read_bytes() for p in sorted(ld2.glob("*.plist"))}
         srp.apply_to_launch_daemons_dir(ld2, bt_mode="on-demand", dry_run=False)
         assert {p.name: p.read_bytes() for p in sorted(ld2.glob("*.plist"))} == snap_s2c
-        print("  [4b/5] Stage 2C active cloudd + sbd auto-unsink + ckdiscretionaryd on-demand & idempotency PASS")
+        print("  [4b/5] Stage 2C active cloudd + sbd auto-unsink + ckdiscretionaryd/homed on-demand & idempotency PASS")
 
 
 def test_pandora_sink_adaptive_hold_asan() -> None:

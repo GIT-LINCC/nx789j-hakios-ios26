@@ -373,6 +373,14 @@ def verify_static_wiring() -> None:
         for tok in tokens:
             assert tok in text, f"Missing required token {tok!r} in {fname}"
 
+    # Verify APFS dirstats ioctls return EINVAL (not ENOTDIR) for non-directories (FileProvider _fpfs_track_document ABI)
+    rw_txt = files["hfs_readwrite.c"]
+    m_ds = rw_txt.index("case HFS_APFSIOC_MAINTAIN_DIR_STATS:")
+    m_ds_end = rw_txt.index("#if HFS_COMPRESSION", m_ds)
+    ds_block = rw_txt[m_ds:m_ds_end]
+    assert "return ENOTDIR;" not in ds_block, "HFS_APFSIOC_*_DIR_STATS must return EINVAL (not ENOTDIR) on non-dirs!"
+    assert ds_block.count("if (!vnode_isdir(vp))") == 2 and ds_block.count("return EINVAL;") >= 4
+
     # Verify zero float/double types in hfs_fpfs_compat.h
     compat = files["hfs_fpfs_compat.h"]
     for bad in ("float ", "double "):

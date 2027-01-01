@@ -634,6 +634,55 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 48,
         "InactiveHardMemoryLimit": 32,
     },
+    # Wave-95 (P3-8h/i/j): Jetsam budgets for restored strictly on-demand system app daemons
+    "com.apple.nanotimekitcompaniond": {
+        "ActiveSoftMemoryLimit": 96,
+        "InactiveHardMemoryLimit": 64,
+    },
+    "com.apple.nanoprefsyncd.2": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
+    "com.apple.tipsd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.bookassetd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.bookdatastored": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.gamesaved": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.remindd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.homed": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.icloud.findmydeviced": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.icloud.fmflocatord": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.icloud.searchpartyd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.findmy.findmylocated": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
 }
 
 JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
@@ -1132,16 +1181,168 @@ def patch_strip_noncore_aps_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, An
     }
 
 
+HOMED_EXTRA_STRIP_TOKENS = (
+    "pairedsync",
+    "usernotifications.delegate",
+    "appintents.delegate",
+    "nfcd.xpc.homed.uaevents",
+    "corespotlight.daemon.homekit",
+)
+
+
 def patch_homed_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
-    """Sanitize com.apple.homed.plist: EnablePressuredExit=True + strip APS/IDS wakeups (keep local XPC)."""
+    """Sanitize com.apple.homed.plist: strict on-demand local HomeKit/Matter XPC only."""
     orig = plistlib.loads(raw_bytes)
     if not isinstance(orig, dict) or orig.get("Label") != "com.apple.homed":
         raise ValueError("input plist is not com.apple.homed")
     was_pe = bool(orig.get("EnablePressuredExit", False))
     out, rep = patch_strip_noncore_aps_plist(raw_bytes)
+    doc = plistlib.loads(out)
+    removed_keys = list(rep.get("removed_keys") or [])
+    for k in ("AppIntents", "StartInterval", "StartCalendarInterval"):
+        if k in doc:
+            doc.pop(k, None)
+            removed_keys.append(k)
+    ms = dict(doc.get("MachServices") or {})
+    removed_extra: list[str] = []
+    for svc in list(ms.keys()):
+        sl = svc.lower()
+        if any(tok in sl for tok in HOMED_EXTRA_STRIP_TOKENS):
+            ms.pop(svc, None)
+            removed_extra.append(svc)
+    assert ms, "com.apple.homed has no local MachServices left after sanitization"
+    doc["Disabled"] = False
+    doc["RunAtLoad"] = False
+    doc["EnablePressuredExit"] = True
+    doc["EnableTransactions"] = True
+    doc["ThrottleInterval"] = max(int(doc.get("ThrottleInterval", 0) or 0), STORM_DAEMON_THROTTLE_SECS)
+    doc["ExitTimeOut"] = int(doc.get("ExitTimeOut") or STORM_DAEMON_EXIT_TIMEOUT_SECS)
+    doc["StandardOutPath"] = "/dev/null"
+    doc["StandardErrorPath"] = "/dev/null"
+    doc["MachServices"] = ms
+    out2 = plistlib.dumps(doc, fmt=plistlib.FMT_XML, sort_keys=True)
+    rep["removed_keys"] = removed_keys
+    rep["removed_extra"] = sorted(removed_extra)
+    rep["mach_services_kept"] = len(ms)
+    rep["kept_services"] = sorted(ms.keys())
     rep["enable_pressured_exit_was"] = was_pe
     rep["enable_pressured_exit"] = True
-    return out, rep
+    return out2, rep
+
+
+STOCK_ONDEMAND_APP_DAEMON_FILES = (
+    "com.apple.nanotimekitcompaniond.plist",
+    "com.apple.nanoprefsyncd.plist",
+    "com.apple.tipsd.plist",
+    "com.apple.bookassetd.plist",
+    "com.apple.bookdatastored.plist",
+    "com.apple.gamesaved.plist",
+    "com.apple.remindd.plist",
+    "com.apple.icloud.findmydeviced.plist",
+    "com.apple.icloud.fmflocatord.plist",
+    "com.apple.icloud.searchpartyd.plist",
+)
+
+STOCK_ONDEMAND_APP_DAEMON_LABELS = frozenset({
+    "com.apple.nanotimekitcompaniond",
+    "com.apple.nanoprefsyncd.2",
+    "com.apple.tipsd",
+    "com.apple.bookassetd",
+    "com.apple.bookdatastored",
+    "com.apple.gamesaved",
+    "com.apple.remindd",
+    "com.apple.icloud.findmydeviced",
+    "com.apple.icloud.fmflocatord",
+    "com.apple.icloud.searchpartyd",
+})
+
+
+def patch_stock_ondemand_app_daemon_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Sanitize a restored stock 23G90 system-app LaunchDaemon for strict on-demand execution.
+
+    Guarantees:
+      - Disabled=False, RunAtLoad=False, EnablePressuredExit=True, EnableTransactions=True,
+        ThrottleInterval>=60, ExitTimeOut=5.
+      - Strips KeepAlive, LaunchEvents (incl. bluetooth.discovery/notifyd/xpc.activity),
+        PublishesEvents, BackgroundTasks, AppIntents, StartInterval, StartCalendarInterval.
+      - Strips .aps / .aps-* / APSTokenWatcher / -idswake / .alloy. / pairedsync / .push. /
+        usernotifications / chrono.event-service MachServices while preserving local XPC endpoints.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or not orig.get("Label"):
+        raise ValueError("input plist missing Label")
+    label = str(orig["Label"])
+    if label not in STOCK_ONDEMAND_APP_DAEMON_LABELS:
+        raise ValueError(f"unsupported stock on-demand app daemon label: {label}")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in (
+        "KeepAlive",
+        "LaunchEvents",
+        "PublishesEvents",
+        "BackgroundTasks",
+        "AppIntents",
+        "StartInterval",
+        "StartCalendarInterval",
+    ):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    orig_ms = orig.get("MachServices")
+    kept_ms: dict[str, Any] = {}
+    dropped_ms: list[str] = []
+    if isinstance(orig_ms, dict):
+        for k, v in orig_ms.items():
+            kl = k.lower()
+            if (
+                ".aps." in kl
+                or ".aps-" in kl
+                or kl.endswith(".aps")
+                or kl.endswith(".apsdev")
+                or "apstokenwatcher" in kl
+                or kl.endswith("-idswake")
+                or ".alloy." in kl
+                or "pairedsync" in kl
+                or ".push." in kl
+                or kl.endswith(".push")
+                or "pushnotification" in kl
+                or "usernotifications" in kl
+                or "chrono.event-service" in kl
+            ):
+                dropped_ms.append(k)
+            else:
+                kept_ms[k] = v
+    assert kept_ms, f"{label} has no local MachServices left after sanitization"
+
+    patched["Disabled"] = False
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ThrottleInterval"] = max(int(patched.get("ThrottleInterval", 0) or 0), STORM_DAEMON_THROTTLE_SECS)
+    patched["ExitTimeOut"] = int(patched.get("ExitTimeOut") or STORM_DAEMON_EXIT_TIMEOUT_SECS)
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["MachServices"] = kept_ms
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == label
+    assert check["Disabled"] is False
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["ThrottleInterval"] >= STORM_DAEMON_THROTTLE_SECS
+    for k in ("KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks", "AppIntents"):
+        assert k not in check
+    return out, {
+        "label": label,
+        "run_at_load": False,
+        "removed_keys": removed_keys,
+        "kept_services": sorted(kept_ms.keys()),
+        "dropped_services": sorted(dropped_ms),
+    }
 
 
 def patch_disable_cloudkit_storm_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
@@ -2278,6 +2479,7 @@ def apply_to_launch_daemons_dir(
     disable_set = set(CLOUDKIT_STORM_DISABLE_FILES) if cloudkit_storm_mode == "disable" else set()
     if cloudd_active:
         disable_set.discard("com.apple.ckdiscretionaryd.plist")
+        disable_set.discard("com.apple.homed.plist")
 
     cloudkit_disabled: dict[str, Any] = {}
     if cloudkit_storm_mode == "disable":
@@ -2328,16 +2530,16 @@ def apply_to_launch_daemons_dir(
             except Exception:
                 sk_agent_disabled = False
         unsink_active: set[str] = set()
-        for tier1_fname in ICLOUD_TIER1_DAEMON_FILES:
-            tier1_p = ld_dir / tier1_fname
-            if not tier1_p.is_file():
+        for active_fname in ICLOUD_TIER1_DAEMON_FILES + STOCK_ONDEMAND_APP_DAEMON_FILES + ("com.apple.homed.plist",):
+            active_p = ld_dir / active_fname
+            if not active_p.is_file():
                 continue
             try:
-                t1_doc = plistlib.loads(tier1_p.read_bytes())
-                if isinstance(t1_doc, dict) and t1_doc.get("Disabled") is not True:
-                    t1_ms = t1_doc.get("MachServices")
-                    if isinstance(t1_ms, dict):
-                        unsink_active.update(t1_ms.keys())
+                act_doc = plistlib.loads(active_p.read_bytes())
+                if isinstance(act_doc, dict) and act_doc.get("Disabled") is not True:
+                    act_ms = act_doc.get("MachServices")
+                    if isinstance(act_ms, dict):
+                        unsink_active.update(act_ms.keys())
             except Exception:
                 pass
         new_sink, sink_rep = patch_xpc_sink_plist(
@@ -2354,12 +2556,17 @@ def apply_to_launch_daemons_dir(
 
     if "com.apple.homed.plist" in cloudkit_disabled:
         result["homed"] = cloudkit_disabled["com.apple.homed.plist"]
-    elif cloudkit_storm_mode == "prune-only" and homed_path.is_file():
-        new_hm, hm_rep = patch_homed_plist(homed_path.read_bytes())
-        if not dry_run:
-            homed_path.write_bytes(new_hm)
-            os.chmod(homed_path, 0o644)
-        result["homed"] = hm_rep
+    elif (cloudkit_storm_mode == "prune-only" or cloudd_active) and homed_path.is_file():
+        hm_raw = homed_path.read_bytes()
+        hm_doc = plistlib.loads(hm_raw)
+        if isinstance(hm_doc, dict) and isinstance(hm_doc.get("MachServices"), dict) and hm_doc["MachServices"]:
+            new_hm, hm_rep = patch_homed_plist(hm_raw)
+            if not dry_run:
+                homed_path.write_bytes(new_hm)
+                os.chmod(homed_path, 0o644)
+            result["homed"] = hm_rep
+        else:
+            result["homed"] = {"skipped": "empty_mach_services"}
     elif cloudkit_storm_mode == "off" and homed_path.is_file():
         result["homed"] = {"skipped": "mode_off"}
     else:

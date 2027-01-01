@@ -3410,7 +3410,15 @@ fail_change_next_allocation:
 			return EROFS;
 		}
 		if (!vnode_isdir(vp)) {
-			return ENOTDIR;
+			/*
+			 * Real APFS returns EINVAL (not ENOTDIR) when APFSIOC_MAINTAIN_DIR_STATS
+			 * is invoked on a non-directory vnode. iOS 26 FileProvider's
+			 * _fpfs_track_document() unconditionally calls _fpfs_pkg_enable_dirstat()
+			 * on regular files and treats errno == EINVAL as expected, whereas ENOTDIR
+			 * aborts document creation/import in both LocalStorageFileProvider and
+			 * iCloudDriveFileProvider (fileproviderd).
+			 */
+			return EINVAL;
 		}
 		return 0;
 
@@ -3419,7 +3427,7 @@ fail_change_next_allocation:
 			return EINVAL;
 		}
 		if (!vnode_isdir(vp)) {
-			return ENOTDIR;
+			return EINVAL;
 		}
 		hfs_apfs_dirstats_fill(ap->a_data);
 		return 0;

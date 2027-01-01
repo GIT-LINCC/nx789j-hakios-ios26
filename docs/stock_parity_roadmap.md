@@ -153,23 +153,24 @@
   - **背景与上游现状**：当前采用常驻 UEFI 托管架构（Core 0 运行原厂 UEFI 负责 5 s 看门狗喂狗、UFS 邮箱回退、安全返回/双系统切换，并已由 `core0_idle=2` 实现空载 PSCI C4/CL5 深睡），XNU 运行 7 核（5 Perf + 2 Prime）；直系上游 `oosexgang/hakios-xnu-kernel` 截至 `2026-12-31` 仍沿用该常驻架构，而 `UniXNU` + `DarwinBoot` 路线通过调用 `ExitBootServices()` 彻底卸载 UEFI 已在多款 SM8550/SM8750 设备上跑通全 8 核。
   - **归档远期原因（ROI 权衡）**：物理 Core 0 为 Perf 核，启用后单核性能 0 提升、满载多核极限理论仅增 `+10% ~ +12%`，却需全量重构引导交接链（解决高通 ABL `ExitBootServices` 关屏/断时钟、脱离 UEFI 独立接管 WDT/重启/全量 UFS 写与主核 PAC 密钥初始化，且放弃常驻 UEFI 崩溃兜底）；暂列远期待办（高 ROI 的 `12.69 GiB` 大内存扩容已于 Wave-81 落地）。
 
-- [ ] **P3-8h. 系统内置创作/媒体编辑与视图异常修复（照片标记 / Watch 表盘 / 预览文档）**
-  - [ ] **照片（Photos）画笔标记保存后变纯灰白且编辑异常**：用画笔标记（Markup）保存后图片整张变为纯灰白，且后续再次编辑该图出现各种问题（待排查 Markup / CoreImage / NativeMetal 合成导出、HEIC/JPEG 编码与 `assetsd` 编辑数据落盘）。
-  - [ ] **Watch 表盘全黑转圈**：Watch App 表盘界面持续全黑转圈（待排查 `NanoTimeKit` / RenderBox / Metal 渲染路径及相关守护进程/资源）。
-  - [ ] **预览（Preview）新建文档与扫描文稿不可用**：新建文档与扫描文稿均无法使用，并提示「App 不可用」（待排查 `Preview` / `DocumentCamera` / FileProvider 扩展注册、`inject_fp26` 及 LaunchDaemon 依赖）。
+- [x] **P3-8h. 系统内置创作/媒体编辑与视图异常修复（照片标记 / Watch 表盘 / 预览文档）**（Wave 95c，`vboot 8a532911`）
+  - [x] **照片（Photos）画笔标记保存后变纯灰白且编辑异常**：双重根因全闭合——① [inject_fp26.c](file:///H:/nx789j-hakios-sysopt/userland/inject_fp26.c) 新增 Role 6（`assetsd`）修复 HFS+ `RENAME_SECLUDE` 返回 `EBUSY (16)` 导致 `FullSizeRender.heic` 丢弃变纯灰白 `(!)`；② [NativeAdrenoMetalV2.mm](file:///H:/unixnu-work/NativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm) 补齐旧式 `-fcikernel`（`TYPE=5`）`RETR/ARGR` 反射回退并对齐 Apple `_MTLLibrary` 契约（`NM_AIR_STAGE_EXTERN -> MTLFunctionTypeExtern (4)`，隔离出 `functionNames`/`newFunctionWithName:` 仅走 `externFunctionNames`/`newExternFunctionWithName:`），使 CoreImage 正确经 `MTLCompiler req 5` 链接并合成 `SixChannelComposite`。真机实测 `IMG_0395` 三笔黑色画笔保存至 `FullSizeRender.heic`（`455,920 B`）全彩锐利合成、再次编辑正常无灰白。
+  - [x] **Watch 表盘全黑转圈**：在 [pack_t155_full_platform.py](file:///H:/nx789j-hakios-sysopt/scripts/pack/pack_t155_full_platform.py) 与 [sysopt_rootfs_patch.py](file:///H:/nx789j-hakios-sysopt/scripts/pack/sysopt_rootfs_patch.py) 按需净化恢复 `com.apple.nanotimekitcompaniond` 与 `com.apple.nanoprefsyncd.2`（0 冲突、Jetsam 预算对齐）；真机实测表盘图库正常渲染健康和健身/照片/简约/数据丰富等真实表盘。
+  - [x] **预览（Preview）新建文档与扫描文稿点了没反应**：在 [hfs_readwrite.c](file:///H:/nx789j-hakios-sysopt/patches/xnu-12377/added/bsd/hfs/hfs_readwrite.c) 将 `HFS_APFSIOC_MAINTAIN_DIR_STATS`/`GET_DIR_STATS` 对非目录文件返回值由 `ENOTDIR (20)` 修正为 `EINVAL (22)`，解除 `LocalStorageFileProvider` 写入阻塞；真机实测「新建空白图像」编辑画笔保存与「扫描文稿」120 FPS 取景→拍摄→保留→生成 PDF 全链路畅通。
 
-- [ ] **P3-8i. Apple 生态内容商店类 App 联网页面适配（游戏 / 播客 / 图书）**（`inject_store26.m` / `etc/inject.conf`）
-  - [ ] **游戏（Games）前几个页面无法连接**：排查 `Games` / `gamed` 的 `AMS` 签名、Media Token、storefront 及 `amp-api` 连通性。
-  - [ ] **播客（Podcasts）部分页面无法连接**：排查 `Podcasts` 若干无法连接页面的 `AMS` 签名、Token、storefront 或 HTTP/3 兼容问题。
-  - [ ] **图书（Books）书店页面异常**：排查 `Books` 书店页面的 `AMS` 签名、storefront 与 `amp-api` 加载问题。
+- [x] **P3-8i. Apple 生态内容商店类 App 联网页面适配（游戏 / 播客 / 图书 / 提示）**（`inject_store26.m` / `etc/inject.conf` / `LaunchDaemons`，Wave 95c）
+  - [x] **游戏（Games）前几个页面无法连接**：[inject_store26.m](file:///H:/nx789j-hakios-sysopt/userland/inject_store26.m) 与 `etc/inject.conf` 覆盖 `Games`/`gamed` 并按需净化恢复 `com.apple.gamesaved`；真机实测主页/Arcade/Friends 三页全通。
+  - [x] **播客（Podcasts）部分页面无法连接**：`inject_store26.m` 与 `etc/inject.conf` 纳入 `Podcasts`；真机实测主页与新发现页内容正常加载。
+  - [x] **图书（Books）书店页面异常**：`inject_store26.m` 与 `etc/inject.conf` 纳入 `Books`/`bookassetd`，并按需净化恢复 `com.apple.bookassetd`/`com.apple.bookdatastored`；真机实测主页与书店精选专题正常加载。
+  - [x] **提示（Tips）App 不可用**：按需净化恢复 `com.apple.tipsd`；真机实测「提示」App 导览与 iOS 26 新功能专题正常显示且空闲 0% CPU。
 
-- [ ] **P3-8j. 系统内置协同与工具类 App 适配（提醒事项 / 家庭 / 查找非 SEP 功能）**（`sysopt_rootfs_patch.py` / `LaunchDaemons` / `inject_store26.m`）
-  - [ ] **提醒事项（Reminders）异常**：排查 `remindd`、本地数据库/iCloud 同步及关联守护进程状态。
-  - [ ] **家庭（Home）异常**：排查家庭 App 故障并评估 `com.apple.homed`（v56 CloudKit 风暴治理中被禁用）按需安全恢复边界。
-  - [ ] **查找（Find My）非 SEP 功能**：排查并恢复查找 App 中不依赖 SEP 硬件的功能与相关守护进程/定位展示链路。
+- [x] **P3-8j. 系统内置协同与工具类 App 适配（提醒事项 / 家庭 / 查找非 SEP 功能）**（`sysopt_rootfs_patch.py` / `LaunchDaemons` / `inject_store26.m`，Wave 95c）
+  - [x] **提醒事项（Reminders）异常**：按需净化恢复 `com.apple.remindd` 并纳入 `inject_store26.m` iCloud 身份/BAA 兼容；真机实测列表面板正常且点击 `+` 正常打开新建提醒编辑页。
+  - [x] **家庭（Home）异常**：在 `sysopt_rootfs_patch.py` 安全按需净化恢复 `com.apple.homed`（剥离高耗电触发源，实测空闲 `0.0%` CPU）并纳入 `inject_store26.m`；真机实测离开模糊日出卡死界面进入原厂 E2EE 校验流。
+  - [x] **查找（Find My）非 SEP 功能**：按需净化恢复 `findmydeviced`/`fmflocatord`/`searchpartyd` 并为 `FindMy`/`searchpartyd`/`findmylocated`/`findmydeviced`/`fmflocatord` 补齐 `inject_store26.m` 鉴权与身份对齐；真机实测「设备」（实时地图 + 账号下 `iMac`/`MacBook Pro` 列表）、「物品」（地图 + 添加物品）与「我」（位置定位）全通。
 
-- [ ] **P3-8k. 第三方应用专项：Triangle 卡第一屏排查**
-  - [ ] **Triangle 卡第一屏**：真机复现并采集进程栈、`NativeMetal` vs `m2v` A/B 对照、日志与网络/权限状态，定位卡死首屏的根因并修复。
+- [x] **P3-8k. 第三方应用专项：Triangle 卡第一屏排查**
+  - [x] **Triangle 卡第一屏（确认为设计如此）**：真机与源码核实 `com.redwood.triangle` 为内置的 10 帧静态 Metal 启动自检工具（渲染蓝底橙色静止三角形，`LAYER_RC=0`），首屏静止属正常预期而非卡死。
 
 - [ ] **P4-9. 相机影像全链路对齐原厂（置底最后处理）**（`cam3ad` / `hakios_dada_camera.c` / `camera_*`）
   - **目标**：严格遵循 [CAMERA_STOCK_PARITY_RULES.md](cam_eval/CAMERA_STOCK_PARITY_RULES.md)，补齐主摄 OIS 光学防抖闭环、户外逆光/极暗夜景/人像及 M4 OFE+IPE 参数包对齐原厂（5 级同 RAW 对账 `SSIM >= 0.92`, `ΔE00 < 2.5`；需真机连线同步采集原厂安卓同机位 RAW）。
@@ -297,3 +298,6 @@
 - **2027-01-01（Wave-84 微信扫码 `EXC_BAD_INSTRUCTION (SIGILL)` 闪退根治 — 将 App Store 进程 `hw.cpufamily` 从含 SME 的 A19 修正为无 SME 的 A17 Pro）**：
   - **根因实证**：解析微信 MetricKit `MXDiagnostic` 崩溃栈并从运行中进程读取 FairPlay 解密后的 `WeChatDylib` 反汇编证实：扫码神经网络推理库在 `+0x0069bbd4` 执行了 ARMv9 SME 指令 **`smstart`（`d503477f`）+ `cntb x9` + `smstop`** 引发 `SIGILL`；其上游判定函数 `+0x0069eeec` 不检查 `hw.optional.arm.FEAT_SME=0`，而是直接比对 6 个含 SME 的 Apple `hw.cpufamily` 常量（含 `CPUFAMILY_ARM_TILOS = 0x01d7a72b`）。而 Wave-57d（[app-stock-parity-w57d.patch](file:///H:/nx789j-hakios-sysopt/patches/xnu-12377/app-stock-parity-w57d.patch)）恰将 App Store 进程看到的 `hw.cpufamily` 伪装为 `CPUFAMILY_ARM_TILOS`（A19），与 SM8750 Oryon 无 SME 硬件冲突。
   - **修复与验证**：将 `bsd/kern/kern_mib.c` 中的 App Store 兜底 `cpufamily` 改为 **`CPUFAMILY_ARM_COLL`（Apple A17 Pro，`0x2876f5b5`）**——与 SM8750 Oryon 用户态 ARMv8.6-A 指令集（`FP16`/`FHM`/`DotProd`/`BF16`/`I8MM`/`LSE2`/`BTI`，无 SME）100% 对齐且仍保留原厂 iPhone 身份以兼容银行防越狱检测；同步更新 [build_kernel_perf1.sh](file:///H:/nx789j-hakios-sysopt/scripts/kernel/build_kernel_perf1.sh) 刷新门禁并在 [test_effaceable_sec_w6_host.py](file:///H:/nx789j-hakios-sysopt/scripts/kernel/test_effaceable_sec_w6_host.py) 锁定禁止使用任何含 SME 的 `CPUFAMILY_ARM_*` 家族。426/426 ASan+TSan 宿主机门禁全绿、增量编链 `kernel cd7e66ab`（反汇编确认 `kern_mib.o` 输出 `0x2876f5b5`）+ 复用打包 `vboot 5259c461` 刷机后，真机手动实测微信扫一扫正常无闪退。
+- **2027-01-01（Wave-95/95c 系统内置 App 11 项全量修复闭环 — `P3-8h..P3-8k`，`vboot 8a532911` / `kernel ab85f1af` / `libNativeMetalA830.dylib dbab7d43`）**：
+  - **四组精准根治**：① **照片画笔标记 & CoreImage `-fcikernel`**：[inject_fp26.c](file:///H:/nx789j-hakios-sysopt/userland/inject_fp26.c) 新增 Role 6 修复 `assetsd` 在 HFS+ `RENAME_SECLUDE` 报 `EBUSY (16)` 导致编辑变灰白 `(!)`；[NativeAdrenoMetalV2.mm](file:///H:/unixnu-work/NativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm) 补齐 `RETR/ARGR` 公开元数据反射回退并将 `NM_AIR_STAGE_EXTERN`（`TYPE=5`）对齐 Apple 私有 `MTLFunctionTypeExtern (4)`（隔离出 `functionNames`/`newFunctionWithName:` 仅走 `externFunctionNames`/`newExternFunctionWithName:`），打通 `SixChannelComposite` 走 `MTLCompiler req 5` 精确像素合成（消除笔触丢失与纯白矩形）；② **预览新建与扫描**：[hfs_readwrite.c](file:///H:/nx789j-hakios-sysopt/patches/xnu-12377/added/bsd/hfs/hfs_readwrite.c) 将 `HFS_APFSIOC_*_DIR_STATS` 对非目录文件返回值改为 `EINVAL (22)`，解除 `LocalStorageFileProvider` 写入静默失败；③ **生态商店与系统协同 App**：[inject_store26.m](file:///H:/nx789j-hakios-sysopt/userland/inject_store26.m) 与 `etc/inject.conf`（`2,890 B < 4,000 B`）扩展覆盖 `Games`/`gamed`/`Podcasts`/`Books`/`bookassetd` 与 `remindd`/`homed`/`FindMy`/`searchpartyd`/`findmylocated`/`findmydeviced`/`fmflocatord`，并在 [pack_t155_full_platform.py](file:///H:/nx789j-hakios-sysopt/scripts/pack/pack_t155_full_platform.py) / [sysopt_rootfs_patch.py](file:///H:/nx789j-hakios-sysopt/scripts/pack/sysopt_rootfs_patch.py) 按需净化恢复 11 个原厂守护进程（`xpc-sink 69/128` 零冲突、补齐 12 项 Jetsam 预算）；④ **RedwoodTriangle（`P3-8k`）**：确认为内置 10 帧静态 Metal 启动自检程序（`LAYER_RC=0`），按设计工作正常。
+  - **门禁与真机终验**：6/6 宿主机测试套件 + 2 个 `xnu-clang` arm64e `-Werror` 冒烟 + `NativeMetal` 37+51 Rust 单测 / `pm4_a740_test` A8XX + `apfsck -cw CLEAN` / `754/754` 清点全绿（`run_all_host_tests.py` `discovered=270, other=0`）；Slot A（`retry=1`）全量回读刷机冷启实测 11/11 项全通（照片 3 笔黑色画笔全彩锐利合成进 `455,920 B` `FullSizeRender.heic` 且再次编辑正常、查找“设备”页实显账号下 `iMac`/`MacBook Pro` 与实时定位、提醒事项 `+` 正常新建、家庭/游戏/播客/图书/提示/Watch 表盘/预览新建与扫描全通），静置巡检全部恢复的守护进程均 `0.0%` CPU、`IPS_COUNT=0`。

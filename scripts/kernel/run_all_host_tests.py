@@ -201,7 +201,7 @@ def classify_subsystem(rel_path: str) -> str:
         return "dualboot"
     if low.startswith("scripts/gpu2/") or "_gpu_" in name or "metallib" in name:
         return "gpu"
-    if low.startswith("scripts/cam_eval/") or any(k in name for k in ("_cam", "spectra", "af_t153", "iris_", "vision_mrc", "udc_")):
+    if low.startswith("scripts/cam_eval/") or any(k in name for k in ("_cam", "spectra", "af_t153", "iris_", "vision_mrc", "udc_", "avc26")):
         return "cam"
     if any(k in name for k in ("_bb_", "mpss", "ipa_v55", "ipsec_", "commcenter", "voice_audio")):
         return "bb"
@@ -211,7 +211,7 @@ def classify_subsystem(rel_path: str) -> str:
         return "bt"
     if any(k in name for k in ("usb", "nfc_", "battmgr", "battery_telemetry", "battery_bypass", "haptic", "bl_haptic")):
         return "usb"
-    if any(k in name for k in ("store26", "ne26", "fp_persona", "fairplay_", "fpdec_", "jb_t114", "poster_", "settings_", "cjk_")):
+    if any(k in name for k in ("store26", "store_switch", "ne26", "fp_persona", "fairplay_", "fpdec_", "jb_t114", "poster_", "settings_", "cjk_")):
         return "store"
     if any(k in name for k in ("sysopt", "fb_", "wifi_", "wcn7860", "fan_", "ufs_", "hfs_", "xpc_sink", "hotd_", "shutdown", "bright_power", "power_ufs", "rpmh_", "touch_", "hid_", "pack_trial", "periph_", "system_full", "t109_", "p0_t123", "p1_t124", "b1_anim", "swift_clock", "display_parity", "therm_bg_parity", "game_pace", "shoulder_trigger", "timebase_compat", "thp_gsi", "thpd", "hakios_scm")):
         return "sysopt"

@@ -409,26 +409,23 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.replicatorservices",
     "com.apple.carkit.dnd.service",
     "com.apple.nearbyd.xpc.nearbyinteraction",
-    # Tier 2: High-frequency >=3x absent Apple daemons/HW (57 hits)
+    # Tier 2: High-frequency >=3x absent Apple daemons/HW (57 hits; homed/searchpartyd restored on-demand in Wave 95)
     "com.apple.wifip2pd",
     "com.apple.proactive.PersonalizationPortrait.SocialHighlight",
     "com.apple.biome.compute.publisher.service",
     "com.apple.assistant.settings",
     "com.apple.transparencyd",
     "com.apple.coreduetd.knowledge",
-    "com.apple.homed.xpc",
     "com.apple.nearbyd.xpc.nearbyinteraction.observer",
-    "com.apple.icloud.searchpartyd.ownersession",
     "com.apple.spaceattributiond",
     "com.apple.NPKCompanionAgent.library",
     "com.apple.carkit.service",
     "com.apple.biomesyncd.sync",
     "com.apple.coreduetd.people",
     "com.apple.photoanalysisd",
-    # Tier 3: 2x absent daemons (18 hits; com.apple.CallHistorySyncHelper restored on-demand in Wave 93 for FaceTime/Phone Recents DB)
+    # Tier 3: 2x absent daemons (18 hits; CallHistorySyncHelper restored W93, searchpartyd restored W95)
     "com.apple.audioanalyticsd",
     "com.apple.CarPlayApp.non-launching-service",
-    "com.apple.icloud.searchpartyd.beaconmanager",
     "com.apple.ScreenTimeAgent.private",
     "com.apple.sirittsd",
     "com.apple.mediaanalysisd.analysis",
@@ -440,9 +437,6 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.routined.safetyMonitor",
     "com.apple.carkit.reconnectiontime.service",
     "com.apple.carkit.app.service",
-    "com.apple.icloud.searchpartyd.securelocations",
-    "com.apple.icloud.searchpartyd.finderstatemanager",
-    "com.apple.icloud.searchpartyd.beaconmanager.simplebeacon",
     "com.apple.biome.ContextSync",
     "com.apple.proactive.PersonalizationPortrait.QuickType",
     "com.apple.proactive.infoSuggestion.xpc",
@@ -450,16 +444,14 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.spotlightknowledged",
 )
 # Wave 34: Verified ownerless/disabled-daemon MachServices from v58-wave31/32/33 live COM6 cold-boot
-# forensics (0 collisions across 1,536 active stage_root MachServices; cuts v58-wave33 failed_lookup
-# from 117 -> 65, -44.4% while leaving all active/dynamic/forbidden services 100% untouched).
-# Requires pandora_sink MAX_SERVICES=128 (13 base + 42 W30 + 28 W34 = 83 <= 128, 45 headroom).
+# forensics (0 collisions across active stage_root MachServices; remindd/findmydeviced/gamed/searchparty
+# restored on-demand in Wave 95).
 XPC_SINK_WAVE34_MAX_SERVICES = 128
 XPC_SINK_WAVE34_IMMEDIATE_SERVICES = (
     # Tier 1: Repeated disabled-daemon / absent-daemon boot storms (w33: 35 hits)
     "com.apple.Maps.MapsSync.store",
     "com.apple.ScreenTimeAgent.persistence",
     "com.apple.maps.destinationd.sources",
-    "com.apple.remindd",
     "com.apple.trial.status",
     "com.apple.geoanalyticsd",
     "com.apple.diagnosticservicesd",
@@ -469,14 +461,10 @@ XPC_SINK_WAVE34_IMMEDIATE_SERVICES = (
     # Tier 2: Verified 1x recurring absent daemons across w31/w32/w33 (w33: 11 hits)
     "com.apple.ScreenTimeAgent.communication",
     "com.apple.oscard",
-    "com.apple.icloud.findmydeviced",
     "com.apple.nanoappregistry.workspace",
-    "com.apple.gamed",
     "com.apple.uiintelligencesupport.agent",
     "com.apple.atc.xpc",
     "com.apple.notifications.logging",
-    "com.apple.searchparty.managedperipheral",
-    "com.apple.SecureBackupDaemon.concurrent",
     "com.apple.accessibility.heard",
     "com.apple.osanalytics.osanalyticshelper",
     "com.apple.watchpresenced",
@@ -498,6 +486,17 @@ XPC_SINK_FORBIDDEN_EXACT = frozenset({
     "com.apple.gpsd",
     "com.apple.proactive.FaceSuggestions.xpc",
     "com.apple.CallHistorySyncHelper",
+    "com.apple.SecureBackupDaemon.concurrent",
+    "com.apple.gamed",
+    "com.apple.remindd",
+    "com.apple.homed.xpc",
+    "com.apple.icloud.findmydeviced",
+    "com.apple.icloud.searchpartyd.ownersession",
+    "com.apple.icloud.searchpartyd.beaconmanager",
+    "com.apple.icloud.searchpartyd.securelocations",
+    "com.apple.icloud.searchpartyd.finderstatemanager",
+    "com.apple.icloud.searchpartyd.beaconmanager.simplebeacon",
+    "com.apple.searchparty.managedperipheral",
 })
 XPC_SINK_FORBIDDEN_SUBSTRINGS = (
     "-idswake",
@@ -2531,6 +2530,69 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  CallHistorySyncHelper sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{len(allowed)}}/{{len(orig_ms)}} MachService, 0 collisions, RunAtLoad=False, KeepAlive=False, EnablePressuredExit=True)")
 PYCALLHIST
 
+# 3a-1b7. Wave-95 (P3-8h/i/j): Restore & sanitize 11 stock 23G90 system-app LaunchDaemons strictly on-demand
+#         (Watch gallery: nanotimekitcompaniond/nanoprefsyncd; Tips/Books/Games: tipsd/bookassetd/bookdatastored/gamesaved;
+#          Reminders/Home/FindMy non-SEP: remindd/homed/findmydeviced/fmflocatord/searchpartyd; 0 push/BT/wake LaunchEvents, 0 collisions)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" "$SYNC/scripts/pack" <<'PYAPPDAEMONS'
+import os, plistlib, subprocess, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+apfs_tool = Path(sys.argv[3])
+sys.path.insert(0, sys.argv[4])
+import sysopt_rootfs_patch as srp  # noqa: E402
+
+ld_dir = stage / "LaunchDaemons"
+la_dir = stage / "LaunchAngels"
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+env = dict(os.environ, APFS_TOOL_VOLUME="0")
+
+def read_stock_plist(fname: str) -> bytes:
+    cached = ro_bb_re / "extracted" / fname
+    if cached.is_file():
+        return cached.read_bytes()
+    assert dmg.is_file(), f"Missing {{cached}} and {{dmg}}"
+    r = subprocess.run(
+        [str(apfs_tool), "cat", str(dmg), f"/System/Library/LaunchDaemons/{{fname}}"],
+        capture_output=True, env=env, check=True,
+    )
+    return r.stdout
+
+def check_no_collisions(fname: str, kept_svcs: set[str]) -> None:
+    for d in (ld_dir, la_dir):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.plist")):
+            if p.name in (fname, "com.redwood.xpc-sink.plist", "com.apple.jetsamproperties.V53.plist"):
+                continue
+            od = plistlib.loads(p.read_bytes())
+            if od.get("Disabled") is True:
+                continue
+            oms = od.get("MachServices")
+            if isinstance(oms, dict):
+                ov = kept_svcs & set(oms.keys())
+                assert not ov, f"{{fname}} MachService collision with {{d.name}}/{{p.name}}: {{sorted(ov)}}"
+
+for fname in srp.STOCK_ONDEMAND_APP_DAEMON_FILES:
+    raw = read_stock_plist(fname)
+    sanitized, rep = srp.patch_stock_ondemand_app_daemon_plist(raw)
+    check_no_collisions(fname, set(rep["kept_services"]))
+    dst = ld_dir / fname
+    dst.write_bytes(sanitized)
+    os.chmod(dst, 0o644)
+    print(f"  {{rep['label']}} sanitized on-demand staged OK (kept={{len(rep['kept_services'])}}, dropped={{len(rep['dropped_services'])}}, 0 collisions)")
+
+# Also refresh stock 23G90 com.apple.homed.plist (sanitized strictly on-demand, local HomeKit/Matter XPC only)
+hm_raw = read_stock_plist("com.apple.homed.plist")
+hm_san, hm_rep = srp.patch_homed_plist(hm_raw)
+check_no_collisions("com.apple.homed.plist", set(hm_rep["kept_services"]))
+hm_dst = ld_dir / "com.apple.homed.plist"
+hm_dst.write_bytes(hm_san)
+os.chmod(hm_dst, 0o644)
+print(f"  com.apple.homed sanitized on-demand staged OK (kept={{hm_rep['mach_services_kept']}}, 0 collisions)")
+PYAPPDAEMONS
+
 # 3a-1c. Default-on P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm & audiomxd SIGTRAP)
 if [ -n "{audiomxd_remote_str}" ]; then
   test -s "{audiomxd_remote_str}"
@@ -2560,9 +2622,10 @@ old_fp_entry_v3 = (
 )
 old_fp_entry_v4 = old_fp_entry_v3 + " VoiceMemos"
 old_fp_entry_v5 = old_fp_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"
+old_fp_entry_v6 = old_fp_entry_v5 + " com.apple.DocumentManager.Service"
 old_fp_entry_v2 = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
 old_fp_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
-fp_entry = old_fp_entry_v5 + " com.apple.DocumentManager.Service"
+fp_entry = old_fp_entry_v6 + " assetsd"
 bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
 amx_entry = "/redwood/lib/libredwood26_audiomxd.dylib audiomxd"
 old_settings_entry = "/redwood/lib/libredwood26_settings.dylib Preferences"
@@ -2580,7 +2643,9 @@ if settings_entry_v29 not in ic_txt:
     else:
         ic_txt = ic_txt + " ; " + settings_entry_v29
 if fp_entry not in ic_txt:
-    if old_fp_entry_v5 in ic_txt:
+    if old_fp_entry_v6 in ic_txt:
+        ic_txt = ic_txt.replace(old_fp_entry_v6, fp_entry, 1)
+    elif old_fp_entry_v5 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v5, fp_entry, 1)
     elif old_fp_entry_v4 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v4, fp_entry, 1)
@@ -2616,43 +2681,46 @@ store_entry_w37 = store_entry_w36 + " syncdefaultsd gamed"
 store_entry_w38 = store_entry_w37 + " icloudmailagent"
 store_entry_w39 = store_entry_w38 + " mstreamd"
 store_entry_w40 = store_entry_w39 + " identityservicesd"
+store_entry_w41 = store_entry_w40 + " Games Podcasts Books bookassetd remindd homed findmylocated findmydeviced fmflocatord FindMy searchpartyd"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
 avc_entry = "/redwood/lib/libredwood26_avc.dylib avconferenced"
-if store_entry_w40 not in ic_txt:
-    if store_entry_w39 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w39, store_entry_w40, 1)
+if store_entry_w41 not in ic_txt:
+    if store_entry_w40 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w40, store_entry_w41, 1)
+    elif store_entry_w39 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w39, store_entry_w41, 1)
     elif store_entry_w38 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w38, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w38, store_entry_w41, 1)
     elif store_entry_w37 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w37, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w37, store_entry_w41, 1)
     elif store_entry_w36 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w36, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w36, store_entry_w41, 1)
     elif store_entry_w35 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w35, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w35, store_entry_w41, 1)
     elif store_entry_w34 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w34, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w34, store_entry_w41, 1)
     elif store_entry_w33 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w33, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w33, store_entry_w41, 1)
     elif store_entry_w32 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w41, 1)
     elif store_entry_w31 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w41, 1)
     elif store_entry_w22 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w41, 1)
     elif store_entry_w21 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w41, 1)
     elif store_entry in ic_txt:
-        ic_txt = ic_txt.replace(store_entry, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(store_entry, store_entry_w41, 1)
     elif old_store_entry_v2 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w41, 1)
     elif old_store_entry_v1 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w40, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w41, 1)
     else:
-        ic_txt = ic_txt + " ; " + store_entry_w40
+        ic_txt = ic_txt + " ; " + store_entry_w41
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
@@ -2678,6 +2746,7 @@ assert store_entry_w37 in ic_txt
 assert store_entry_w38 in ic_txt
 assert store_entry_w39 in ic_txt
 assert store_entry_w40 in ic_txt
+assert store_entry_w41 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
 assert avc_entry in ic_txt
