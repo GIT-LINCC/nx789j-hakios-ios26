@@ -5518,7 +5518,10 @@ rw_posix_loopback_http(const char *method, const char *url_cstr, const char *con
 			if (pr < 0 && errno == EINTR) {
 				continue;
 			}
-			if (pr <= 0) {
+			if (pr == 0) {
+				continue;
+			}
+			if (pr < 0) {
 				close(fd);
 				return nil;
 			}
@@ -5595,7 +5598,10 @@ rw_posix_loopback_http(const char *method, const char *url_cstr, const char *con
 				if (pr < 0 && errno == EINTR) {
 					continue;
 				}
-				if (pr <= 0) {
+				if (pr == 0) {
+					continue;
+				}
+				if (pr < 0) {
 					close(fd);
 					return nil;
 				}
@@ -5640,7 +5646,10 @@ rw_posix_loopback_http(const char *method, const char *url_cstr, const char *con
 			if (pr < 0 && errno == EINTR) {
 				continue;
 			}
-			if (pr <= 0) {
+			if (pr == 0) {
+				continue;
+			}
+			if (pr < 0) {
 				break;
 			}
 			continue;

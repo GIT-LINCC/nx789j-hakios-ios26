@@ -3050,10 +3050,12 @@ assert sapd_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/sapd-ios"] is
 ani_pl = plistlib.loads(Path(sys.argv[7]).read_bytes())
 assert ani_pl["Label"] == "com.redwood.anisetted"
 assert ani_pl["RunAtLoad"] is True and ani_pl["EnablePressuredExit"] is False
+assert ani_pl["ProcessType"] == "Interactive"
 assert ani_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
 nac_pl = plistlib.loads(Path(sys.argv[11]).read_bytes())
 assert nac_pl["Label"] == "com.redwood.nacd"
 assert nac_pl["RunAtLoad"] is False and nac_pl["EnablePressuredExit"] is False
+assert nac_pl["ProcessType"] == "Interactive"
 assert nac_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
 cm_pl = plistlib.loads(Path(sys.argv[8]).read_bytes())
 assert cm_pl["Label"] == "com.redwood.clashmgr"

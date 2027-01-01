@@ -428,7 +428,12 @@ def gate1_static_and_lf() -> None:
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
     assert "<key>EnablePressuredExit</key>\n\t<false/>" in aptxt
     assert "<key>RunAtLoad</key>\n\t<true/>" in aptxt
+    assert "<key>ProcessType</key>\n\t<string>Interactive</string>" in aptxt
     assert "<key>ThrottleInterval</key>\n\t<integer>1</integer>" in aptxt
+    nac_plist = REPO / "userland/com.redwood.nacd.plist"
+    assert nac_plist.is_file() and b"\r\n" not in nac_plist.read_bytes()
+    nptxt = nac_plist.read_text(encoding="utf-8")
+    assert "com.redwood.nacd" in nptxt and "<key>ProcessType</key>\n\t<string>Interactive</string>" in nptxt
     assert "listen(lfd, 64)" in amtxt and "g_async_workers" in amtxt and "rw_try_acquire_async_worker" in amtxt
     assert 'access("/private/var/hakios_sapd/anisette_url.txt", F_OK) != 0' in amtxt
     assert "rw_anisette_parse_loopback_url" in mtxt and "rw_http1_parse_response" in mtxt
