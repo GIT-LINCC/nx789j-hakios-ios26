@@ -745,6 +745,7 @@ public:
 	uint32_t        fStatSwapWaitBusy;      /* non-blocking SwapWait -> kIOReturnBusy count */
 	uint32_t        fStatSwapWaitSync;      /* blocking SwapWait calls */
 	uint32_t        fStatSwapWaitSyncTimeout; /* blocking SwapWait calls that hit 12 ms ceiling */
+	uint32_t        fGpuNotDoneStreak;        /* Wave-96: consecutive MiniIOSurfaceDrawn timeouts for COM6 rate-limit */
 	uint64_t        fRetireGen, fRetireDoneGen;
 	bool            fRetireStarted;
 	static void latchReaperMain(void * self, wait_result_t result);
@@ -2393,6 +2394,14 @@ fb_stale_wait_budget_ms(uint32_t hz, uint32_t stale_streak)
 }
 /* ---- End adaptive stale-surface wait budget ---------------------------------------------------- */
 
+/* ---- Pure Wave-96 GPU-not-done COM6 log rate-limiter (host-testable, FP_ARITH=0) -------------- */
+static inline bool
+fb_should_log_gpu_not_done_w96(uint32_t streak)
+{
+	return streak <= 8u || (streak & 63u) == 0u;
+}
+/* ---- End pure Wave-96 GPU-not-done COM6 log rate-limiter -------------------------------------- */
+
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t updatedMask)
@@ -2458,15 +2467,29 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 		fShown[slot].drawn = curDrawn;
 	}
 	fLayerDrawnOkMask = 0u;
+	bool anyGpuNotDone = false;
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL) {
+			uint64_t layerWaitBegan = mach_absolute_time();
 			if (MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
 				fLayerDrawnOkMask |= (1u << layer);
 			} else {
-				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
-				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+				anyGpuNotDone = true;
+				uint64_t waitedNs = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time() - layerWaitBegan, &waitedNs);
+				if (fGpuNotDoneStreak < 0xffffffffu) {
+					fGpuNotDoneStreak++;
+				}
+				if (fb_should_log_gpu_not_done_w96(fGpuNotDoneStreak)) {
+					IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %llu ms (%llu us, limit %u ms, streak %u); shown as it is\n",
+					    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)),
+					    waitedNs / NSEC_PER_MSEC, waitedNs / NSEC_PER_USEC, SWAP_GPU_MS, fGpuNotDoneStreak);
+				}
 			}
 		}
+	}
+	if (!anyGpuNotDone) {
+		fGpuNotDoneStreak = 0u;
 	}
 	uint64_t gpuWait = mach_absolute_time() - began;
 	fStatWaiting += gpuWait;

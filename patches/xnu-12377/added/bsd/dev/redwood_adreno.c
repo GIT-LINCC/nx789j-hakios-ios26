@@ -3154,6 +3154,7 @@ extern void dada_gpu_unmap(uint64_t address, uint64_t size);
 extern void dada_gpu_to_memory(void *start, uint64_t size);
 extern bool dada_gpu_done(uint32_t fence);
 extern uint32_t dada_gpu_last(void);
+extern uint32_t dada_gpu_completed_on(uint32_t ring);
 extern void dada_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 extern uint32_t dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 extern void dada_gpu_report(const char *why);
@@ -3589,6 +3590,18 @@ redwood_gpu_last(void)
 		return dada_gpu_last();
 	}
 	return gpu_fence;
+}
+
+uint32_t
+redwood_gpu_completed_on(uint32_t ring)
+{
+	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+
+	if (DADA) {
+		return dada_gpu_completed_on(ring);
+	}
+	to_memory((vm_offset_t)word, 4);
+	return *word;
 }
 
 /* The core is to write down what time it is: at one end of submission `fence`. */

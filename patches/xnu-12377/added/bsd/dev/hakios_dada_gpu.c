@@ -2911,6 +2911,16 @@ dada_gpu_last_on(uint32_t ring)
 	return last_ticket[ring & 1];
 }
 
+uint32_t dada_gpu_completed_on(uint32_t ring);
+uint32_t
+dada_gpu_completed_on(uint32_t ring)
+{
+	if (!preempt_on) {
+		return scratch_read32(FENCE_AT);
+	}
+	return scratch_read32(RING_FENCE_AT(ring & 1u));
+}
+
 /* whether there are two rings (boot-arg dadagpu_preempt, and it came up) */
 bool dada_gpu_rings(void);
 bool

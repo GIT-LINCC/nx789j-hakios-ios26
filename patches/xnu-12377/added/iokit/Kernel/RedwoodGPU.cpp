@@ -74,6 +74,7 @@ uint32_t redwood_gpu_submit(const uint64_t * addresses, const uint32_t * words, 
 extern uint32_t gpu_log;
 bool redwood_gpu_done(uint32_t fence);
 uint32_t redwood_gpu_last(void);
+uint32_t redwood_gpu_completed_on(uint32_t ring);
 void redwood_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void redwood_gpu_report(const char * why);
 bool redwood_gpu_recover(void);
@@ -256,8 +257,203 @@ struct redwood_worked {
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (redwood_gpu_...) */
-static bool gGPUReported;
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+
+/* BEGIN REDWOOD_GPU_HANG_CORE */
+/*
+ * Wave-96 per-ring self-healing GPU hang tracker (host-testable, FP_ARITH=0):
+ *
+ * Replaces the legacy permanent global hang-reported latch that poisoned ALL kernel GPU waits
+ * (MiniIOSurfaceDrawn, Ring-0/1 sync, kMsmWaitFence, freeBuffer) forever after any single
+ * >=1000 ms timeout on SM8750 (where `dada_gpu_recover()` returns false), even when hardware
+ * resumed retiring fences milliseconds later.
+ *
+ * Invariants:
+ *   1. Per-ring isolation: Ring 0 (compositor) and Ring 1 (client apps) track hung state
+ *      independently; a Ring-1 shader stall never breaks Ring-0 display synchronization.
+ *   2. Forward-progress guard: a >=1000 ms timeout latches hung ONLY if `end_done == start_done`
+ *      (zero fences retired on that ring during the entire wait).
+ *   3. Lock-free ABA-free auto-heal: even/odd epoch `state` (`odd = hung`, `even = healthy`)
+ *      auto-clears the instant hardware advances past `snap_done` or completes `stuck_fence`.
+ *   4. Diagnostic rate-limit: caps `redwood_gpu_report()` to <=1 per 5 s (max 16 per boot).
+ */
+#define REDWOOD_GPU_HANG_RINGS          2u
+#define REDWOOD_GPU_HANG_REPORT_MAX     16u
+#define REDWOOD_GPU_HANG_COOLDOWN_NS    5000000000ULL
+
+struct redwood_gpu_ring_hang {
+	uint32_t state;                 /* even=healthy, odd=hung (atomic ABA-free epoch) */
+	uint32_t stuck_fence;           /* fence that timed out when hung was latched (0=ring-full) */
+	uint32_t snap_done;             /* hardware completed fence on this ring when latched */
+	uint32_t latch_count;           /* diagnostic: total times latched on this ring */
+	uint32_t heal_count;            /* diagnostic: total times auto-healed on this ring */
+	uint32_t busy_skip_count;       /* diagnostic: >=1s timeouts skipped due to forward progress */
+};
+
+static inline uint32_t
+redwood_gpu_hang_ring_for_fence(uint32_t fence, bool dual_ring)
+{
+	return dual_ring ? (fence & 1u) : 0u;
+}
+
+static inline bool
+redwood_gpu_hang_fence_advanced(uint32_t cur_done, uint32_t snap_done)
+{
+	return cur_done != snap_done && (int32_t)(cur_done - snap_done) > 0;
+}
+
+static inline bool
+redwood_gpu_hang_fence_done(uint32_t cur_done, uint32_t target_fence)
+{
+	return target_fence == 0u || (int32_t)(cur_done - target_fence) >= 0;
+}
+
+static inline bool
+redwood_gpu_hang_check_or_heal(struct redwood_gpu_ring_hang * rings, uint32_t ring,
+    uint32_t cur_done, bool * healed_out, uint32_t * old_snap_out, uint32_t * old_target_out)
+{
+	if (healed_out != NULL) {
+		*healed_out = false;
+	}
+	if (rings == NULL || ring >= REDWOOD_GPU_HANG_RINGS) {
+		return false;
+	}
+	struct redwood_gpu_ring_hang * st = &rings[ring];
+	uint32_t s = __atomic_load_n(&st->state, __ATOMIC_ACQUIRE);
+	if ((s & 1u) == 0u) {
+		return false;
+	}
+	uint32_t snap = __atomic_load_n(&st->snap_done, __ATOMIC_RELAXED);
+	uint32_t target = __atomic_load_n(&st->stuck_fence, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	uint32_t s2 = __atomic_load_n(&st->state, __ATOMIC_ACQUIRE);
+	if (s2 != s) {
+		return (s2 & 1u) != 0u;
+	}
+	if (redwood_gpu_hang_fence_advanced(cur_done, snap) ||
+	    (target != 0u && redwood_gpu_hang_fence_done(cur_done, target))) {
+		uint32_t expected = s;
+		if (__atomic_compare_exchange_n(&st->state, &expected, s + 1u, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			__atomic_fetch_add(&st->heal_count, 1u, __ATOMIC_RELAXED);
+			if (healed_out != NULL) {
+				*healed_out = true;
+			}
+			if (old_snap_out != NULL) {
+				*old_snap_out = snap;
+			}
+			if (old_target_out != NULL) {
+				*old_target_out = target;
+			}
+			return false;
+		}
+		return (expected & 1u) != 0u;
+	}
+	return true;
+}
+
+static inline bool
+redwood_gpu_hang_should_latch(struct redwood_gpu_ring_hang * rings, uint32_t ring,
+    uint32_t target_fence, uint32_t start_done, uint32_t end_done)
+{
+	if (rings == NULL || ring >= REDWOOD_GPU_HANG_RINGS) {
+		return false;
+	}
+	if (target_fence != 0u && redwood_gpu_hang_fence_done(end_done, target_fence)) {
+		return false;
+	}
+	if (redwood_gpu_hang_fence_advanced(end_done, start_done)) {
+		__atomic_fetch_add(&rings[ring].busy_skip_count, 1u, __ATOMIC_RELAXED);
+		return false;
+	}
+	return true;
+}
+
+static inline void
+redwood_gpu_hang_latch_locked(struct redwood_gpu_ring_hang * rings, uint32_t ring,
+    uint32_t target_fence, uint32_t snap_done)
+{
+	if (rings == NULL || ring >= REDWOOD_GPU_HANG_RINGS) {
+		return;
+	}
+	struct redwood_gpu_ring_hang * st = &rings[ring];
+	uint32_t s = __atomic_load_n(&st->state, __ATOMIC_RELAXED);
+	if ((s & 1u) != 0u) {
+		return;
+	}
+	__atomic_store_n(&st->snap_done, snap_done, __ATOMIC_RELAXED);
+	__atomic_store_n(&st->stuck_fence, target_fence, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&st->latch_count, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&st->state, s + 1u, __ATOMIC_RELEASE);
+}
+
+static inline void
+redwood_gpu_hang_clear_all_locked(struct redwood_gpu_ring_hang * rings)
+{
+	if (rings == NULL) {
+		return;
+	}
+	for (uint32_t r = 0u; r < REDWOOD_GPU_HANG_RINGS; r++) {
+		uint32_t s = __atomic_load_n(&rings[r].state, __ATOMIC_RELAXED);
+		if ((s & 1u) != 0u) {
+			__atomic_store_n(&rings[r].state, s + 1u, __ATOMIC_RELEASE);
+		}
+	}
+}
+
+static inline bool
+redwood_gpu_hang_report_allowed_locked(uint64_t now_ns, uint64_t * last_report_ns,
+    uint32_t * report_count)
+{
+	if (last_report_ns == NULL || report_count == NULL) {
+		return false;
+	}
+	if (*report_count >= REDWOOD_GPU_HANG_REPORT_MAX) {
+		return false;
+	}
+	if (*report_count != 0u && now_ns >= *last_report_ns &&
+	    (now_ns - *last_report_ns) < REDWOOD_GPU_HANG_COOLDOWN_NS) {
+		return false;
+	}
+	*last_report_ns = now_ns;
+	(*report_count)++;
+	return true;
+}
+/* END REDWOOD_GPU_HANG_CORE */
+
+static struct redwood_gpu_ring_hang gGPURingHang[REDWOOD_GPU_HANG_RINGS];
+static uint64_t gGPUHangLastReportNs;
+static uint32_t gGPUHangReportCount;
+
+static bool
+gpuRingIsHung(uint32_t ring)
+{
+	if (ring >= REDWOOD_GPU_HANG_RINGS) {
+		return false;
+	}
+	if ((__atomic_load_n(&gGPURingHang[ring].state, __ATOMIC_ACQUIRE) & 1u) == 0u) {
+		return false;
+	}
+	uint32_t cur_done = redwood_gpu_completed_on(ring);
+	bool healed = false;
+	uint32_t old_snap = 0u, old_target = 0u;
+	bool still_hung = redwood_gpu_hang_check_or_heal(gGPURingHang, ring, cur_done,
+	    &healed, &old_snap, &old_target);
+	if (healed) {
+		IOLog("RedwoodGPU: ring %u resumed forward progress (done %u -> %u, stuck target %u); waits re-enabled\n",
+		    ring, old_snap, cur_done, old_target);
+	}
+	return still_hung;
+}
+
+static bool
+gpuHangReportAllowedLocked(void)
+{
+	uint64_t now_ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	return redwood_gpu_hang_report_allowed_locked(now_ns, &gGPUHangLastReportNs, &gGPUHangReportCount);
+}
 /*
  * boot-arg gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's
  * 40-55 ms ones, widgets) has the window server's frames wait behind all of them. Every program but the window server
@@ -560,9 +756,11 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	if (redwood_gpu_done(fence)) {
 		return true;
 	}
-	if (milliseconds == 0 || __atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+	uint32_t ring = redwood_gpu_hang_ring_for_fence(fence, dada_gpu_rings());
+	if (milliseconds == 0 || gpuRingIsHung(ring)) {
 		return false;
 	}
+	uint32_t start_done = redwood_gpu_completed_on(ring);
 	uint64_t began = mach_absolute_time(), patience, spin_limit = 0;
 	bool done = false;
 
@@ -578,7 +776,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	/* Drop gGPULock once for the entire wait: redwood_gpu_done() reads the lock-free NC scratch fence. */
 	IOLockUnlock(gGPULock);
 	if (spin_limit != 0) {
-		while (!__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready()) {
+		while (!gpuRingIsHung(ring) && redwood_gpu_ready()) {
 			if (redwood_gpu_done(fence)) {
 				done = true;
 				break;
@@ -589,7 +787,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 			__asm__ volatile ("yield" ::: "memory");
 		}
 	}
-	for (uint32_t attempt = 0; !done && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready(); attempt++) {
+	for (uint32_t attempt = 0; !done && !gpuRingIsHung(ring) && redwood_gpu_ready(); attempt++) {
 		if (mach_absolute_time() - began >= patience) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
@@ -602,22 +800,32 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	IOLockLock(gGPULock);
 
 	if (done || redwood_gpu_done(fence)) {
+		(void) gpuRingIsHung(ring);
 		__atomic_fetch_add(&gGPUStat.waits, 1u, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&gGPUStat.waiting, mach_absolute_time() - began, __ATOMIC_RELAXED);
 		return true;
 	}
 	/*
-	 * A wait of a second or more that came to nothing: the core has stopped answering. What it
-	 * and its SMMU context say is put down, and then, with boot-arg gpu_recover=1, the core is
-	 * reset and started again, which gives up the submission that hung and leaves later ones
-	 * the core's own. Without that -- or if it does not work -- nothing is waited for again in
-	 * this run: a GPU that may yet write memory of ours is given nothing more. Either way this
-	 * wait has failed, and says so: the submission did not finish.
+	 * A wait of a second or more with ZERO forward progress on this ring: log diagnostics
+	 * (rate-limited), try recovery, and latch hung ONLY for this ring; gpuRingIsHung() clears
+	 * the latch lock-free the instant hardware resumes retiring fences on this ring.
 	 */
-	if (milliseconds >= 1000 && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
-		redwood_gpu_report("no answer");
-		bool still_dead = !redwood_gpu_recover();
-		__atomic_store_n(&gGPUReported, still_dead, __ATOMIC_RELEASE);
+	if (milliseconds >= 1000 && !gpuRingIsHung(ring)) {
+		uint32_t end_done = redwood_gpu_completed_on(ring);
+		if (redwood_gpu_hang_should_latch(gGPURingHang, ring, fence, start_done, end_done)) {
+			if (gpuHangReportAllowedLocked()) {
+				redwood_gpu_report("no answer");
+			}
+			if (redwood_gpu_recover()) {
+				redwood_gpu_hang_clear_all_locked(gGPURingHang);
+			} else {
+				redwood_gpu_hang_latch_locked(gGPURingHang, ring, fence, end_done);
+			}
+		}
+		if (redwood_gpu_done(fence)) {
+			(void) gpuRingIsHung(ring);
+			return true;
+		}
 	}
 	return false;
 }
@@ -634,9 +842,11 @@ gpuWaitLockFree(uint32_t fence, uint64_t timeout_us)
 	if (redwood_gpu_done(fence)) {
 		return true;
 	}
-	if (timeout_us == 0 || __atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+	uint32_t ring = redwood_gpu_hang_ring_for_fence(fence, dada_gpu_rings());
+	if (timeout_us == 0 || gpuRingIsHung(ring)) {
 		return false;
 	}
+	uint32_t start_done = redwood_gpu_completed_on(ring);
 	uint64_t began = mach_absolute_time(), patience, spin_limit = 0;
 	bool done = false;
 
@@ -650,7 +860,7 @@ gpuWaitLockFree(uint32_t fence, uint64_t timeout_us)
 		}
 	}
 	if (spin_limit != 0) {
-		while (!__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready()) {
+		while (!gpuRingIsHung(ring) && redwood_gpu_ready()) {
 			if (redwood_gpu_done(fence)) {
 				done = true;
 				break;
@@ -661,7 +871,7 @@ gpuWaitLockFree(uint32_t fence, uint64_t timeout_us)
 			__asm__ volatile ("yield" ::: "memory");
 		}
 	}
-	for (uint32_t attempt = 0; !done && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready(); attempt++) {
+	for (uint32_t attempt = 0; !done && !gpuRingIsHung(ring) && redwood_gpu_ready(); attempt++) {
 		uint64_t elapsed = mach_absolute_time() - began;
 		if (elapsed >= patience) {
 			break;
@@ -683,19 +893,29 @@ gpuWaitLockFree(uint32_t fence, uint64_t timeout_us)
 		}
 	}
 	if (done || redwood_gpu_done(fence)) {
+		(void) gpuRingIsHung(ring);
 		__atomic_fetch_add(&gGPUStat.waits, 1u, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&gGPUStat.waiting, mach_absolute_time() - began, __ATOMIC_RELAXED);
 		return true;
 	}
-	if (timeout_us >= 1000000ULL && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+	if (timeout_us >= 1000000ULL && !gpuRingIsHung(ring)) {
 		IOLockLock(gGPULock);
-		if (!redwood_gpu_done(fence) && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
-			redwood_gpu_report("no answer");
-			bool still_dead = !redwood_gpu_recover();
-			__atomic_store_n(&gGPUReported, still_dead, __ATOMIC_RELEASE);
+		if (!redwood_gpu_done(fence) && !gpuRingIsHung(ring)) {
+			uint32_t end_done = redwood_gpu_completed_on(ring);
+			if (redwood_gpu_hang_should_latch(gGPURingHang, ring, fence, start_done, end_done)) {
+				if (gpuHangReportAllowedLocked()) {
+					redwood_gpu_report("no answer");
+				}
+				if (redwood_gpu_recover()) {
+					redwood_gpu_hang_clear_all_locked(gGPURingHang);
+				} else {
+					redwood_gpu_hang_latch_locked(gGPURingHang, ring, fence, end_done);
+				}
+			}
 		}
 		IOLockUnlock(gGPULock);
 		if (redwood_gpu_done(fence)) {
+			(void) gpuRingIsHung(ring);
 			return true;
 		}
 	}
@@ -812,7 +1032,7 @@ gpuWaitAll(uint64_t milliseconds)
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 {
-	uint32_t fence = surface->drawn;
+	uint32_t fence = __atomic_load_n(&surface->drawn, __ATOMIC_ACQUIRE);
 	uint32_t raw[2] = { 0, 0 };
 	uint32_t uniq[2] = { 0, 0 };
 	uint32_t ucnt = 0;
@@ -3755,12 +3975,19 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	 * room for it. (A wait of a second or more notices a stopped core first, as a rule; this is
 	 * for a program that submits without waiting.)
 	 */
-	if (request->fence == 0 && !gGPUReported) {
-		redwood_gpu_report("the ring is full");
-		gGPUReported = !redwood_gpu_recover();
-		if (!gGPUReported) {
-			dada_gpu_next_ring(fYields ? 1 : 0);
-			request->fence = redwood_gpu_submit(addresses, words, count);
+	if (request->fence == 0) {
+		uint32_t sub_ring = dada_gpu_rings() ? (fYields ? 1u : 0u) : 0u;
+		if (!gpuRingIsHung(sub_ring)) {
+			if (gpuHangReportAllowedLocked()) {
+				redwood_gpu_report("the ring is full");
+			}
+			if (redwood_gpu_recover()) {
+				redwood_gpu_hang_clear_all_locked(gGPURingHang);
+				dada_gpu_next_ring(fYields ? 1 : 0);
+				request->fence = redwood_gpu_submit(addresses, words, count);
+			} else {
+				redwood_gpu_hang_latch_locked(gGPURingHang, sub_ring, 0u, redwood_gpu_completed_on(sub_ring));
+			}
 		}
 	}
 	if (gpu_log && request->fence != 0) {
@@ -3797,14 +4024,14 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 			b->fence = request->fence;
 			if (b->surface != NULL) {
 				uint32_t prev_f1 = b->surface->drawnOn[1];
-				b->surface->drawn = request->fence;
+				__atomic_store_n(&b->surface->drawn, request->fence, __ATOMIC_RELEASE);
 				/*
 				 * (with two rings, also as the last of its ring: a surface named on both is drawn when both are done.
 				 * Nothing here orders the GPU's own work across the rings: backboardd reading a surface that a program
 				 * on ring 1 is still drawing reads it as it is then -- with one ring, the order of submission did that)
 				 */
 				if (dada_gpu_rings()) {
-					b->surface->drawnOn[request->fence & 1] = request->fence;
+					__atomic_store_n(&b->surface->drawnOn[request->fence & 1], request->fence, __ATOMIC_RELEASE);
 					if (fYields && __atomic_load_n(&gGPURingSyncTrace, __ATOMIC_RELAXED) != 0u &&
 					    redwood_surface_is_fullscreen_client(b->surface->info.width,
 					        b->surface->info.height, tr_fs_min_px)) {
@@ -4392,6 +4619,49 @@ static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_ledger_acct,
 static SYSCTL_UINT(_hw, OID_AUTO, nx789j_gpu_mem_guard,
     CTLFLAG_RW | CTLFLAG_LOCKED,
     &gGPUMemGuard, 0, "RedwoodGPU Wave-67 proactive reclaim + wired headroom anti-respring guard (1=on, 0=off)");
+static int
+sysctl_redwood_gpu_hang_stats SYSCTL_HANDLER_ARGS
+{
+	char buf[384];
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	uint32_t r0_s = __atomic_load_n(&gGPURingHang[0].state, __ATOMIC_ACQUIRE);
+	uint32_t r1_s = __atomic_load_n(&gGPURingHang[1].state, __ATOMIC_ACQUIRE);
+	uint32_t d0 = redwood_gpu_ready() ? redwood_gpu_completed_on(0u) : 0u;
+	uint32_t d1 = redwood_gpu_ready() ? redwood_gpu_completed_on(1u) : 0u;
+	int len = snprintf(buf, sizeof(buf),
+	    "r0(hung=%u state=%u latch=%u heal=%u busy=%u snap=%u stuck=%u done=%u) "
+	    "r1(hung=%u state=%u latch=%u heal=%u busy=%u snap=%u stuck=%u done=%u) reports=%u",
+	    r0_s & 1u, r0_s,
+	    __atomic_load_n(&gGPURingHang[0].latch_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPURingHang[0].heal_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPURingHang[0].busy_skip_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPURingHang[0].snap_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPURingHang[0].stuck_fence, __ATOMIC_RELAXED),
+	    d0,
+	    r1_s & 1u, r1_s,
+	    __atomic_load_n(&gGPURingHang[1].latch_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPURingHang[1].heal_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPURingHang[1].busy_skip_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPURingHang[1].snap_done, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGPURingHang[1].stuck_fence, __ATOMIC_RELAXED),
+	    d1,
+	    __atomic_load_n(&gGPUHangReportCount, __ATOMIC_RELAXED));
+	if (len < 0) {
+		return EINVAL;
+	}
+	size_t outLen = (size_t) len < sizeof(buf) ? (size_t) len + 1 : sizeof(buf);
+	return SYSCTL_OUT(req, buf, outLen);
+}
+
 static SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_mem_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_redwood_gpu_mem_stats, "A", "RedwoodGPU Wave-67 memory ledger & anti-respring guard stats");
+static SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_hang_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_redwood_gpu_hang_stats, "A", "RedwoodGPU Wave-96 per-ring self-healing hang tracker stats");

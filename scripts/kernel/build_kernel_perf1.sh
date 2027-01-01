@@ -196,6 +196,7 @@ HOST_SUITES=(
   scripts/kernel/test_wake_touch_guard_w70_host.py
   scripts/kernel/test_ufs_link_guard_w71_host.py
   scripts/kernel/test_game_pace_w73_host.py
+  scripts/kernel/test_gpu_hang_selfheal_host.py
 )
 
 copy_missing_tree() {

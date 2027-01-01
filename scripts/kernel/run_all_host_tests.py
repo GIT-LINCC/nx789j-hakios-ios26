@@ -102,6 +102,7 @@ CORE_TIER_SUITES = FAST_TIER_SUITES | frozenset({
     "test_p1_t124_host.py",
     "test_gpu_g9_host.py",
     "test_gpu_g11_host.py",
+    "test_gpu_hang_selfheal_host.py",
     "test_gpu_opt_g1_host.py",
     "test_gpu_boost_t130_host.py",
     "test_gpu_anti_hitch_g8_host.py",
