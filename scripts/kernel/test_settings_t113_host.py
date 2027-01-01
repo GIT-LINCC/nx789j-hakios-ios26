@@ -338,12 +338,30 @@ test_v29_settings_and_passwords_guards(void)
 	assert(rw_settings_search_should_disable_semantic(false, false) == false);
 	assert(rw_settings_search_should_disable_semantic(false, true) == false);
 
-	/* Local catalog active ONLY when enabled and IndexAgent or spotlightknowledged is absent */
+	/* Local catalog active ONLY when enabled and CoreSpotlight IndexAgent (searchd) is absent.
+	 * Wave-100: when IndexAgent is up, allow native 1,100+ item Settings search even when spotlightknowledged is off. */
 	assert(rw_settings_search_should_use_local_catalog(true, false, false) == true);
 	assert(rw_settings_search_should_use_local_catalog(true, false, true) == true);
-	assert(rw_settings_search_should_use_local_catalog(true, true, false) == true);
+	assert(rw_settings_search_should_use_local_catalog(true, true, false) == false);
 	assert(rw_settings_search_should_use_local_catalog(true, true, true) == false);
 	assert(rw_settings_search_should_use_local_catalog(false, false, false) == false);
+
+	/* Wave-100: Settings search index drift self-heal helpers */
+	assert(rw_settings_marker_has_items("23G90:zh_CN:2") == true);
+	assert(rw_settings_marker_has_items("23G90:zh_CN:45") == true);
+	assert(rw_settings_marker_has_items("23G90:zh_CN:0") == false);
+	assert(rw_settings_marker_has_items("23G90:zh_CN:") == false);
+	assert(rw_settings_marker_has_items("23G90") == false);
+	assert(rw_settings_marker_has_items("") == false);
+	assert(rw_settings_marker_has_items(NULL) == false);
+	assert(rw_settings_marker_has_items("23G90:zh_CN:abc") == false);
+	assert(rw_settings_search_index_needs_heal(true, true, 130u, 1u, 1000, 0) == true);
+	assert(rw_settings_search_index_needs_heal(true, true, 20u, 9u, 1000, 600) == true);
+	assert(rw_settings_search_index_needs_heal(true, true, 130u, 10u, 1000, 0) == false);   /* healthy index */
+	assert(rw_settings_search_index_needs_heal(true, true, 19u, 1u, 1000, 0) == false);    /* not enough stale markers */
+	assert(rw_settings_search_index_needs_heal(true, true, 130u, 1u, 1000, 800) == false); /* 300s rate limit */
+	assert(rw_settings_search_index_needs_heal(true, false, 130u, 1u, 1000, 0) == false);  /* IndexAgent down */
+	assert(rw_settings_search_index_needs_heal(false, true, 130u, 1u, 1000, 0) == false);  /* kill-switch off */
 
 	/* Bilingual UTF-8 Chinese + case-insensitive English + synonym matching */
 	assert(rw_settings_search_count_matches("\xe7\x94\xb5\xe6\xb1\xa0") >= 1u);       /* 电池 */

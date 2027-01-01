@@ -423,16 +423,15 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.biomesyncd.sync",
     "com.apple.coreduetd.people",
     "com.apple.photoanalysisd",
-    # Tier 3: 2x absent daemons (18 hits; CallHistorySyncHelper restored W93, searchpartyd restored W95)
+    # Tier 3: 2x absent daemons (18 hits; CallHistorySyncHelper W93, searchpartyd W95, ScreenTimeAgent W100)
     "com.apple.audioanalyticsd",
     "com.apple.CarPlayApp.non-launching-service",
-    "com.apple.ScreenTimeAgent.private",
     "com.apple.sirittsd",
     "com.apple.mediaanalysisd.analysis",
     "com.apple.proactive.appDirectory",
     "com.apple.pairedsyncd.syncstate",
     "com.apple.proactive.ActionPrediction.predictions",
-    # Tier 4: Direct 1x siblings of Tiers 1-3 absent daemons (12 hits)
+    # Tier 4: Direct 1x siblings of Tiers 1-3 absent daemons (spotlightknowledged unsunk W100: ImmediateReject caused searchd 22.5% CPU 500ms retry storm)
     "com.apple.routined.event",
     "com.apple.routined.safetyMonitor",
     "com.apple.carkit.reconnectiontime.service",
@@ -441,16 +440,14 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.proactive.PersonalizationPortrait.QuickType",
     "com.apple.proactive.infoSuggestion.xpc",
     "com.apple.awdd",
-    "com.apple.spotlightknowledged",
 )
 # Wave 34: Verified ownerless/disabled-daemon MachServices from v58-wave31/32/33 live COM6 cold-boot
 # forensics (0 collisions across active stage_root MachServices; remindd/findmydeviced/gamed/searchparty
-# restored on-demand in Wave 95).
+# restored on-demand in Wave 95; ScreenTimeAgent restored on-demand in Wave 100).
 XPC_SINK_WAVE34_MAX_SERVICES = 128
 XPC_SINK_WAVE34_IMMEDIATE_SERVICES = (
     # Tier 1: Repeated disabled-daemon / absent-daemon boot storms (w33: 35 hits)
     "com.apple.Maps.MapsSync.store",
-    "com.apple.ScreenTimeAgent.persistence",
     "com.apple.maps.destinationd.sources",
     "com.apple.trial.status",
     "com.apple.geoanalyticsd",
@@ -459,7 +456,6 @@ XPC_SINK_WAVE34_IMMEDIATE_SERVICES = (
     "com.apple.proactive.ProactiveSuggestionClientModel.xpc",
     "com.apple.Maps.mapspushd",
     # Tier 2: Verified 1x recurring absent daemons across w31/w32/w33 (w33: 11 hits)
-    "com.apple.ScreenTimeAgent.communication",
     "com.apple.oscard",
     "com.apple.nanoappregistry.workspace",
     "com.apple.uiintelligencesupport.agent",
@@ -497,6 +493,13 @@ XPC_SINK_FORBIDDEN_EXACT = frozenset({
     "com.apple.icloud.searchpartyd.finderstatemanager",
     "com.apple.icloud.searchpartyd.beaconmanager.simplebeacon",
     "com.apple.searchparty.managedperipheral",
+    # Wave-100: ScreenTime/UsageTracking restored on-demand; spotlightknowledged ImmediateReject causes searchd 22.5% CPU loop
+    "com.apple.ScreenTimeAgent.private",
+    "com.apple.ScreenTimeAgent.persistence",
+    "com.apple.ScreenTimeAgent.communication",
+    "com.apple.ScreenTimeSettingsAgent.private",
+    "com.apple.UsageTrackingAgent.private",
+    "com.apple.spotlightknowledged",
 })
 XPC_SINK_FORBIDDEN_SUBSTRINGS = (
     "-idswake",

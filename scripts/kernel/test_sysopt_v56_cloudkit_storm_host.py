@@ -298,9 +298,9 @@ def test_unit_policies() -> None:
     assert "com.apple.cloudd" in sk_on["ImmediateRejectServices"]
     assert srp.patch_xpc_sink_plist(sk_on_b, sink_statuskit=True)[0] == sk_on_b
 
-    # 7. Wave 95: stock on-demand system-app daemons & sanitized homed (strictly 0 wake storms)
-    assert len(srp.STOCK_ONDEMAND_APP_DAEMON_FILES) == 10
-    assert len(srp.STOCK_ONDEMAND_APP_DAEMON_LABELS) == 10
+    # 7. Wave 95 + Wave 100: stock on-demand system-app daemons & sanitized homed (strictly 0 wake storms)
+    assert len(srp.STOCK_ONDEMAND_APP_DAEMON_FILES) == 14
+    assert len(srp.STOCK_ONDEMAND_APP_DAEMON_LABELS) == 14
     sp_raw = plistlib.dumps({
         "Label": "com.apple.icloud.searchpartyd",
         "RunAtLoad": True,
@@ -349,6 +349,60 @@ def test_unit_policies() -> None:
     assert hm_d["Disabled"] is False and hm_d["RunAtLoad"] is False and hm_d["EnablePressuredExit"] is True
     assert "KeepAlive" not in hm_d and "LaunchEvents" not in hm_d and "AppIntents" not in hm_d
     assert hm_rep["kept_services"] == ["com.apple.homed.xpc"]
+
+    # Wave 100: ScreenTimeAgent, ScreenTimeSettingsAgent, UsageTrackingAgent, and allowlisted local-only biomed
+    st_raw = plistlib.dumps({
+        "Label": "com.apple.ScreenTimeAgent",
+        "LaunchEvents": {"com.apple.xpc.activity": {"a": {}}, "com.apple.bg.system.task": {"b": {}}},
+        "MachServices": {
+            "com.apple.ScreenTimeAgent": True,
+            "com.apple.ScreenTimeAgent.persistence": True,
+            "com.apple.ScreenTimeAgent.private": True,
+            "com.apple.ScreenTimeAgent.communication": True,
+            "com.apple.ScreenTimeAgent.settings": True,
+            "com.apple.aps.ScreenTime": True,
+            "com.apple.private.alloy.screentime-idswake": True,
+            "com.apple.usernotifications.delegate.com.apple.ScreenTimeNotifications": True,
+        },
+        "UserName": "mobile",
+    }, fmt=plistlib.FMT_XML)
+    st_b, st_rep = srp.patch_stock_ondemand_app_daemon_plist(st_raw)
+    st_d = plistlib.loads(st_b)
+    assert st_d["Disabled"] is False and st_d["RunAtLoad"] is False and st_d["EnablePressuredExit"] is True
+    assert "LaunchEvents" not in st_d
+    assert set(st_rep["kept_services"]) == {
+        "com.apple.ScreenTimeAgent",
+        "com.apple.ScreenTimeAgent.persistence",
+        "com.apple.ScreenTimeAgent.private",
+        "com.apple.ScreenTimeAgent.communication",
+        "com.apple.ScreenTimeAgent.settings",
+    }
+    assert len(st_rep["dropped_services"]) == 3
+
+    bm_raw = plistlib.dumps({
+        "Label": "com.apple.biomed",
+        "LaunchEvents": {"com.apple.bg.system.task": {"a": {}}},
+        "PublishesEvents": {"com.apple.biome.compute.publisher": {"RequireTrusted": True}},
+        "MachServices": {
+            "com.apple.biome.access.user": True,
+            "com.apple.biome.access.system": True,
+            "com.apple.biome.PublicStreamAccessService": True,
+            "com.apple.biome.compute.publisher.service": True,
+            "com.apple.cascade.Maintenance": True,
+            "com.apple.intelligenceplatform.View": True,
+        },
+        "UserName": "mobile",
+    }, fmt=plistlib.FMT_XML)
+    bm_b, bm_rep = srp.patch_stock_ondemand_app_daemon_plist(bm_raw)
+    bm_d = plistlib.loads(bm_b)
+    assert bm_d["Disabled"] is False and bm_d["RunAtLoad"] is False and bm_d["EnablePressuredExit"] is True
+    assert "LaunchEvents" not in bm_d and "PublishesEvents" not in bm_d
+    assert set(bm_rep["kept_services"]) == set(srp.BIOMED_ALLOWED_MACH_SERVICES)
+    assert set(bm_rep["dropped_services"]) == {
+        "com.apple.biome.compute.publisher.service",
+        "com.apple.cascade.Maintenance",
+        "com.apple.intelligenceplatform.View",
+    }
 
     # Rollback (sink_statuskit=False): strips all 4 StatusKit MachServices so active StatusKitAgent has 0 collisions
     sk_off_b, sk_off_rep = srp.patch_xpc_sink_plist(sk_on_b, sink_statuskit=False)

@@ -238,14 +238,14 @@ def gate3_xpc_sink_expansion_and_collision_audit(repo: Path) -> None:
 
     # 1. Verify exact Wave 30 expansion counts, StatusKit held-only invariant, and idempotency
     w30_svcs = pack_mod.XPC_SINK_WAVE30_IMMEDIATE_SERVICES
-    assert len(w30_svcs) == len(set(w30_svcs)) == 35, f"Expected 35 unique Wave 30 services, got {len(w30_svcs)}"
+    assert len(w30_svcs) == len(set(w30_svcs)) == 33, f"Expected 33 unique Wave 30 services, got {len(w30_svcs)}"
     out1, rep1 = pack_mod.patch_xpc_sink_noise_plist(raw_base)
     assert rep1["changed"] is True
     assert rep1["mach_services_orig"] == 13
-    assert rep1["mach_services_total"] == 48 <= 64
+    assert rep1["mach_services_total"] == 46 <= 64
     assert rep1["immediate_orig"] == 6
-    assert rep1["immediate_total"] == 41
-    assert len(rep1["added_mach_services"]) == 35
+    assert rep1["immediate_total"] == 39
+    assert len(rep1["added_mach_services"]) == 33
     assert rep1["skipped_active_collisions"] == []
 
     doc1 = plistlib.loads(out1)
@@ -298,6 +298,10 @@ def gate3_xpc_sink_expansion_and_collision_audit(repo: Path) -> None:
         "com.apple.icloud.findmydeviced",
         "com.apple.icloud.searchpartyd.ownersession",
         "com.apple.searchparty.managedperipheral",
+        "com.apple.ScreenTimeAgent.private",
+        "com.apple.ScreenTimeAgent.persistence",
+        "com.apple.ScreenTimeAgent.communication",
+        "com.apple.spotlightknowledged",
     ):
         rejected = False
         try:

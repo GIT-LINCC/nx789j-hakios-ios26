@@ -466,7 +466,11 @@ rw_settings_privacy_btn_title_or_empty(const char *title)
 	return title != NULL ? title : "";
 }
 
-/* Track 2B: Local zero-daemon Settings search catalog when IndexAgent or spotlightknowledged is absent. */
+/* Track 2B (Wave 100): Disable semantic search when spotlightknowledged is absent,
+ * but ONLY fall back to the 35-item static catalog if CoreSpotlight IndexAgent (searchd)
+ * itself is absent. When searchd is up, native Settings.Host CoreSpotlight search handles
+ * all 150 domains / 1,100+ deep-linked Settings entries (e.g. "使用真北", sub-toggles, apps).
+ */
 static inline bool
 rw_settings_search_should_disable_semantic(bool fix_enabled, bool spotlightknowledged_up)
 {
@@ -476,7 +480,63 @@ rw_settings_search_should_disable_semantic(bool fix_enabled, bool spotlightknowl
 static inline bool
 rw_settings_search_should_use_local_catalog(bool fix_enabled, bool index_agent_up, bool spotlightknowledged_up)
 {
-	return fix_enabled && (!index_agent_up || !spotlightknowledged_up);
+	(void)spotlightknowledged_up;
+	return fix_enabled && !index_agent_up;
+}
+
+/* Parse trailing ":<count>" from SettingsHost marker like "23G90:zh_CN:2" -> true iff count > 0. */
+static inline bool
+rw_settings_marker_has_items(const char *val)
+{
+	const char *colon;
+	unsigned long n = 0ul;
+
+	if (val == NULL || val[0] == '\0') {
+		return false;
+	}
+	colon = strrchr(val, ':');
+	if (colon == NULL || colon[1] == '\0') {
+		return false;
+	}
+	for (const char *p = colon + 1; *p != '\0'; p++) {
+		if (*p < '0' || *p > '9') {
+			return false;
+		}
+		if (n < 1000000ul) {
+			n = n * 10ul + (unsigned long)(*p - '0');
+		}
+	}
+	return n > 0ul;
+}
+
+/*
+ * Wave-100 Settings search index drift self-heal decision:
+ * If UserDefaults has >=20 non-empty lastIndexed_* domains yet CoreSpotlight actually holds
+ * <10 domains for com.apple.Preferences (stale persistent plist markers after an index reset),
+ * clear the stale markers once (rate-limited >=300s) so Settings.Host rebuilds all ~150 domains.
+ */
+static inline bool
+rw_settings_search_index_needs_heal(
+    bool fix_enabled,
+    bool index_agent_up,
+    size_t marked_nonempty_domains,
+    size_t indexed_domains,
+    int64_t now_sec,
+    int64_t last_heal_sec)
+{
+	if (!fix_enabled || !index_agent_up) {
+		return false;
+	}
+	if (marked_nonempty_domains < 20u) {
+		return false;
+	}
+	if (indexed_domains >= 10u) {
+		return false;
+	}
+	if (last_heal_sec > 0 && now_sec >= last_heal_sec && (now_sec - last_heal_sec) < 300) {
+		return false;
+	}
+	return true;
 }
 
 static inline unsigned char
@@ -797,6 +857,8 @@ static rw_settings_hm_retry_t g_hm_retry_state;
 static volatile int g_dyld_async_pending;
 static volatile int g_in_add_image_register;
 static volatile int g_hooks_installed_total;
+static volatile int g_search_heal_scheduled;
+static pthread_mutex_t g_search_heal_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_settings_verbose;
 
 static volatile int g_log_nsurl_cnt;
@@ -2577,6 +2639,224 @@ rw_cs_query_start(id self, SEL _cmd)
 	}
 }
 
+/*
+ * Wave-100: Async, rate-limited CoreSpotlight <-> UserDefaults drift self-healer for Preferences.
+ * Runs once on a background queue right after launch (~5 ms, ~1s before SettingsAppSearchIndexManager).
+ * If >=20 lastIndexed_* domains are marked non-empty in com.apple.Preferences.plist while CoreSpotlight
+ * holds <10 domains, clears stale lastIndexed_* keys so native Settings.Host re-indexes all ~150 domains.
+ */
+static void
+rw_settings_schedule_search_index_heal(void)
+{
+	if (!g_is_preferences_app || !g_v29_fix_enabled) {
+		return;
+	}
+	if (!__sync_bool_compare_and_swap(&g_search_heal_scheduled, 0, 1)) {
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		void *pool = objc_autoreleasePoolPush();
+		Class ud_cls, arr_cls, set_cls, ctx_cls, q_cls;
+		id ud, dict, keys, stale_keys, doms, ctx, q, fetch_attrs, bundles;
+		int64_t now_sec, last_heal;
+		size_t marked_nonempty = 0u;
+		unsigned long kcnt, i;
+
+		if (!rw_mach_service_available(RW_SETTINGS_INDEX_SVC)) {
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+		ud_cls = objc_getClass("NSUserDefaults");
+		arr_cls = objc_getClass("NSMutableArray");
+		set_cls = objc_getClass("NSMutableSet");
+		if (ud_cls == Nil || arr_cls == Nil || set_cls == Nil) {
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+		ud = ((id (*)(id, SEL))objc_msgSend)((id)ud_cls, sel_registerName("standardUserDefaults"));
+		if (ud == nil) {
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+		now_sec = (int64_t)time(NULL);
+		last_heal = (int64_t)((long (*)(id, SEL, id))objc_msgSend)(
+		    ud, sel_registerName("integerForKey:"), (id)CFSTR("RWSettingsSearchHealLastTs"));
+		if (last_heal > 0 && now_sec >= last_heal && (now_sec - last_heal) < 300) {
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+		dict = ((id (*)(id, SEL))objc_msgSend)(ud, sel_registerName("dictionaryRepresentation"));
+		keys = (dict != nil && rw_responds(dict, sel_registerName("allKeys")))
+		    ? ((id (*)(id, SEL))objc_msgSend)(dict, sel_registerName("allKeys"))
+		    : nil;
+		kcnt = (keys != nil && rw_responds(keys, sel_registerName("count")))
+		    ? ((unsigned long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"))
+		    : 0ul;
+		stale_keys = ((id (*)(id, SEL))objc_msgSend)((id)arr_cls, sel_registerName("alloc"));
+		stale_keys = ((id (*)(id, SEL))objc_msgSend)(stale_keys, sel_registerName("init"));
+		if (stale_keys == nil) {
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+		for (i = 0ul; i < kcnt; i++) {
+			id k = ((id (*)(id, SEL, unsigned long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i);
+			char kbuf[256];
+			if (!rw_nsstring_to_cstr(k, kbuf, sizeof(kbuf))) {
+				continue;
+			}
+			if (strncmp(kbuf, "lastIndexed_", 12) != 0) {
+				continue;
+			}
+			((void (*)(id, SEL, id))objc_msgSend)(stale_keys, sel_registerName("addObject:"), k);
+			id v = ((id (*)(id, SEL, id))objc_msgSend)(dict, sel_registerName("objectForKey:"), k);
+			char vbuf[128];
+			if (rw_nsstring_to_cstr(v, vbuf, sizeof(vbuf)) && rw_settings_marker_has_items(vbuf)) {
+				marked_nonempty++;
+			}
+		}
+		if (marked_nonempty < 20u) {
+			((void (*)(id, SEL))objc_msgSend)(stale_keys, sel_registerName("release"));
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+
+		(void)dlopen("/System/Library/Frameworks/CoreSpotlight.framework/CoreSpotlight", RTLD_LAZY | RTLD_LOCAL);
+		ctx_cls = objc_getClass("CSSearchQueryContext");
+		q_cls = objc_getClass("CSSearchQuery");
+		if (ctx_cls == Nil || q_cls == Nil) {
+			((void (*)(id, SEL))objc_msgSend)(stale_keys, sel_registerName("release"));
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+		ctx = ((id (*)(id, SEL))objc_msgSend)((id)ctx_cls, sel_registerName("alloc"));
+		ctx = ((id (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("init"));
+		if (ctx == nil) {
+			((void (*)(id, SEL))objc_msgSend)(stale_keys, sel_registerName("release"));
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+		Class nsarr_cls = objc_getClass("NSArray");
+		fetch_attrs = (nsarr_cls != Nil)
+		    ? ((id (*)(id, SEL, id))objc_msgSend)((id)nsarr_cls, sel_registerName("arrayWithObject:"), (id)CFSTR("_kMDItemDomainIdentifier"))
+		    : nil;
+		bundles = (nsarr_cls != Nil)
+		    ? ((id (*)(id, SEL, id))objc_msgSend)((id)nsarr_cls, sel_registerName("arrayWithObject:"), (id)CFSTR("com.apple.Preferences"))
+		    : nil;
+		if (fetch_attrs != nil && rw_responds(ctx, sel_registerName("setFetchAttributes:"))) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setFetchAttributes:"), fetch_attrs);
+		}
+		if (bundles != nil && rw_responds(ctx, sel_registerName("setBundleIDs:"))) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setBundleIDs:"), bundles);
+		}
+		if (rw_responds(ctx, sel_registerName("setDisableSemanticSearch:"))) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setDisableSemanticSearch:"), YES);
+		}
+		q = ((id (*)(id, SEL))objc_msgSend)((id)q_cls, sel_registerName("alloc"));
+		q = ((id (*)(id, SEL, id, id))objc_msgSend)(q, sel_registerName("initWithQueryString:queryContext:"), (id)CFSTR("** == \"*\""), ctx);
+		((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("release"));
+		if (q == nil) {
+			((void (*)(id, SEL))objc_msgSend)(stale_keys, sel_registerName("release"));
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+		doms = ((id (*)(id, SEL))objc_msgSend)((id)set_cls, sel_registerName("alloc"));
+		doms = ((id (*)(id, SEL))objc_msgSend)(doms, sel_registerName("init"));
+		if (doms == nil) {
+			((void (*)(id, SEL))objc_msgSend)(q, sel_registerName("release"));
+			((void (*)(id, SEL))objc_msgSend)(stale_keys, sel_registerName("release"));
+			objc_autoreleasePoolPop(pool);
+			return;
+		}
+
+		__block id q_hold = q;
+		__block id doms_hold = doms;
+		__block id keys_hold = stale_keys;
+
+		void (^found_blk)(id) = ^(id items) {
+			if (items == nil || !rw_responds(items, sel_registerName("count"))) {
+				return;
+			}
+			unsigned long cnt = ((unsigned long (*)(id, SEL))objc_msgSend)(items, sel_registerName("count"));
+			bool cancel_early = false;
+			pthread_mutex_lock(&g_search_heal_lock);
+			if (doms_hold != nil) {
+				for (unsigned long j = 0ul; j < cnt; j++) {
+					id it = ((id (*)(id, SEL, unsigned long))objc_msgSend)(items, sel_registerName("objectAtIndex:"), j);
+					id d = (it != nil && rw_responds(it, sel_registerName("domainIdentifier")))
+					    ? ((id (*)(id, SEL))objc_msgSend)(it, sel_registerName("domainIdentifier"))
+					    : nil;
+					if (d != nil) {
+						((void (*)(id, SEL, id))objc_msgSend)(doms_hold, sel_registerName("addObject:"), d);
+					}
+				}
+				if (((unsigned long (*)(id, SEL))objc_msgSend)(doms_hold, sel_registerName("count")) >= 10ul) {
+					cancel_early = true;
+				}
+			}
+			id q_cancel = cancel_early ? q_hold : nil;
+			pthread_mutex_unlock(&g_search_heal_lock);
+			if (q_cancel != nil && rw_responds(q_cancel, sel_registerName("cancel"))) {
+				((void (*)(id, SEL))objc_msgSend)(q_cancel, sel_registerName("cancel"));
+			}
+		};
+
+		void (^comp_blk)(id) = ^(id err) {
+			void *cpool = objc_autoreleasePoolPush();
+			size_t cs_doms = 0u;
+			id loc_doms, loc_keys, loc_q;
+			pthread_mutex_lock(&g_search_heal_lock);
+			loc_doms = doms_hold; doms_hold = nil;
+			loc_keys = keys_hold; keys_hold = nil;
+			loc_q = q_hold; q_hold = nil;
+			pthread_mutex_unlock(&g_search_heal_lock);
+			if (loc_doms != nil) {
+				cs_doms = (size_t)((unsigned long (*)(id, SEL))objc_msgSend)(loc_doms, sel_registerName("count"));
+			}
+			if (err == nil && loc_keys != nil &&
+			    rw_settings_search_index_needs_heal(
+			        g_v29_fix_enabled, true, marked_nonempty, cs_doms, (int64_t)time(NULL), last_heal)) {
+				Class ud_c2 = objc_getClass("NSUserDefaults");
+				id ud2 = ud_c2 != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)ud_c2, sel_registerName("standardUserDefaults")) : nil;
+				if (ud2 != nil) {
+					unsigned long sc = ((unsigned long (*)(id, SEL))objc_msgSend)(loc_keys, sel_registerName("count"));
+					for (unsigned long j = 0ul; j < sc; j++) {
+						id rk = ((id (*)(id, SEL, unsigned long))objc_msgSend)(loc_keys, sel_registerName("objectAtIndex:"), j);
+						if (rk != nil) {
+							((void (*)(id, SEL, id))objc_msgSend)(ud2, sel_registerName("removeObjectForKey:"), rk);
+						}
+					}
+					((void (*)(id, SEL, long, id))objc_msgSend)(
+					    ud2, sel_registerName("setInteger:forKey:"), (long)time(NULL), (id)CFSTR("RWSettingsSearchHealLastTs"));
+					((void (*)(id, SEL))objc_msgSend)(ud2, sel_registerName("synchronize"));
+					say("[redwood26-settings] search-index self-heal: cleared %lu stale lastIndexed_* keys (marked=%zu, cs_domains=%zu)\n",
+					    sc, marked_nonempty, cs_doms);
+				}
+			}
+			if (loc_q != nil) {
+				if (rw_responds(loc_q, sel_registerName("setFoundItemsHandler:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(loc_q, sel_registerName("setFoundItemsHandler:"), nil);
+				}
+				if (rw_responds(loc_q, sel_registerName("setCompletionHandler:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(loc_q, sel_registerName("setCompletionHandler:"), nil);
+				}
+				((void (*)(id, SEL))objc_msgSend)(loc_q, sel_registerName("release"));
+			}
+			if (loc_doms != nil) {
+				((void (*)(id, SEL))objc_msgSend)(loc_doms, sel_registerName("release"));
+			}
+			if (loc_keys != nil) {
+				((void (*)(id, SEL))objc_msgSend)(loc_keys, sel_registerName("release"));
+			}
+			objc_autoreleasePoolPop(cpool);
+		};
+
+		((void (*)(id, SEL, id))objc_msgSend)(q, sel_registerName("setFoundItemsHandler:"), (id)found_blk);
+		((void (*)(id, SEL, id))objc_msgSend)(q, sel_registerName("setCompletionHandler:"), (id)comp_blk);
+		((void (*)(id, SEL))objc_msgSend)(q, sel_registerName("start"));
+		objc_autoreleasePoolPop(pool);
+	});
+}
+
 static void
 rw_settings_v29_apply_hooks(void)
 {
@@ -2956,6 +3236,7 @@ redwood26_settings_init(void)
 
 	rw_settings_install_hooks();
 	if (g_is_preferences_app) {
+		rw_settings_schedule_search_index_heal();
 		say("[redwood26-settings] v29 companion loaded in Preferences (hm=%d wifi=%d v29=%d hooks=%d)\n",
 		    g_hm_guard_enabled ? 1 : 0, g_wifi_settings_fix_enabled ? 1 : 0,
 		    g_v29_fix_enabled ? 1 : 0, __atomic_load_n(&g_hooks_installed_total, __ATOMIC_RELAXED));
@@ -3120,6 +3401,8 @@ def main() -> int:
         "settings-navigation://com.apple.Settings.%.*s",
         "com.apple.spotlightknowledged",
         "com.apple.spotlight.IndexAgent",
+        "RWSettingsSearchHealLastTs",
+        "lastIndexed_",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
 

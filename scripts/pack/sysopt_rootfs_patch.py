@@ -679,6 +679,24 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 64,
         "InactiveHardMemoryLimit": 48,
     },
+    # Wave-100 (P3-8l): Jetsam budgets for restored strictly on-demand Screen Time & local Biome stream daemons
+    # (stock 16/16 ScreenTimeAgent, 13/8 UsageTrackingAgent, 12/12 biomed are tight during arm64e CoreData init)
+    "com.apple.ScreenTimeAgent": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.ScreenTimeSettingsAgent": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
+    "com.apple.UsageTrackingAgent": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.biomed": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
     "com.apple.findmy.findmylocated": {
         "ActiveSoftMemoryLimit": 64,
         "InactiveHardMemoryLimit": 48,
@@ -1246,6 +1264,11 @@ STOCK_ONDEMAND_APP_DAEMON_FILES = (
     "com.apple.icloud.findmydeviced.plist",
     "com.apple.icloud.fmflocatord.plist",
     "com.apple.icloud.searchpartyd.plist",
+    # Wave-100 (P3-8l): Screen Time settings/widget/activity & lightweight local Biome stream access
+    "com.apple.ScreenTimeAgent.plist",
+    "com.apple.ScreenTimeSettingsAgent.plist",
+    "com.apple.UsageTrackingAgent.plist",
+    "com.apple.biomed.plist",
 )
 
 STOCK_ONDEMAND_APP_DAEMON_LABELS = frozenset({
@@ -1259,6 +1282,19 @@ STOCK_ONDEMAND_APP_DAEMON_LABELS = frozenset({
     "com.apple.icloud.findmydeviced",
     "com.apple.icloud.fmflocatord",
     "com.apple.icloud.searchpartyd",
+    "com.apple.ScreenTimeAgent",
+    "com.apple.ScreenTimeSettingsAgent",
+    "com.apple.UsageTrackingAgent",
+    "com.apple.biomed",
+})
+
+# Wave-100: Keep ONLY lightweight local Biome stream access MachServices on com.apple.biomed
+# (strips heavy compute.publisher/source, cascade, and intelligenceplatform endpoints -> 0% idle CPU
+# and zero collision with xpc-sink's com.apple.biome.compute.publisher.service).
+BIOMED_ALLOWED_MACH_SERVICES = frozenset({
+    "com.apple.biome.access.user",
+    "com.apple.biome.access.system",
+    "com.apple.biome.PublicStreamAccessService",
 })
 
 
@@ -1300,6 +1336,12 @@ def patch_stock_ondemand_app_daemon_plist(raw_bytes: bytes) -> tuple[bytes, dict
     dropped_ms: list[str] = []
     if isinstance(orig_ms, dict):
         for k, v in orig_ms.items():
+            if label == "com.apple.biomed":
+                if k in BIOMED_ALLOWED_MACH_SERVICES:
+                    kept_ms[k] = v
+                else:
+                    dropped_ms.append(k)
+                continue
             kl = k.lower()
             if (
                 ".aps." in kl
