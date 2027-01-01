@@ -8,12 +8,10 @@
 	<integer>3</integer>
 	<key>ImmediateRejectServices</key>
 	<array>
-		<string>com.apple.analyticsd</string>
 		<string>com.apple.biome.access.system</string>
 		<string>com.apple.biome.access.user</string>
 		<string>com.apple.cloudd</string>
 		<string>com.apple.kvsd</string>
-		<string>com.apple.powerlog.plxpclogger.xpc</string>
 	</array>
 	<key>JetsamProperties</key>
 	<dict>
@@ -28,6 +26,8 @@
 	<string>com.redwood.xpc-sink</string>
 	<key>MachServices</key>
 	<dict>
+		<key>com.apple.CarPlayApp.non-launching-service</key>
+		<true/>
 		<key>com.apple.StatusKit.local</key>
 		<true/>
 		<key>com.apple.StatusKit.presence</key>

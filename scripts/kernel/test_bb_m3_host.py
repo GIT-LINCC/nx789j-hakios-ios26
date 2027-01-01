@@ -619,6 +619,24 @@ test_apple_private_and_protected(void)
 	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
 	assert(resp_qmi_err(h0, r.host_len[0], false) == 0);
 
+	/* Wave-101: MFSE 0x0020 (SyncNoWait) must reply QMI_ERR_NONE + TLV 0x10 (4B Token=0)
+	 * so QMIRFSCommandDriver reports kKeyDirty=false and ABM never fires 7200s/9s HardReset. */
+	{
+		uint8_t fs_tlv[7] = { 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_MFSE, mfse_cid, 711, 0x0020, fs_tlv, sizeof(fs_tlv));
+		r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1);
+		assert(resp_qmi_err(h0, r.host_len[0], false) == 0);
+		/* QMUX(6) + SDU(7) + ResultTLV(7) + TokenTLV(7) = 27 B */
+		assert(r.host_len[0] == 27);
+		assert(h0[20] == 0x10 && h0[21] == 0x04 && h0[22] == 0x00);
+		assert(h0[23] == 0 && h0[24] == 0 && h0[25] == 0 && h0[26] == 0);
+	}
+	/* Unknown MFSE msg_id remains strictly NOT_SUPPORTED */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_MFSE, mfse_cid, 712, 0x0021, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
 	uint8_t coex_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_COEX);
 	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_COEX, coex_cid, 72, 0x0020, NULL, 0);
 	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));

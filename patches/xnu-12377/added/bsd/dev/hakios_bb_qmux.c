@@ -3890,9 +3890,29 @@ qmux_handle_local_service(struct hakios_bb_qmux *q, uint32_t channel,
 		l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
 		    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 	} else if (service == HAKIOS_BB_SVC_MFSE) {
-		resp_err = (msg_id == 0x0800U) ? HAKIOS_BB_QMI_ERR_NONE : HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
-		l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
-		    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
+		if (msg_id == 0x0020U) {
+			/*
+			 * Wave-101: MFSE SyncNoWait (0x0020).
+			 * SM8750 MPSS persists EFS via kernel QRTR RMTFS + RAM-shadow RO guard,
+			 * not Apple's MFSE service. Returning NOT_SUPPORTED without TLV 0x10/0x11
+			 * leaves QMIRFSCommandDriver's kKeyDirty=true and triggers ABM's 9s
+			 * watchdog HardReset every 7200s (desyncing CommCenter/IMS under fake_boot).
+			 * Replying QMI_ERR_NONE + TLV 0x10 (Token=0, matching driver's initial
+			 * last_token=0) yields {kKeySuccess=true, kKeyDirty=false} -> FSModule
+			 * logs "No new data to sync; skipping rfs sync", releases its power
+			 * assertion, clears the 9s watchdog cleanly, and rearms the 7200s timer.
+			 */
+			uint8_t tok[4] = { 0U, 0U, 0U, 0U };
+			uint8_t tlv[8];
+			uint32_t tl = qmi_tlv_put(tlv, (uint32_t)sizeof(tlv), 0x10U, tok, 4U);
+			resp_err = HAKIOS_BB_QMI_ERR_NONE;
+			l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+			    service, cid, resp_err, tlv, tl, host_buf0, host_room);
+		} else {
+			resp_err = (msg_id == 0x0800U) ? HAKIOS_BB_QMI_ERR_NONE : HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
+			l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+			    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
+		}
 	} else {
 		/* 0xe3..0xe4, 0xe7..0xed, MS (0x52), COEX (0x22): strictly NOT_SUPPORTED */
 		resp_err = HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;

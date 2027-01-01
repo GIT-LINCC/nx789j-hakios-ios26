@@ -297,4 +297,382 @@ hfs_apfs_dirstats_fill(void *raw_40)
 	ds->child_count = 0u;
 }
 
+/*
+ * Wave-101: Per-CNID in-memory APFS purgeable-flag compatibility table for HFSX /private/var.
+ *
+ * Verified against 23G90 FileProvider.framework disassembly:
+ *   - _fpfs_set_evictable -> APFSIOC_UPDATE_PURGENCY_RESTORE (0xc0184a4f, 24 B):
+ *       w0 (+0x00): flags (bit 8 = 0x100 mark, 0x8e00 urgency, bits 28..31 = eviction reason,
+ *                   bits 32..63 = syncroot tag when bit 17 = 0x20000 is set)
+ *       w1 (+0x08): aux (syncroot u64)
+ *   - _fpfs_set_purgeable_non_evictable -> APFSIOC_SET_PURGEABLE_EXT (0xc0304a6f, 48 B)
+ *     or APFSIOC_MARK_PURGEABLE (0xc0084a44, 8 B):
+ *       w0 (+0x00): flags (0 clears purgeable state), w3 (+0x18): tag, w4 (+0x20): retention_ns
+ *   - _fpfs_eviction_properties -> APFSIOC_GET_PURGEABLE_FILE_FLAGS (0x40084a47, 8 B)
+ *     + APFSIOC_GET_PURGEABLE_FILE_FLAGS_EXT (0x40104a7b, 16 B):
+ *       out_w0 (+0x00): flags with 4-bit eviction reason placed at bits [53:50] (byte +6 bits 2..5)
+ *       out_w1 (+0x08): aux (syncroot u64)
+ *   - _fpfs_get_purgeable_info / _fpfs_update_purgency -> APFSIOC_GET_PURGEABLE_STATS (0x40304a6d, 48 B):
+ *       out_w0 (+0x00): flags, out_w3 (+0x18): tag, out_w4 (+0x20): aux
+ *
+ * Eliminates fileproviderd's 150 ms infinite diffs:evictionUrgency write/fsync loop (12.34 GB/hr,
+ * 115k fsyncs, 38% CPU) with zero on-disk HFS+ format mutation and zero extra FSEvents.
+ */
+#define HFS_PURGEABLE_MAX_ENTRIES        1024u
+#define HFS_PURGEABLE_BLOOM_WORDS        4u /* 256-bit Bloom filter (32 B) */
+#define HFS_PURGEABLE_FLAG_HAS_SYNCROOT  0x00020000ULL
+#define HFS_PURGEABLE_REASON_SHIFT       28u
+#define HFS_PURGEABLE_EXT_REASON_SHIFT   50u
+#define HFS_PURGEABLE_REASON_MASK        0xfULL
+
+struct hfs_purgeable_entry {
+	uint32_t cnid;
+	uint32_t gen;
+	uint64_t flags;
+	uint64_t tag;
+	uint64_t aux;
+};
+
+struct hfs_purgeable_meta {
+	uint32_t count;
+	uint32_t next_gen;
+	uint64_t bloom[HFS_PURGEABLE_BLOOM_WORDS];
+};
+
+static inline uint64_t
+hfs_fpfs_read_le64(const uint8_t *p)
+{
+	return ((uint64_t)hfs_fpfs_read_le32(p)) |
+	    ((uint64_t)hfs_fpfs_read_le32(p + 4u) << 32);
+}
+
+static inline void
+hfs_fpfs_write_le64(uint8_t *p, uint64_t v)
+{
+	hfs_fpfs_write_le32(p, (uint32_t)(v & 0xffffffffu));
+	hfs_fpfs_write_le32(p + 4u, (uint32_t)(v >> 32));
+}
+
+static inline uint32_t
+hfs_purgeable_bloom_bit1(uint32_t cnid)
+{
+	return (cnid * 2654435761u) >> 24;
+}
+
+static inline uint32_t
+hfs_purgeable_bloom_bit2(uint32_t cnid)
+{
+	return ((cnid ^ (cnid >> 13)) * 2246822519u) >> 24;
+}
+
+static inline void
+hfs_purgeable_bloom_add(uint64_t bloom[HFS_PURGEABLE_BLOOM_WORDS], uint32_t cnid)
+{
+	uint32_t b1 = hfs_purgeable_bloom_bit1(cnid);
+	uint32_t b2 = hfs_purgeable_bloom_bit2(cnid);
+
+	bloom[b1 >> 6] |= (1ULL << (b1 & 63u));
+	bloom[b2 >> 6] |= (1ULL << (b2 & 63u));
+}
+
+static inline bool
+hfs_purgeable_bloom_may_contain(const uint64_t bloom[HFS_PURGEABLE_BLOOM_WORDS], uint32_t cnid)
+{
+	uint32_t b1 = hfs_purgeable_bloom_bit1(cnid);
+	uint32_t b2 = hfs_purgeable_bloom_bit2(cnid);
+
+	return ((bloom[b1 >> 6] & (1ULL << (b1 & 63u))) != 0ULL) &&
+	    ((bloom[b2 >> 6] & (1ULL << (b2 & 63u))) != 0ULL);
+}
+
+static inline void
+hfs_purgeable_bloom_rebuild(uint64_t bloom[HFS_PURGEABLE_BLOOM_WORDS],
+    const struct hfs_purgeable_entry *tab, uint32_t count)
+{
+	uint32_t i;
+
+	bloom[0] = 0ULL;
+	bloom[1] = 0ULL;
+	bloom[2] = 0ULL;
+	bloom[3] = 0ULL;
+	if (tab == NULL) {
+		return;
+	}
+	if (count > HFS_PURGEABLE_MAX_ENTRIES) {
+		count = HFS_PURGEABLE_MAX_ENTRIES;
+	}
+	for (i = 0u; i < count; i++) {
+		if (tab[i].cnid >= HFS_SYNCROOT_MIN_CNID) {
+			hfs_purgeable_bloom_add(bloom, tab[i].cnid);
+		}
+	}
+}
+
+static inline void
+hfs_purgeable_table_remove(struct hfs_purgeable_entry *tab, uint32_t cap,
+    struct hfs_purgeable_meta *meta, uint32_t cnid)
+{
+	uint32_t i, n;
+
+	if (tab == NULL || meta == NULL || cap == 0u || cnid < HFS_SYNCROOT_MIN_CNID) {
+		return;
+	}
+	if (cap > HFS_PURGEABLE_MAX_ENTRIES) {
+		cap = HFS_PURGEABLE_MAX_ENTRIES;
+	}
+	n = meta->count;
+	if (n == 0u) {
+		return;
+	}
+	if (n > cap) {
+		n = cap;
+		meta->count = cap;
+	}
+	if (!hfs_purgeable_bloom_may_contain(meta->bloom, cnid)) {
+		return;
+	}
+	for (i = 0u; i < n; i++) {
+		if (tab[i].cnid == cnid) {
+			n--;
+			if (i != n) {
+				tab[i] = tab[n];
+			}
+			memset(&tab[n], 0, sizeof(tab[n]));
+			meta->count = n;
+			hfs_purgeable_bloom_rebuild(meta->bloom, tab, n);
+			return;
+		}
+	}
+}
+
+static inline bool
+hfs_purgeable_table_get(const struct hfs_purgeable_entry *tab, uint32_t cap,
+    const struct hfs_purgeable_meta *meta, uint32_t cnid,
+    uint64_t *out_flags, uint64_t *out_tag, uint64_t *out_aux)
+{
+	uint32_t i, n;
+
+	if (out_flags != NULL) {
+		*out_flags = 0u;
+	}
+	if (out_tag != NULL) {
+		*out_tag = 0u;
+	}
+	if (out_aux != NULL) {
+		*out_aux = 0u;
+	}
+	if (tab == NULL || meta == NULL || cap == 0u || meta->count == 0u ||
+	    cnid < HFS_SYNCROOT_MIN_CNID) {
+		return false;
+	}
+	if (!hfs_purgeable_bloom_may_contain(meta->bloom, cnid)) {
+		return false;
+	}
+	if (cap > HFS_PURGEABLE_MAX_ENTRIES) {
+		cap = HFS_PURGEABLE_MAX_ENTRIES;
+	}
+	n = (meta->count < cap) ? meta->count : cap;
+	for (i = 0u; i < n; i++) {
+		if (tab[i].cnid == cnid) {
+			if (out_flags != NULL) {
+				*out_flags = tab[i].flags;
+			}
+			if (out_tag != NULL) {
+				*out_tag = tab[i].tag;
+			}
+			if (out_aux != NULL) {
+				*out_aux = tab[i].aux;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline bool
+hfs_purgeable_table_contains(const struct hfs_purgeable_entry *tab, uint32_t cap,
+    const struct hfs_purgeable_meta *meta, uint32_t cnid)
+{
+	return hfs_purgeable_table_get(tab, cap, meta, cnid, NULL, NULL, NULL);
+}
+
+static inline int
+hfs_purgeable_table_set(struct hfs_purgeable_entry *tab, uint32_t cap,
+    struct hfs_purgeable_meta *meta, uint32_t cnid,
+    uint64_t flags, uint64_t tag, uint64_t aux)
+{
+	uint32_t i, n, lru_idx, g;
+
+	if (tab == NULL || meta == NULL || cap == 0u || cnid < HFS_SYNCROOT_MIN_CNID) {
+		return EINVAL;
+	}
+	if (cap > HFS_PURGEABLE_MAX_ENTRIES) {
+		cap = HFS_PURGEABLE_MAX_ENTRIES;
+	}
+	if (flags == 0u) {
+		hfs_purgeable_table_remove(tab, cap, meta, cnid);
+		return 0;
+	}
+	g = meta->next_gen + 1u;
+	if (g == 0u) {
+		g = 1u;
+	}
+	meta->next_gen = g;
+
+	n = meta->count;
+	if (n > cap) {
+		n = cap;
+		meta->count = cap;
+	}
+	if (hfs_purgeable_bloom_may_contain(meta->bloom, cnid)) {
+		for (i = 0u; i < n; i++) {
+			if (tab[i].cnid == cnid) {
+				tab[i].gen = g;
+				tab[i].flags = flags;
+				tab[i].tag = tag;
+				tab[i].aux = aux;
+				return 0;
+			}
+		}
+	}
+	if (n < cap) {
+		tab[n].cnid = cnid;
+		tab[n].gen = g;
+		tab[n].flags = flags;
+		tab[n].tag = tag;
+		tab[n].aux = aux;
+		meta->count = n + 1u;
+		hfs_purgeable_bloom_add(meta->bloom, cnid);
+		return 0;
+	}
+	lru_idx = 0u;
+	for (i = 1u; i < cap; i++) {
+		if ((int32_t)(tab[i].gen - tab[lru_idx].gen) < 0) {
+			lru_idx = i;
+		}
+	}
+	tab[lru_idx].cnid = cnid;
+	tab[lru_idx].gen = g;
+	tab[lru_idx].flags = flags;
+	tab[lru_idx].tag = tag;
+	tab[lru_idx].aux = aux;
+	hfs_purgeable_bloom_rebuild(meta->bloom, tab, cap);
+	return 0;
+}
+
+static inline int
+hfs_purgeable_apply_mark(struct hfs_purgeable_entry *tab, uint32_t cap,
+    struct hfs_purgeable_meta *meta, uint32_t cnid, uint8_t raw_8[8])
+{
+	uint64_t in_flags, prev_tag = 0u, prev_aux = 0u, tag;
+	int err;
+
+	if (raw_8 == NULL) {
+		return EINVAL;
+	}
+	in_flags = hfs_fpfs_read_le64(raw_8);
+	if (in_flags == 0u) {
+		hfs_purgeable_table_remove(tab, cap, meta, cnid);
+		hfs_fpfs_write_le64(raw_8, 0u);
+		return 0;
+	}
+	(void)hfs_purgeable_table_get(tab, cap, meta, cnid, NULL, &prev_tag, &prev_aux);
+	tag = (in_flags & HFS_PURGEABLE_FLAG_HAS_SYNCROOT) ? (in_flags >> 32) : prev_tag;
+	err = hfs_purgeable_table_set(tab, cap, meta, cnid, in_flags, tag, prev_aux);
+	if (err == 0) {
+		hfs_fpfs_write_le64(raw_8, in_flags);
+	}
+	return err;
+}
+
+static inline int
+hfs_purgeable_apply_update_restore(struct hfs_purgeable_entry *tab, uint32_t cap,
+    struct hfs_purgeable_meta *meta, uint32_t cnid, const uint8_t raw_24[24])
+{
+	uint64_t w0, w1, tag;
+
+	if (raw_24 == NULL) {
+		return EINVAL;
+	}
+	w0 = hfs_fpfs_read_le64(raw_24 + 0u);
+	w1 = hfs_fpfs_read_le64(raw_24 + 8u);
+	if (w0 == 0u) {
+		hfs_purgeable_table_remove(tab, cap, meta, cnid);
+		return 0;
+	}
+	tag = (w0 & HFS_PURGEABLE_FLAG_HAS_SYNCROOT) ? (w0 >> 32) : 0u;
+	return hfs_purgeable_table_set(tab, cap, meta, cnid, w0, tag, w1);
+}
+
+static inline int
+hfs_purgeable_apply_set_ext(struct hfs_purgeable_entry *tab, uint32_t cap,
+    struct hfs_purgeable_meta *meta, uint32_t cnid, const uint8_t raw_48[48])
+{
+	uint64_t w0, w3, w4, tag;
+
+	if (raw_48 == NULL) {
+		return EINVAL;
+	}
+	w0 = hfs_fpfs_read_le64(raw_48 + 0u);
+	w3 = hfs_fpfs_read_le64(raw_48 + 24u);
+	w4 = hfs_fpfs_read_le64(raw_48 + 32u);
+	if (w0 == 0u) {
+		hfs_purgeable_table_remove(tab, cap, meta, cnid);
+		return 0;
+	}
+	tag = (w0 & HFS_PURGEABLE_FLAG_HAS_SYNCROOT) ? (w0 >> 32) : w3;
+	return hfs_purgeable_table_set(tab, cap, meta, cnid, w0, tag, w4);
+}
+
+static inline void
+hfs_purgeable_fill_flags(const struct hfs_purgeable_entry *tab, uint32_t cap,
+    const struct hfs_purgeable_meta *meta, uint32_t cnid, uint8_t out_8[8])
+{
+	uint64_t flags = 0u;
+
+	if (out_8 == NULL) {
+		return;
+	}
+	(void)hfs_purgeable_table_get(tab, cap, meta, cnid, &flags, NULL, NULL);
+	hfs_fpfs_write_le64(out_8, flags);
+}
+
+static inline void
+hfs_purgeable_fill_flags_ext(const struct hfs_purgeable_entry *tab, uint32_t cap,
+    const struct hfs_purgeable_meta *meta, uint32_t cnid, uint8_t out_16[16])
+{
+	uint64_t flags = 0u, aux = 0u, reason, ext_w0;
+
+	if (out_16 == NULL) {
+		return;
+	}
+	if (!hfs_purgeable_table_get(tab, cap, meta, cnid, &flags, NULL, &aux)) {
+		hfs_fpfs_write_le64(out_16 + 0u, 0u);
+		hfs_fpfs_write_le64(out_16 + 8u, 0u);
+		return;
+	}
+	reason = (flags >> HFS_PURGEABLE_REASON_SHIFT) & HFS_PURGEABLE_REASON_MASK;
+	ext_w0 = (flags & ~(HFS_PURGEABLE_REASON_MASK << HFS_PURGEABLE_EXT_REASON_SHIFT)) |
+	    (reason << HFS_PURGEABLE_EXT_REASON_SHIFT);
+	hfs_fpfs_write_le64(out_16 + 0u, ext_w0);
+	hfs_fpfs_write_le64(out_16 + 8u, aux);
+}
+
+static inline void
+hfs_purgeable_fill_info(const struct hfs_purgeable_entry *tab, uint32_t cap,
+    const struct hfs_purgeable_meta *meta, uint32_t cnid, uint8_t out_48[48])
+{
+	uint64_t flags = 0u, tag = 0u, aux = 0u;
+
+	if (out_48 == NULL) {
+		return;
+	}
+	memset(out_48, 0, 48u);
+	if (hfs_purgeable_table_get(tab, cap, meta, cnid, &flags, &tag, &aux)) {
+		hfs_fpfs_write_le64(out_48 + 0u, flags);
+		hfs_fpfs_write_le64(out_48 + 24u, tag);
+		hfs_fpfs_write_le64(out_48 + 32u, aux);
+	}
+}
+
 #endif /* _HFS_FPFS_COMPAT_H_ */

@@ -777,10 +777,10 @@ def gate4_xpc_sink_wave34_audit() -> None:
     w30 = pack_mod.XPC_SINK_WAVE30_IMMEDIATE_SERVICES
     w34 = pack_mod.XPC_SINK_WAVE34_IMMEDIATE_SERVICES
     all_svcs = pack_mod.XPC_SINK_ALL_IMMEDIATE_SERVICES
-    assert len(w30) == len(set(w30)) == 33
+    assert len(w30) == len(set(w30)) == 31
     assert len(w34) == len(set(w34)) == 21
     assert not (set(w30) & set(w34)), f"Duplicate between W30 and W34: {set(w30) & set(w34)}"
-    assert len(all_svcs) == len(set(all_svcs)) == 54
+    assert len(all_svcs) == len(set(all_svcs)) == 52
     assert pack_mod.XPC_SINK_WAVE34_MAX_SERVICES == srp_mod.PANDORA_SINK_MAX_SERVICES == 128
 
     base_sink = plistlib.loads((REPO / "userland/com.redwood.xpc-sink.plist").read_bytes())
@@ -788,23 +788,24 @@ def gate4_xpc_sink_wave34_audit() -> None:
 
     out1, rep1 = pack_mod.patch_xpc_sink_wave34_plist(raw_base)
     assert rep1["changed"] is True
-    assert rep1["mach_services_orig"] == 13
-    assert rep1["mach_services_total"] == 67 <= 128
-    assert rep1["immediate_orig"] == 6
-    assert rep1["immediate_total"] == 60
-    assert len(rep1["added_mach_services"]) == 54
+    assert rep1["mach_services_orig"] == 14
+    assert rep1["mach_services_total"] == 66 <= 128
+    assert rep1["immediate_orig"] == 4
+    assert rep1["immediate_total"] == 56
+    assert len(rep1["added_mach_services"]) == 52
     assert rep1["skipped_active_collisions"] == []
 
     # Idempotency
     out2, rep2 = pack_mod.patch_xpc_sink_wave34_plist(out1)
     assert rep2["changed"] is False and out2 == out1
 
-    # StatusKit held-only invariant
+    # StatusKit + Wave-101 async stormers held-only invariant
     doc1 = plistlib.loads(out1)
     ms1 = set(doc1["MachServices"].keys())
     imm1 = set(doc1["ImmediateRejectServices"])
-    for sk in pack_mod.XPC_SINK_STATUSKIT_HELD_ONLY:
+    for sk in pack_mod.XPC_SINK_HELD_ONLY_ALL:
         assert sk in ms1 and sk not in imm1
+    assert "com.apple.spaceattributiond" not in ms1 and "com.apple.spaceattributiond" not in imm1
 
     # Fail-closed denylist on all protected/active/dynamic/push-wake services
     for bad in (
@@ -836,9 +837,13 @@ def gate4_xpc_sink_wave34_audit() -> None:
         "com.apple.ScreenTimeAgent.persistence",
         "com.apple.ScreenTimeAgent.communication",
         "com.apple.spotlightknowledged",
+        "com.apple.spaceattributiond",
+        "com.apple.CarPlayApp.non-launching-service",
+        "com.apple.analyticsd",
+        "com.apple.powerlog.plxpclogger.xpc",
     ):
         assert bad not in imm1
-        if bad not in pack_mod.XPC_SINK_STATUSKIT_HELD_ONLY:
+        if bad not in pack_mod.XPC_SINK_HELD_ONLY_ALL:
             assert bad not in ms1
         rejected = False
         try:
@@ -853,7 +858,7 @@ def gate4_xpc_sink_wave34_audit() -> None:
         active_mach_services={"com.apple.geoanalyticsd", "com.apple.Maps.MapsSync.store"},
     )
     assert rep_skip["skipped_active_collisions"] == ["com.apple.Maps.MapsSync.store", "com.apple.geoanalyticsd"]
-    assert rep_skip["mach_services_total"] == 65
+    assert rep_skip["mach_services_total"] == 64
 
     # Overflow >128 rejected by BOTH pack_t155_full_platform and sysopt_rootfs_patch
     overflow_caught = False
@@ -994,7 +999,6 @@ def gate5_embedded_pyxpc_e2e() -> None:
         stage = Path(td)
         ld = stage / "LaunchDaemons"
         ld.mkdir()
-        (ld / "com.redwood.xpc-sink.plist").write_bytes((REPO / "userland/com.redwood.xpc-sink.plist").read_bytes())
         (ld / "com.apple.StatusKitAgent.plist").write_bytes(plistlib.dumps({
             "Label": "com.apple.StatusKitAgent",
             "Disabled": True,
@@ -1005,6 +1009,11 @@ def gate5_embedded_pyxpc_e2e() -> None:
             "Label": "com.example.active",
             "MachServices": {"com.apple.geoanalyticsd": True},
         }, fmt=plistlib.FMT_XML))
+        # Also test upgrading a legacy base-rootfs plist (missing CarPlayApp, legacy analyticsd in ImmediateRejectServices)
+        legacy = plistlib.loads((REPO / "userland/com.redwood.xpc-sink.plist").read_bytes())
+        legacy["MachServices"].pop("com.apple.CarPlayApp.non-launching-service", None)
+        legacy["ImmediateRejectServices"] = sorted(set(legacy.get("ImmediateRejectServices") or []) | {"com.apple.analyticsd", "com.apple.powerlog.plxpclogger.xpc"})
+        (ld / "com.redwood.xpc-sink.plist").write_bytes(plistlib.dumps(legacy, fmt=plistlib.FMT_XML))
 
         proc = subprocess.run(
             [
@@ -1013,14 +1022,17 @@ def gate5_embedded_pyxpc_e2e() -> None:
                 json.dumps(list(pack_mod.XPC_SINK_ALL_IMMEDIATE_SERVICES)),
                 json.dumps(sorted(pack_mod.XPC_SINK_FORBIDDEN_EXACT)),
                 json.dumps(list(pack_mod.XPC_SINK_FORBIDDEN_SUBSTRINGS)),
-                json.dumps(sorted(pack_mod.XPC_SINK_STATUSKIT_HELD_ONLY)),
+                json.dumps(sorted(pack_mod.XPC_SINK_HELD_ONLY_ALL)),
             ],
             capture_output=True, text=True, check=True,
         )
-        assert "total=66/128" in proc.stdout and "skipped_active=1" in proc.stdout, proc.stdout
+        assert "total=65/128" in proc.stdout and "imm=55" in proc.stdout and "skipped_active=1" in proc.stdout, proc.stdout
+        out_doc = plistlib.loads((ld / "com.redwood.xpc-sink.plist").read_bytes())
+        assert "com.apple.CarPlayApp.non-launching-service" in out_doc["MachServices"]
+        assert not (set(out_doc["ImmediateRejectServices"]) & pack_mod.XPC_SINK_HELD_ONLY_ALL)
         aud = srp_mod.audit_launch_daemons_dir(ld)
         assert aud["mach_collisions"] == {} and aud["respawn_risks"] == []
-    print("  [5/6] Embedded PYXPC E2E (66/128 w/ active-collision skip + srp audit 0 risks) PASS")
+    print("  [5/6] Embedded PYXPC E2E (65/128 w/ active-collision skip + srp audit 0 risks) PASS")
 
 
 def gate6_runner_discovery() -> None:

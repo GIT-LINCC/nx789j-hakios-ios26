@@ -492,6 +492,11 @@ typedef struct hfsmount {
 	lck_mtx_t  hfs_syncroot_mutex;     /* inner leaf lock: protects RAM table */
 	uint32_t   hfs_syncroot_count;
 	uint32_t   hfs_syncroot_ids[HFS_SYNCROOT_MAX_ENTRIES];
+
+	/* Wave-101: FPFS per-CNID purgeable-flags table (lazy-allocated on first set) */
+	lck_mtx_t  hfs_purgeable_mutex;    /* pure leaf lock: protects RAM purgeable table */
+	struct hfs_purgeable_entry *hfs_purgeable_table;
+	struct hfs_purgeable_meta   hfs_purgeable_meta;
 } hfsmount_t;
 
 /*
@@ -949,6 +954,16 @@ extern int hfs_syncroot_set_flag(struct hfsmount *hfsmp, struct vnode *vp,
 extern int hfs_syncroot_find_ancestor(struct hfsmount *hfsmp, struct vnode *vp,
     bool include_self, uint64_t *out_id);
 extern void hfs_syncroot_on_rmdir(struct hfsmount *hfsmp, cnid_t cnid);
+
+/* Wave-101: FPFS per-CNID purgeable-flags helpers (hfs_xattr.c) */
+extern bool hfs_purgeable_is_marked(struct hfsmount *hfsmp, cnid_t cnid);
+extern int hfs_purgeable_ioctl_mark(struct hfsmount *hfsmp, cnid_t cnid, void *data_8);
+extern int hfs_purgeable_ioctl_update_restore(struct hfsmount *hfsmp, cnid_t cnid, const void *data_24);
+extern int hfs_purgeable_ioctl_set_ext(struct hfsmount *hfsmp, cnid_t cnid, const void *data_48);
+extern void hfs_purgeable_ioctl_get_flags(struct hfsmount *hfsmp, cnid_t cnid, void *out_8);
+extern void hfs_purgeable_ioctl_get_flags_ext(struct hfsmount *hfsmp, cnid_t cnid, void *out_16);
+extern void hfs_purgeable_ioctl_get_info(struct hfsmount *hfsmp, cnid_t cnid, void *out_48);
+extern void hfs_purgeable_on_delete(struct hfsmount *hfsmp, cnid_t cnid);
 
 /* Return information about number of metadata blocks for volume */
 extern int hfs_getinfo_metadata_blocks(struct hfsmount *hfsmp, struct hfsinfo_metadata *hinfo);

@@ -1578,6 +1578,17 @@ vattr_data_for_common_attrs( struct attrlist *alp, struct vnode_attr *vap,
 			VATTR_SET_SUPPORTED(vap, va_addedtime);
 		}
 	}
+
+	if (alp->forkattr & ATTR_CMNEXT_EXT_FLAGS) {
+		uint64_t extflags = 0;
+		if (S_ISDIR(cap->ca_mode) && hfs_syncroot_contains(hfsmp, cap->ca_fileid)) {
+			extflags |= EF_IS_SYNC_ROOT;
+		}
+		if (hfs_purgeable_is_marked(hfsmp, cap->ca_fileid)) {
+			extflags |= EF_IS_PURGEABLE;
+		}
+		VATTR_RETURN(vap, va_extflags, extflags);
+	}
 }
 
 static void

@@ -402,6 +402,15 @@ XPC_SINK_STATUSKIT_HELD_ONLY = frozenset({
     "com.apple.StatusKit.publish",
     "com.apple.StatusKit.subscribe",
 })
+# Wave 101: Async background services whose 0 ms ImmediateReject triggered 70/s reconnect storms
+# (CarPlayApp: 23,530/10m SpringBoard [C:11] 50ms loop; analyticsd: 18k/10m backboardd/Preferences
+# 5x retries; plxpclogger: 1.4k/10m backboardd scroll reconnects). Held with adaptive 1s->3s->10s.
+XPC_SINK_WAVE101_HELD_ONLY = frozenset({
+    "com.apple.CarPlayApp.non-launching-service",
+    "com.apple.analyticsd",
+    "com.apple.powerlog.plxpclogger.xpc",
+})
+XPC_SINK_HELD_ONLY_ALL = XPC_SINK_STATUSKIT_HELD_ONLY | XPC_SINK_WAVE101_HELD_ONLY
 XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     # Tier 1: Top live failed lookups (#240 / #248 #12 — 70 hits)
     "com.apple.nfcd.hwmanager",
@@ -409,7 +418,7 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.replicatorservices",
     "com.apple.carkit.dnd.service",
     "com.apple.nearbyd.xpc.nearbyinteraction",
-    # Tier 2: High-frequency >=3x absent Apple daemons/HW (57 hits; homed/searchpartyd restored on-demand in Wave 95)
+    # Tier 2: High-frequency >=3x absent Apple daemons/HW (57 hits; homed/searchpartyd W95, spaceattributiond unsunk W101)
     "com.apple.wifip2pd",
     "com.apple.proactive.PersonalizationPortrait.SocialHighlight",
     "com.apple.biome.compute.publisher.service",
@@ -417,15 +426,13 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.transparencyd",
     "com.apple.coreduetd.knowledge",
     "com.apple.nearbyd.xpc.nearbyinteraction.observer",
-    "com.apple.spaceattributiond",
     "com.apple.NPKCompanionAgent.library",
     "com.apple.carkit.service",
     "com.apple.biomesyncd.sync",
     "com.apple.coreduetd.people",
     "com.apple.photoanalysisd",
-    # Tier 3: 2x absent daemons (18 hits; CallHistorySyncHelper W93, searchpartyd W95, ScreenTimeAgent W100)
+    # Tier 3: 2x absent daemons (18 hits; CallHistorySyncHelper W93, searchpartyd W95, ScreenTimeAgent W100, CarPlayApp held-only W101)
     "com.apple.audioanalyticsd",
-    "com.apple.CarPlayApp.non-launching-service",
     "com.apple.sirittsd",
     "com.apple.mediaanalysisd.analysis",
     "com.apple.proactive.appDirectory",
@@ -500,6 +507,8 @@ XPC_SINK_FORBIDDEN_EXACT = frozenset({
     "com.apple.ScreenTimeSettingsAgent.private",
     "com.apple.UsageTrackingAgent.private",
     "com.apple.spotlightknowledged",
+    # Wave-101: spaceattributiond in xpc-sink fooled libredwood26_settings.dylib into skipping POSIX storage sizer
+    "com.apple.spaceattributiond",
 })
 XPC_SINK_FORBIDDEN_SUBSTRINGS = (
     "-idswake",
@@ -559,8 +568,8 @@ def patch_xpc_sink_noise_plist(
     for svc in extra_immediate_services:
         if _is_xpc_sink_forbidden(svc):
             raise ValueError(f"forbidden service in xpc-sink expansion: {svc}")
-        if svc in XPC_SINK_STATUSKIT_HELD_ONLY:
-            raise ValueError(f"StatusKit service must never be immediate-rejected: {svc}")
+        if svc in XPC_SINK_HELD_ONLY_ALL:
+            raise ValueError(f"Held-only service must never be immediate-rejected: {svc}")
         if svc in active_mach_services:
             skipped_active.append(svc)
             continue
@@ -575,12 +584,23 @@ def patch_xpc_sink_noise_plist(
             imm_set.add(svc)
             added_imm.append(svc)
 
+    # Wave-101: Strip any held-only stormer from ImmediateRejectServices while keeping MachServices active
+    for svc in sorted(XPC_SINK_WAVE101_HELD_ONLY):
+        imm_set.discard(svc)
+        if svc not in active_mach_services and svc not in ms:
+            if len(ms) >= max_services:
+                raise AssertionError(
+                    f"com.redwood.xpc-sink MachServices would exceed MAX_SERVICES ({max_services})"
+                )
+            ms[svc] = True
+            added_ms.append(svc)
+
     for svc in ms:
         if _is_xpc_sink_forbidden(svc):
             raise AssertionError(f"forbidden service found in com.redwood.xpc-sink MachServices: {svc}")
-    for svc in XPC_SINK_STATUSKIT_HELD_ONLY:
+    for svc in XPC_SINK_HELD_ONLY_ALL:
         if svc in imm_set:
-            raise AssertionError(f"StatusKit service forbidden in ImmediateRejectServices: {svc}")
+            raise AssertionError(f"Held-only service forbidden in ImmediateRejectServices: {svc}")
     if len(ms) > max_services:
         raise AssertionError(f"com.redwood.xpc-sink MachServices ({len(ms)}) > MAX_SERVICES ({max_services})")
 
@@ -594,7 +614,7 @@ def patch_xpc_sink_noise_plist(
     assert check["Label"] == "com.redwood.xpc-sink"
     assert len(chk_ms) <= max_services
     assert chk_imm.issubset(set(chk_ms.keys()))
-    assert not (chk_imm & XPC_SINK_STATUSKIT_HELD_ONLY)
+    assert not (chk_imm & XPC_SINK_HELD_ONLY_ALL)
     assert not (set(chk_ms.keys()) & set(active_mach_services))
 
     return out, {
@@ -840,7 +860,7 @@ def build_remote_payload(
     xpc_sink_w30_json = json.dumps(list(XPC_SINK_ALL_IMMEDIATE_SERVICES))
     xpc_sink_forbid_exact_json = json.dumps(sorted(XPC_SINK_FORBIDDEN_EXACT))
     xpc_sink_forbid_sub_json = json.dumps(list(XPC_SINK_FORBIDDEN_SUBSTRINGS))
-    xpc_sink_statuskit_json = json.dumps(sorted(XPC_SINK_STATUSKIT_HELD_ONLY))
+    xpc_sink_statuskit_json = json.dumps(sorted(XPC_SINK_HELD_ONLY_ALL))
 
     if reuse_remote_rootfs:
         loader_rebuild_block = ""
@@ -2839,12 +2859,18 @@ if sink_p.is_file():
     patched = copy.deepcopy(orig)
     ms = dict(patched.get("MachServices") or {{}})
     imm = set(patched.get("ImmediateRejectServices") or [])
-    # Stage 2B: remove any pre-existing sink entry (e.g. com.apple.cloudd) now served by a real active daemon
-    un_sunk = sorted(set(ms.keys()) & active_ms)
+    # Stage 2B / Wave 101: remove any pre-existing sink entry now served by an active daemon or newly forbidden
+    un_sunk = sorted((set(ms.keys()) & active_ms) | set(s for s in ms.keys() if is_forbid(s)))
     for svc in un_sunk:
         ms.pop(svc, None)
         imm.discard(svc)
     added = 0
+    for svc in sorted(sk_held_only):
+        imm.discard(svc)
+        if svc not in active_ms and svc not in ms:
+            assert len(ms) < max_svcs, f"xpc-sink exceeds {{max_svcs}}"
+            ms[svc] = True
+            added += 1
     skipped = []
     for svc in w30_svcs:
         assert not is_forbid(svc) and svc not in sk_held_only, f"Forbidden xpc-sink candidate: {{svc}}"

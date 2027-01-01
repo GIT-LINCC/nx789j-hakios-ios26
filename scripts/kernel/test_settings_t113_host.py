@@ -142,6 +142,60 @@ test_xpc_store_decision(void)
 	    "NSXPCStore", "com.apple.cloudkit.persistence", "Cloud", false, false) == true);
 	assert(rw_settings_xpc_store_should_block(
 	    "NSXPCStore", NULL, "Other", false, false) == false);
+
+	/* Wave-101: financed NSXPCStore -> per-service writable WAL SQLite redirect (fixes Wallet Settings crash) */
+	assert(rw_settings_is_financed_service("com.apple.financed.service.coredatastore") == true);
+	assert(rw_settings_is_financed_service("com.apple.financed.service.store") == true);
+	assert(rw_settings_is_financed_service("com.apple.financed.") == false);
+	assert(rw_settings_is_financed_service("com.apple.financed") == false);
+	assert(rw_settings_is_financed_service("com.apple.ScreenTimeAgent.persistence") == false);
+	assert(rw_settings_is_financed_service(NULL) == false);
+	assert(rw_settings_xpc_store_should_redirect_sqlite("NSXPCStore", "com.apple.financed.service.coredatastore", false) == true);
+	assert(rw_settings_xpc_store_should_redirect_sqlite("NSXPCStore", "com.apple.financed.service.coredatastore", true) == false);
+	assert(rw_settings_xpc_store_should_redirect_sqlite("SQLite", "com.apple.financed.service.coredatastore", false) == false);
+	assert(rw_settings_xpc_store_should_redirect_sqlite("NSXPCStore", "com.apple.ScreenTimeAgent.persistence", false) == false);
+	{
+		char pbuf[256];
+		assert(rw_settings_financed_fallback_sqlite_path(
+		    "com.apple.financed.service.coredatastore", pbuf, sizeof(pbuf)) == true);
+		assert(strcmp(pbuf, RW_SETTINGS_FALLBACK_DIR "/financed_com_apple_financed_service_coredatastore.sqlite") == 0);
+		assert(rw_settings_financed_fallback_sqlite_path(
+		    "com.apple.financed.../evil/path", pbuf, sizeof(pbuf)) == true);
+		assert(strstr(pbuf, "..") == NULL);
+		assert(strchr(pbuf + strlen(RW_SETTINGS_FALLBACK_DIR) + 1, '/') == NULL);
+		assert(rw_settings_financed_fallback_sqlite_path(
+		    "com.apple.ScreenTimeAgent.persistence", pbuf, sizeof(pbuf)) == false);
+		assert(rw_settings_financed_fallback_sqlite_path(
+		    "com.apple.financed.service.store", pbuf, 16) == false);
+	}
+
+	/* Wave-101: HFS+ /private/var always uses POSIX storage fallback even if spaceattributiond responds */
+	assert(rw_settings_should_use_posix_storage(false, "apfs") == true);
+	assert(rw_settings_should_use_posix_storage(false, "hfs") == true);
+	assert(rw_settings_should_use_posix_storage(true, "hfs") == true);
+	assert(rw_settings_should_use_posix_storage(true, "apfs") == false);
+	assert(rw_settings_should_use_posix_storage(true, NULL) == false);
+
+	/* Wave-101: SM8750 DSP battery health capacity %, service state, and management state */
+	assert(rw_settings_calc_battery_max_cap_pct(6860000, 7050000) == 97);
+	assert(rw_settings_calc_battery_max_cap_pct(7050000, 7050000) == 100);
+	assert(rw_settings_calc_battery_max_cap_pct(7500000, 7050000) == 100);
+	assert(rw_settings_calc_battery_max_cap_pct(5640000, 7050000) == 80);
+	assert(rw_settings_calc_battery_max_cap_pct(5500000, 7050000) == 78);
+	assert(rw_settings_calc_battery_max_cap_pct(1000, 7050000) == 1);
+	assert(rw_settings_calc_battery_max_cap_pct(0, 7050000) == -1);
+	assert(rw_settings_calc_battery_max_cap_pct(6860000, 0) == -1);
+	assert(rw_settings_calc_battery_max_cap_pct(-1, 7050000) == -1);
+	assert(rw_settings_calc_battery_service_state(97) == 0);
+	assert(rw_settings_calc_battery_service_state(80) == 0);
+	assert(rw_settings_calc_battery_service_state(79) == 1);
+	assert(rw_settings_calc_battery_service_state(0) == -1);
+	assert(rw_settings_calc_battery_service_state(-1) == -1);
+	assert(rw_settings_calc_battery_mgmt_state(0, 97) == 1);
+	assert(rw_settings_calc_battery_mgmt_state(0, 0) == 0);
+	assert(rw_settings_calc_battery_mgmt_state(0, -1) == 0);
+	assert(rw_settings_calc_battery_mgmt_state(2, 97) == 2);
+	assert(rw_settings_calc_battery_mgmt_state(4, 97) == 4);
 }
 
 static void

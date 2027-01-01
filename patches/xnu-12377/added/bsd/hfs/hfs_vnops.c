@@ -1196,6 +1196,9 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
 		if (v_type == VDIR && hfs_syncroot_contains(hfsmp, cp->c_fileid)) {
 			extflags |= EF_IS_SYNC_ROOT;
 		}
+		if (hfs_purgeable_is_marked(hfsmp, cp->c_fileid)) {
+			extflags |= EF_IS_PURGEABLE;
+		}
 		VATTR_RETURN(vap, va_extflags, extflags);
 	}
 
@@ -3453,6 +3456,7 @@ hfs_vnop_rmdir(struct vnop_rmdir_args *ap)
 
 	if (error == 0) {
 		hfs_syncroot_on_rmdir(VTOHFS(vp), removed_cnid);
+		hfs_purgeable_on_delete(VTOHFS(vp), removed_cnid);
 	}
 
 	return (error);
@@ -3707,6 +3711,7 @@ hfs_vnop_remove(struct vnop_remove_args *ap)
 	int error=0, recycle_rsrc=0;
 	int recycle_vnode = 0;
 	uint32_t rsrc_vid = 0;
+	cnid_t removed_cnid = 0;
 
 	if (dvp == vp) {
 		return (EINVAL);
@@ -3796,6 +3801,7 @@ relock:
 		goto rm_done;	
 	}
 
+	removed_cnid = cp->c_fileid;
 	error = hfs_removefile(dvp, vp, ap->a_cnp, ap->a_flags, 0, 0, NULL, 0);
 	
 	/*
@@ -3842,6 +3848,10 @@ relock:
 rm_done:
 	hfs_unlockpair(dcp, cp);
 	hfs_unlock_truncate(cp, HFS_LOCK_DEFAULT);
+
+	if (error == 0) {
+		hfs_purgeable_on_delete(VTOHFS(vp), removed_cnid);
+	}
 
 	if (recycle_rsrc) {
 		/* inactive or reclaim on rvp will clean up the blocks from the rsrc fork */

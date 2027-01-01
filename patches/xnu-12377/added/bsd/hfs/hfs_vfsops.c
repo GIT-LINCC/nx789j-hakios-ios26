@@ -1335,6 +1335,9 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
 	lck_mtx_init(&hfsmp->hfs_syncroot_io_mutex, hfs_mutex_group, hfs_lock_attr);
 	lck_mtx_init(&hfsmp->hfs_syncroot_mutex, hfs_mutex_group, hfs_lock_attr);
 	hfsmp->hfs_syncroot_count = 0;
+	lck_mtx_init(&hfsmp->hfs_purgeable_mutex, hfs_mutex_group, hfs_lock_attr);
+	hfsmp->hfs_purgeable_table = NULL;
+	bzero(&hfsmp->hfs_purgeable_meta, sizeof(hfsmp->hfs_purgeable_meta));
 	lck_rw_init(&hfsmp->hfs_global_lock, hfs_rwlock_group, hfs_lock_attr);
 	lck_spin_init(&hfsmp->vcbFreeExtLock, hfs_spinlock_group, hfs_lock_attr);
 #if NEW_XATTR
@@ -2656,6 +2659,13 @@ hfs_locks_destroy(struct hfsmount *hfsmp)
 
 	lck_mtx_destroy(&hfsmp->hfs_mutex, hfs_mutex_group);
 	lck_mtx_destroy(&hfsmp->hfc_mutex, hfs_mutex_group);
+	if (hfsmp->hfs_purgeable_table != NULL) {
+		hfs_free_data(hfsmp->hfs_purgeable_table,
+		    sizeof(struct hfs_purgeable_entry) * HFS_PURGEABLE_MAX_ENTRIES);
+		hfsmp->hfs_purgeable_table = NULL;
+		bzero(&hfsmp->hfs_purgeable_meta, sizeof(hfsmp->hfs_purgeable_meta));
+	}
+	lck_mtx_destroy(&hfsmp->hfs_purgeable_mutex, hfs_mutex_group);
 	lck_mtx_destroy(&hfsmp->hfs_syncroot_mutex, hfs_mutex_group);
 	lck_mtx_destroy(&hfsmp->hfs_syncroot_io_mutex, hfs_mutex_group);
 	lck_rw_destroy(&hfsmp->hfs_global_lock, hfs_rwlock_group);

@@ -50,17 +50,23 @@ def main() -> int:
         "com.apple.accessibility.AXSpringBoardServer",
     ):
         assert forbidden not in ms, f"forbidden MachService in xpc-sink: {forbidden}"
-    # Newly silenced pruned-daemon noisy XPCs MUST be in ImmediateRejectServices (0 ms non-blocking!)
+    # Synchronous pruned-daemon XPCs remain in ImmediateRejectServices (0 ms non-blocking!)
     for required in (
         "com.apple.cloudd",
-        "com.apple.analyticsd",
-        "com.apple.powerlog.plxpclogger.xpc",
         "com.apple.kvsd",
         "com.apple.biome.access.system",
         "com.apple.biome.access.user",
     ):
         assert required in ms, f"missing {required} in MachServices"
         assert required in imm, f"missing {required} in ImmediateRejectServices"
+    # Wave-101: async background stormers stay in MachServices with adaptive hold (NOT ImmediateReject)
+    for held_only in (
+        "com.apple.CarPlayApp.non-launching-service",
+        "com.apple.analyticsd",
+        "com.apple.powerlog.plxpclogger.xpc",
+    ):
+        assert held_only in ms, f"missing {held_only} in MachServices"
+        assert held_only not in imm, f"Wave-101 stormer {held_only} must NOT be in ImmediateRejectServices"
 
     pure_lpg = between(
         fan,

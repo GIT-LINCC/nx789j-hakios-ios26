@@ -2625,6 +2625,206 @@ hfs_syncroot_on_rmdir(struct hfsmount *hfsmp, cnid_t cnid)
 	lck_mtx_unlock(&hfsmp->hfs_syncroot_io_mutex);
 }
 
+/*
+ * Wave-101: Per-CNID in-memory purgeable-flags table helpers.
+ * Lazy-allocated outside hfs_purgeable_mutex so non-FPFS mounts consume 0 bytes
+ * and no blocking allocation ever occurs while holding the leaf mutex.
+ */
+static int
+hfs_purgeable_ensure_table_locked(struct hfsmount *hfsmp)
+{
+	const size_t tab_bytes = sizeof(struct hfs_purgeable_entry) * HFS_PURGEABLE_MAX_ENTRIES;
+
+	if (hfsmp->hfs_purgeable_table != NULL) {
+		return 0;
+	}
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+	struct hfs_purgeable_entry *fresh = hfs_malloc_zero_data(tab_bytes);
+	if (fresh == NULL) {
+		lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+		return ENOMEM;
+	}
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	if (hfsmp->hfs_purgeable_table == NULL) {
+		__atomic_store_n(&hfsmp->hfs_purgeable_table, fresh, __ATOMIC_RELEASE);
+	} else {
+		lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+		hfs_free_data(fresh, tab_bytes);
+		lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	}
+	return 0;
+}
+
+bool
+hfs_purgeable_is_marked(struct hfsmount *hfsmp, cnid_t cnid)
+{
+	bool marked;
+
+	if (hfsmp == NULL || cnid < HFS_SYNCROOT_MIN_CNID) {
+		return false;
+	}
+	/* Fast lockless exit on mounts that never use FPFS purgeable ioctls */
+	if (__atomic_load_n(&hfsmp->hfs_purgeable_table, __ATOMIC_ACQUIRE) == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	marked = hfs_purgeable_table_contains(hfsmp->hfs_purgeable_table,
+	    HFS_PURGEABLE_MAX_ENTRIES, &hfsmp->hfs_purgeable_meta, (uint32_t)cnid);
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+	return marked;
+}
+
+int
+hfs_purgeable_ioctl_mark(struct hfsmount *hfsmp, cnid_t cnid, void *data_8)
+{
+	uint64_t in_flags;
+	int err = 0;
+
+	if (hfsmp == NULL || data_8 == NULL || cnid < HFS_SYNCROOT_MIN_CNID) {
+		return EINVAL;
+	}
+	in_flags = hfs_fpfs_read_le64((const uint8_t *)data_8);
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	if (in_flags == 0u) {
+		if (hfsmp->hfs_purgeable_table != NULL) {
+			hfs_purgeable_table_remove(hfsmp->hfs_purgeable_table,
+			    HFS_PURGEABLE_MAX_ENTRIES, &hfsmp->hfs_purgeable_meta, (uint32_t)cnid);
+		}
+		hfs_fpfs_write_le64((uint8_t *)data_8, 0u);
+	} else {
+		err = hfs_purgeable_ensure_table_locked(hfsmp);
+		if (err == 0 && hfsmp->hfs_purgeable_table != NULL) {
+			err = hfs_purgeable_apply_mark(hfsmp->hfs_purgeable_table,
+			    HFS_PURGEABLE_MAX_ENTRIES, &hfsmp->hfs_purgeable_meta,
+			    (uint32_t)cnid, (uint8_t *)data_8);
+		}
+	}
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+	return err;
+}
+
+int
+hfs_purgeable_ioctl_update_restore(struct hfsmount *hfsmp, cnid_t cnid, const void *data_24)
+{
+	uint64_t w0;
+	int err = 0;
+
+	if (hfsmp == NULL || data_24 == NULL || cnid < HFS_SYNCROOT_MIN_CNID) {
+		return EINVAL;
+	}
+	w0 = hfs_fpfs_read_le64((const uint8_t *)data_24);
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	if (w0 == 0u) {
+		if (hfsmp->hfs_purgeable_table != NULL) {
+			hfs_purgeable_table_remove(hfsmp->hfs_purgeable_table,
+			    HFS_PURGEABLE_MAX_ENTRIES, &hfsmp->hfs_purgeable_meta, (uint32_t)cnid);
+		}
+	} else {
+		err = hfs_purgeable_ensure_table_locked(hfsmp);
+		if (err == 0 && hfsmp->hfs_purgeable_table != NULL) {
+			err = hfs_purgeable_apply_update_restore(hfsmp->hfs_purgeable_table,
+			    HFS_PURGEABLE_MAX_ENTRIES, &hfsmp->hfs_purgeable_meta,
+			    (uint32_t)cnid, (const uint8_t *)data_24);
+		}
+	}
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+	return err;
+}
+
+int
+hfs_purgeable_ioctl_set_ext(struct hfsmount *hfsmp, cnid_t cnid, const void *data_48)
+{
+	uint64_t w0;
+	int err = 0;
+
+	if (hfsmp == NULL || data_48 == NULL || cnid < HFS_SYNCROOT_MIN_CNID) {
+		return EINVAL;
+	}
+	w0 = hfs_fpfs_read_le64((const uint8_t *)data_48);
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	if (w0 == 0u) {
+		if (hfsmp->hfs_purgeable_table != NULL) {
+			hfs_purgeable_table_remove(hfsmp->hfs_purgeable_table,
+			    HFS_PURGEABLE_MAX_ENTRIES, &hfsmp->hfs_purgeable_meta, (uint32_t)cnid);
+		}
+	} else {
+		err = hfs_purgeable_ensure_table_locked(hfsmp);
+		if (err == 0 && hfsmp->hfs_purgeable_table != NULL) {
+			err = hfs_purgeable_apply_set_ext(hfsmp->hfs_purgeable_table,
+			    HFS_PURGEABLE_MAX_ENTRIES, &hfsmp->hfs_purgeable_meta,
+			    (uint32_t)cnid, (const uint8_t *)data_48);
+		}
+	}
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+	return err;
+}
+
+void
+hfs_purgeable_ioctl_get_flags(struct hfsmount *hfsmp, cnid_t cnid, void *out_8)
+{
+	if (out_8 == NULL) {
+		return;
+	}
+	if (hfsmp == NULL || cnid < HFS_SYNCROOT_MIN_CNID ||
+	    __atomic_load_n(&hfsmp->hfs_purgeable_table, __ATOMIC_ACQUIRE) == NULL) {
+		hfs_fpfs_write_le64((uint8_t *)out_8, 0u);
+		return;
+	}
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	hfs_purgeable_fill_flags(hfsmp->hfs_purgeable_table, HFS_PURGEABLE_MAX_ENTRIES,
+	    &hfsmp->hfs_purgeable_meta, (uint32_t)cnid, (uint8_t *)out_8);
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+}
+
+void
+hfs_purgeable_ioctl_get_flags_ext(struct hfsmount *hfsmp, cnid_t cnid, void *out_16)
+{
+	if (out_16 == NULL) {
+		return;
+	}
+	if (hfsmp == NULL || cnid < HFS_SYNCROOT_MIN_CNID ||
+	    __atomic_load_n(&hfsmp->hfs_purgeable_table, __ATOMIC_ACQUIRE) == NULL) {
+		bzero(out_16, 16u);
+		return;
+	}
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	hfs_purgeable_fill_flags_ext(hfsmp->hfs_purgeable_table, HFS_PURGEABLE_MAX_ENTRIES,
+	    &hfsmp->hfs_purgeable_meta, (uint32_t)cnid, (uint8_t *)out_16);
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+}
+
+void
+hfs_purgeable_ioctl_get_info(struct hfsmount *hfsmp, cnid_t cnid, void *out_48)
+{
+	if (out_48 == NULL) {
+		return;
+	}
+	if (hfsmp == NULL || cnid < HFS_SYNCROOT_MIN_CNID ||
+	    __atomic_load_n(&hfsmp->hfs_purgeable_table, __ATOMIC_ACQUIRE) == NULL) {
+		bzero(out_48, 48u);
+		return;
+	}
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	hfs_purgeable_fill_info(hfsmp->hfs_purgeable_table, HFS_PURGEABLE_MAX_ENTRIES,
+	    &hfsmp->hfs_purgeable_meta, (uint32_t)cnid, (uint8_t *)out_48);
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+}
+
+void
+hfs_purgeable_on_delete(struct hfsmount *hfsmp, cnid_t cnid)
+{
+	if (hfsmp == NULL || cnid < HFS_SYNCROOT_MIN_CNID ||
+	    __atomic_load_n(&hfsmp->hfs_purgeable_table, __ATOMIC_ACQUIRE) == NULL) {
+		return;
+	}
+	lck_mtx_lock(&hfsmp->hfs_purgeable_mutex);
+	if (hfsmp->hfs_purgeable_table != NULL) {
+		hfs_purgeable_table_remove(hfsmp->hfs_purgeable_table,
+		    HFS_PURGEABLE_MAX_ENTRIES, &hfsmp->hfs_purgeable_meta, (uint32_t)cnid);
+	}
+	lck_mtx_unlock(&hfsmp->hfs_purgeable_mutex);
+}
+
 
 /*
  * hfs_attrkeycompare - compare two attribute b-tree keys.

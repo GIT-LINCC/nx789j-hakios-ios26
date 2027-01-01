@@ -236,23 +236,24 @@ def gate3_xpc_sink_expansion_and_collision_audit(repo: Path) -> None:
     }
     raw_base = plistlib.dumps(base_sink, fmt=plistlib.FMT_XML, sort_keys=True)
 
-    # 1. Verify exact Wave 30 expansion counts, StatusKit held-only invariant, and idempotency
+    # 1. Verify exact Wave 30 (+ Wave 101) expansion counts, held-only invariants, and idempotency
     w30_svcs = pack_mod.XPC_SINK_WAVE30_IMMEDIATE_SERVICES
-    assert len(w30_svcs) == len(set(w30_svcs)) == 33, f"Expected 33 unique Wave 30 services, got {len(w30_svcs)}"
+    assert len(w30_svcs) == len(set(w30_svcs)) == 31, f"Expected 31 unique Wave 30 services, got {len(w30_svcs)}"
     out1, rep1 = pack_mod.patch_xpc_sink_noise_plist(raw_base)
     assert rep1["changed"] is True
     assert rep1["mach_services_orig"] == 13
-    assert rep1["mach_services_total"] == 46 <= 64
+    assert rep1["mach_services_total"] == 45 <= 64
     assert rep1["immediate_orig"] == 6
-    assert rep1["immediate_total"] == 39
-    assert len(rep1["added_mach_services"]) == 33
+    assert rep1["immediate_total"] == 35
+    assert len(rep1["added_mach_services"]) == 32
     assert rep1["skipped_active_collisions"] == []
 
     doc1 = plistlib.loads(out1)
     ms1 = doc1["MachServices"]
     imm1 = set(doc1["ImmediateRejectServices"])
-    for sk in pack_mod.XPC_SINK_STATUSKIT_HELD_ONLY:
-        assert sk in ms1 and sk not in imm1, f"StatusKit invariant violated for {sk}"
+    for sk in pack_mod.XPC_SINK_HELD_ONLY_ALL:
+        assert sk in ms1 and sk not in imm1, f"Held-only invariant violated for {sk}"
+    assert "com.apple.spaceattributiond" not in ms1 and "com.apple.spaceattributiond" not in imm1
     for req in (
         "com.apple.nfcd.hwmanager",
         "com.apple.routined.registration",
@@ -302,6 +303,10 @@ def gate3_xpc_sink_expansion_and_collision_audit(repo: Path) -> None:
         "com.apple.ScreenTimeAgent.persistence",
         "com.apple.ScreenTimeAgent.communication",
         "com.apple.spotlightknowledged",
+        "com.apple.spaceattributiond",
+        "com.apple.CarPlayApp.non-launching-service",
+        "com.apple.analyticsd",
+        "com.apple.powerlog.plxpclogger.xpc",
     ):
         rejected = False
         try:

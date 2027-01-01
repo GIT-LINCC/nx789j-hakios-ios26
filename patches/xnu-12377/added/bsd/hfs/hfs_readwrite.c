@@ -3444,45 +3444,52 @@ fail_change_next_allocation:
 #endif /* HFS_COMPRESSION */
 
 	case HFS_APFSIOC_GET_PURGEABLE_FILE_FLAGS:
-		if (ap->a_data == NULL) {
+		if (ap->a_data == NULL || VTOC(vp) == NULL) {
 			return EINVAL;
 		}
-		*(uint64_t *)ap->a_data = 0;
+		hfs_purgeable_ioctl_get_flags(hfsmp, VTOC(vp)->c_fileid, ap->a_data);
 		return 0;
 
 	case HFS_APFSIOC_GET_PURGEABLE_FILE_FLAGS_EXT:
-		if (ap->a_data == NULL) {
+		if (ap->a_data == NULL || VTOC(vp) == NULL) {
 			return EINVAL;
 		}
-		bzero(ap->a_data, 16);
+		hfs_purgeable_ioctl_get_flags_ext(hfsmp, VTOC(vp)->c_fileid, ap->a_data);
 		return 0;
 
 	case HFS_APFSIOC_GET_PURGEABLE_STATS:
-		if (ap->a_data == NULL) {
+		if (ap->a_data == NULL || VTOC(vp) == NULL) {
 			return EINVAL;
 		}
-		bzero(ap->a_data, 48);
+		hfs_purgeable_ioctl_get_info(hfsmp, VTOC(vp)->c_fileid, ap->a_data);
 		return 0;
 
 	case HFS_APFSIOC_MARK_PURGEABLE:
-		if (ap->a_data == NULL) {
+		if (ap->a_data == NULL || VTOC(vp) == NULL) {
 			return EINVAL;
 		}
 		if (hfsmp->hfs_flags & HFS_READ_ONLY) {
 			return EROFS;
 		}
-		*(uint64_t *)ap->a_data = 0;
-		return 0;
+		return hfs_purgeable_ioctl_mark(hfsmp, VTOC(vp)->c_fileid, ap->a_data);
 
 	case HFS_APFSIOC_UPDATE_PURGENCY_RESTORE:
-	case HFS_APFSIOC_SET_PURGEABLE_EXT:
-		if (ap->a_data == NULL) {
+		if (ap->a_data == NULL || VTOC(vp) == NULL) {
 			return EINVAL;
 		}
 		if (hfsmp->hfs_flags & HFS_READ_ONLY) {
 			return EROFS;
 		}
-		return 0;
+		return hfs_purgeable_ioctl_update_restore(hfsmp, VTOC(vp)->c_fileid, ap->a_data);
+
+	case HFS_APFSIOC_SET_PURGEABLE_EXT:
+		if (ap->a_data == NULL || VTOC(vp) == NULL) {
+			return EINVAL;
+		}
+		if (hfsmp->hfs_flags & HFS_READ_ONLY) {
+			return EROFS;
+		}
+		return hfs_purgeable_ioctl_set_ext(hfsmp, VTOC(vp)->c_fileid, ap->a_data);
 
 	case HFS_APFSIOC_REVOKE_CHILDREN:
 		if (ap->a_data == NULL) {

@@ -176,14 +176,123 @@ test_dirstats_fill(void)
 	assert(ds.child_count == 0u);
 }
 
-/* 8-thread concurrency stress mimicking hfs_syncroot_io_mutex + hfs_syncroot_mutex */
+static void
+test_purgeable_roundtrip_and_lru(void)
+{
+	struct hfs_purgeable_entry tab[16];
+	struct hfs_purgeable_meta meta;
+	uint8_t raw8[8], raw16[16], raw24[24], raw48[48], out48[48];
+
+	memset(tab, 0, sizeof(tab));
+	memset(&meta, 0, sizeof(meta));
+
+	/* 1. Empty lookup returns zeros (NULL table & empty table both safe) */
+	assert(!hfs_purgeable_table_contains(NULL, 16, &meta, 100583u));
+	assert(!hfs_purgeable_table_contains(tab, 16, &meta, 100583u));
+	hfs_purgeable_fill_flags(NULL, 16, &meta, 100583u, raw8);
+	assert(hfs_fpfs_read_le64(raw8) == 0u);
+	hfs_purgeable_fill_flags_ext(NULL, 16, &meta, 100583u, raw16);
+	assert(hfs_fpfs_read_le64(raw16) == 0u && hfs_fpfs_read_le64(raw16 + 8) == 0u);
+	hfs_purgeable_fill_info(NULL, 16, &meta, 100583u, out48);
+	assert(hfs_fpfs_read_le64(out48) == 0u);
+
+	/* 2. Exact 23G90 _fpfs_set_evictable -> APFSIOC_UPDATE_PURGENCY_RESTORE roundtrip:
+	 *    urgency=0x0800 (high), mark=0x10104, has_syncroot=0x20000, reason=5 (createdLocally << 28),
+	 *    tag=77 (<< 32), aux=16845190 (syncroot CNID) */
+	memset(raw24, 0, sizeof(raw24));
+	uint64_t expected_flags = 0x10104ULL | 0x0800ULL | 0x20000ULL | (5ULL << 28) | (77ULL << 32);
+	hfs_fpfs_write_le64(raw24 + 0, expected_flags);
+	hfs_fpfs_write_le64(raw24 + 8, 16845190ULL);
+	assert(hfs_purgeable_apply_update_restore(tab, 16, &meta, 100583u, raw24) == 0);
+	assert(meta.count == 1u);
+	assert(hfs_purgeable_table_contains(tab, 16, &meta, 100583u));
+	assert(!hfs_purgeable_table_contains(tab, 16, &meta, 100584u));
+
+	/* _fpfs_eviction_properties checks GET_PURGEABLE_FILE_FLAGS (bit 8 = 0x100, urgency = flags & 0x8e00) */
+	hfs_purgeable_fill_flags(tab, 16, &meta, 100583u, raw8);
+	uint64_t got_flags = hfs_fpfs_read_le64(raw8);
+	assert(got_flags == expected_flags);
+	assert((raw8[1] & 1u) == 1u); /* bit 8 set */
+	assert((got_flags & 0x8e00ULL) == 0x0800ULL);
+
+	/* _fpfs_eviction_properties checks GET_PURGEABLE_FILE_FLAGS_EXT: byte +6 bits [5:2] = reason (5), +8 = syncroot */
+	hfs_purgeable_fill_flags_ext(tab, 16, &meta, 100583u, raw16);
+	assert(((raw16[6] >> 2) & 0xfu) == 5u);
+	assert(hfs_fpfs_read_le64(raw16 + 8) == 16845190ULL);
+
+	/* _fpfs_get_purgeable_info / _fpfs_update_purgency checks GET_PURGEABLE_STATS (48 B) */
+	hfs_purgeable_fill_info(tab, 16, &meta, 100583u, out48);
+	assert(hfs_fpfs_read_le64(out48 + 0) == expected_flags);
+	assert(hfs_fpfs_read_le64(out48 + 24) == 77ULL);
+	assert(hfs_fpfs_read_le64(out48 + 32) == 16845190ULL);
+
+	/* 3. APFSIOC_SET_PURGEABLE_EXT (48 B, retention timestamp at +32) */
+	memset(raw48, 0, sizeof(raw48));
+	uint64_t non_evict_flags = 0x10005ULL;
+	uint64_t retention_ns = 987654321000ULL;
+	hfs_fpfs_write_le64(raw48 + 0, non_evict_flags);
+	hfs_fpfs_write_le64(raw48 + 24, 99ULL);
+	hfs_fpfs_write_le64(raw48 + 32, retention_ns);
+	assert(hfs_purgeable_apply_set_ext(tab, 16, &meta, 200001u, raw48) == 0);
+	assert(meta.count == 2u);
+	assert(hfs_purgeable_table_contains(tab, 16, &meta, 200001u));
+	hfs_purgeable_fill_info(tab, 16, &meta, 200001u, out48);
+	assert(hfs_fpfs_read_le64(out48 + 0) == non_evict_flags);
+	assert(hfs_fpfs_read_le64(out48 + 24) == 99ULL);
+	assert(hfs_fpfs_read_le64(out48 + 32) == retention_ns);
+
+	/* 4. APFSIOC_MARK_PURGEABLE set & clear (0 clears slot & rebuilds Bloom cleanly) */
+	hfs_fpfs_write_le64(raw8, 0x1020bULL);
+	assert(hfs_purgeable_apply_mark(tab, 16, &meta, 300001u, raw8) == 0);
+	assert(meta.count == 3u && hfs_purgeable_table_contains(tab, 16, &meta, 300001u));
+	assert(hfs_fpfs_read_le64(raw8) == 0x1020bULL);
+	hfs_purgeable_fill_flags(tab, 16, &meta, 300001u, raw8);
+	assert(hfs_fpfs_read_le64(raw8) == 0x1020bULL);
+	hfs_fpfs_write_le64(raw8, 0u);
+	assert(hfs_purgeable_apply_mark(tab, 16, &meta, 300001u, raw8) == 0);
+	assert(meta.count == 2u && !hfs_purgeable_table_contains(tab, 16, &meta, 300001u));
+	assert(hfs_purgeable_table_contains(tab, 16, &meta, 100583u));
+	assert(hfs_purgeable_table_contains(tab, 16, &meta, 200001u));
+	hfs_purgeable_fill_flags(tab, 16, &meta, 300001u, raw8);
+	assert(hfs_fpfs_read_le64(raw8) == 0u);
+
+	/* 5. Bounded LRU eviction on full table (16 slots + 20 inserts -> newest survive, oldest evicted) */
+	memset(tab, 0, sizeof(tab));
+	memset(&meta, 0, sizeof(meta));
+	meta.next_gen = 0xfffffffaU; /* also exercises uint32 wraparound! */
+	for (uint32_t k = 0; k < 20; k++) {
+		hfs_fpfs_write_le64(raw8, 0x10104ULL | ((uint64_t)k << 32));
+		assert(hfs_purgeable_apply_mark(tab, 16, &meta, 5000u + k, raw8) == 0);
+	}
+	assert(meta.count == 16u);
+	assert(!hfs_purgeable_table_contains(tab, 16, &meta, 5000u));
+	hfs_purgeable_fill_flags(tab, 16, &meta, 5000u, raw8);
+	assert(hfs_fpfs_read_le64(raw8) == 0u); /* oldest evicted */
+	assert(hfs_purgeable_table_contains(tab, 16, &meta, 5019u));
+	hfs_purgeable_fill_flags(tab, 16, &meta, 5019u, raw8);
+	assert(hfs_fpfs_read_le64(raw8) == (0x10104ULL | (19ULL << 32))); /* newest retained */
+
+	/* 6. Unlink cleanup removes entry & preserves remaining entries via swap-with-last */
+	hfs_purgeable_table_remove(tab, 16, &meta, 5010u);
+	assert(meta.count == 15u && !hfs_purgeable_table_contains(tab, 16, &meta, 5010u));
+	assert(hfs_purgeable_table_contains(tab, 16, &meta, 5019u));
+	hfs_purgeable_table_remove(tab, 16, &meta, 5019u);
+	assert(meta.count == 14u && !hfs_purgeable_table_contains(tab, 16, &meta, 5019u));
+	hfs_purgeable_fill_flags(tab, 16, &meta, 5019u, raw8);
+	assert(hfs_fpfs_read_le64(raw8) == 0u);
+}
+
+/* 8-thread concurrency stress mimicking hfs_syncroot_io_mutex + hfs_syncroot_mutex + hfs_purgeable_mutex */
 struct mt_state {
 	pthread_mutex_t io_mtx;
 	pthread_mutex_t leaf_mtx;
+	pthread_mutex_t purge_mtx;
 	uint32_t ids[HFS_SYNCROOT_MAX_ENTRIES];
 	uint32_t cnt;
 	uint8_t disk[HFS_SYNCROOT_MAX_BYTES];
 	size_t disk_len;
+	struct hfs_purgeable_entry purge_tab[64];
+	struct hfs_purgeable_meta  purge_meta;
 };
 
 static struct mt_state g_mt;
@@ -226,10 +335,30 @@ mt_worker(void *arg)
 			}
 			pthread_mutex_unlock(&g_mt.io_mtx);
 		} else {
-			/* Fast-path leaf reader */
+			/* Fast-path leaf reader + concurrent purgeable-table churn */
 			pthread_mutex_lock(&g_mt.leaf_mtx);
 			(void)hfs_syncroot_list_contains(g_mt.ids, g_mt.cnt, cnid);
 			pthread_mutex_unlock(&g_mt.leaf_mtx);
+
+			pthread_mutex_lock(&g_mt.purge_mtx);
+			if ((iter & 3) == 0) {
+				uint8_t r24[24];
+				memset(r24, 0, sizeof(r24));
+				hfs_fpfs_write_le64(r24, 0x10904ULL | ((uint64_t)(tid & 7u) << 28));
+				hfs_fpfs_write_le64(r24 + 8, (uint64_t)base_cnid);
+				assert(hfs_purgeable_apply_update_restore(g_mt.purge_tab, 64,
+				    &g_mt.purge_meta, cnid, r24) == 0);
+			} else if ((iter & 3) == 1) {
+				uint8_t r16[16];
+				(void)hfs_purgeable_table_contains(g_mt.purge_tab, 64, &g_mt.purge_meta, cnid);
+				hfs_purgeable_fill_flags_ext(g_mt.purge_tab, 64, &g_mt.purge_meta, cnid, r16);
+			} else if ((iter & 3) == 2) {
+				uint8_t r48[48];
+				hfs_purgeable_fill_info(g_mt.purge_tab, 64, &g_mt.purge_meta, cnid, r48);
+			} else {
+				hfs_purgeable_table_remove(g_mt.purge_tab, 64, &g_mt.purge_meta, cnid);
+			}
+			pthread_mutex_unlock(&g_mt.purge_mtx);
 		}
 	}
 	return NULL;
@@ -242,6 +371,7 @@ test_multithread_syncroot(void)
 	memset(&g_mt, 0, sizeof(g_mt));
 	assert(pthread_mutex_init(&g_mt.io_mtx, NULL) == 0);
 	assert(pthread_mutex_init(&g_mt.leaf_mtx, NULL) == 0);
+	assert(pthread_mutex_init(&g_mt.purge_mtx, NULL) == 0);
 
 	for (uintptr_t i = 0; i < 8; i++) {
 		assert(pthread_create(&th[i], NULL, mt_worker, (void *)i) == 0);
@@ -261,6 +391,7 @@ test_multithread_syncroot(void)
 			assert(hfs_syncroot_list_contains(g_mt.ids, g_mt.cnt, dec[i]));
 		}
 	}
+	pthread_mutex_destroy(&g_mt.purge_mtx);
 	pthread_mutex_destroy(&g_mt.leaf_mtx);
 	pthread_mutex_destroy(&g_mt.io_mtx);
 }
@@ -272,6 +403,7 @@ main(void)
 	test_syncroot_codec();
 	test_dataless_cmpfs_validator();
 	test_dirstats_fill();
+	test_purgeable_roundtrip_and_lru();
 	test_multithread_syncroot();
 	printf("HFS_FPFS_C_UNIT_PASS\n");
 	return 0;
@@ -287,6 +419,7 @@ def verify_static_wiring() -> None:
         "hfs_xattr.c": (HFS_DIR / "hfs_xattr.c").read_text(encoding="utf-8"),
         "hfs_readwrite.c": (HFS_DIR / "hfs_readwrite.c").read_text(encoding="utf-8"),
         "hfs_vnops.c": (HFS_DIR / "hfs_vnops.c").read_text(encoding="utf-8"),
+        "hfs_attrlist.c": (HFS_DIR / "hfs_attrlist.c").read_text(encoding="utf-8"),
         "hfs_vfsutils.c": (HFS_DIR / "hfs_vfsutils.c").read_text(encoding="utf-8"),
         "hfs_lookup.c": (HFS_DIR / "hfs_lookup.c").read_text(encoding="utf-8"),
     }
@@ -305,12 +438,20 @@ def verify_static_wiring() -> None:
             "HFS_APFSIOC_REVOKE_CHILDREN",
             "HFS_APFSIOC_GET_PURGEABLE_STATS_EXT",
             "HFS_APFSIOC_QUERY_PURGEABLE_BYTES",
+            "hfs_purgeable_apply_update_restore(",
+            "hfs_purgeable_fill_flags_ext(",
+            "hfs_purgeable_fill_info(",
         ],
         "hfs.h": [
             'include "hfs_fpfs_compat.h"',
             "hfs_syncroot_io_mutex",
             "hfs_syncroot_mutex",
             "hfs_syncroot_ids[HFS_SYNCROOT_MAX_ENTRIES]",
+            "hfs_purgeable_mutex",
+            "hfs_purgeable_table",
+            "hfs_purgeable_meta",
+            "hfs_purgeable_is_marked(",
+            "hfs_purgeable_on_delete(",
             "hfs_syncroot_set_flag(",
             "hfs_syncroot_find_ancestor(",
             "hfs_syncroot_on_rmdir(",
@@ -319,7 +460,9 @@ def verify_static_wiring() -> None:
         "hfs_vfsops.c": [
             "lck_mtx_init(&hfsmp->hfs_syncroot_io_mutex",
             "lck_mtx_init(&hfsmp->hfs_syncroot_mutex",
+            "lck_mtx_init(&hfsmp->hfs_purgeable_mutex",
             "hfs_syncroot_load(hfsmp);",
+            "lck_mtx_destroy(&hfsmp->hfs_purgeable_mutex",
             "lck_mtx_destroy(&hfsmp->hfs_syncroot_mutex",
             "lck_mtx_destroy(&hfsmp->hfs_syncroot_io_mutex",
             "VOL_CAP_INT_CLONE",
@@ -330,6 +473,10 @@ def verify_static_wiring() -> None:
             "hfs_syncroot_set_flag(",
             "hfs_syncroot_find_ancestor(",
             "hfs_syncroot_on_rmdir(",
+            "hfs_purgeable_is_marked(",
+            "hfs_purgeable_ioctl_update_restore(",
+            "hfs_purgeable_ioctl_get_flags_ext(",
+            "hfs_purgeable_on_delete(",
             "kHFSRootParentID",
         ],
         "hfs_readwrite.c": [
@@ -344,19 +491,33 @@ def verify_static_wiring() -> None:
             "case HFS_APFSIOC_SET_DATALESS_CMPFS_ATTRS:",
             "case HFS_APFSIOC_UNSET_DATALESS_CMPFS_ATTRS:",
             "case HFS_APFSIOC_MARK_PURGEABLE:",
+            "hfs_purgeable_ioctl_mark(",
+            "hfs_purgeable_ioctl_update_restore(",
+            "hfs_purgeable_ioctl_get_flags_ext(",
             "case HFS_APFSIOC_REVOKE_CHILDREN:",
         ],
         "hfs_vnops.c": [
             "DATALESS_PKG_CMPFS_TYPE",
             "SF_DATALESS",
             "EF_IS_SYNC_ROOT",
+            "EF_IS_PURGEABLE",
+            "hfs_purgeable_is_marked(",
             "VATTR_IS_ACTIVE(vap, va_extflags)",
             "hfs_syncroot_on_rmdir(",
+            "hfs_purgeable_on_delete(",
             "hfs_vnop_clonefile(",
             "vnop_clonefile_desc",
             "hfs_clone_check_no_cycle(",
             "hfs_clone_sanitize_final_flags(",
             "HFS_CLONE_MAX_DEPTH",
+        ],
+        "hfs_attrlist.c": [
+            "ATTR_CMNEXT_EXT_FLAGS",
+            "EF_IS_SYNC_ROOT",
+            "EF_IS_PURGEABLE",
+            "hfs_syncroot_contains(",
+            "hfs_purgeable_is_marked(",
+            "VATTR_RETURN(vap, va_extflags, extflags)",
         ],
         "hfs_vfsutils.c": [
             "decmpfs_type_is_dataless(",
