@@ -1209,6 +1209,9 @@ hfs_getnewvnode(
 				cp->c_dquot[i] = NODQUOT;
 		}
 #endif /* QUOTA */
+#if !CONFIG_PROTECT && defined(HFS_BUILTIN_XNU)
+		cp->c_dp_class = 0;
+#endif
 		/* Mark the output flag that we're vending a new cnode */
 		*out_flags |= GNV_NEW_CNODE;
 	}

@@ -392,6 +392,57 @@ static void test_serve_fd_get_file_203406b_and_revert(const char *tmp_root)
     printf("  [PASS] live hotd_serve_fd OP_GET_FILE 203,406 B in %u chunks (CRC32 + bit-exact)\n", seq - 1u);
 }
 
+static void test_run_argv_bounded_pgroup_and_cap(const char *tmp_root)
+{
+    uint8_t out[8192];
+    size_t used = 0u;
+    int serr = 0;
+
+    /* 1. Normal fast command */
+    char *av_ok[] = { "/bin/sh", "-c", "printf hello_hotd", NULL };
+    int32_t rc = hotd_run_argv_bounded(av_ok, out, sizeof(out), &used, 5000ULL, 500ULL, 2000ULL, &serr);
+    assert(serr == 0 && rc == 0 && used == 10u && memcmp(out, "hello_hotd", 10u) == 0);
+
+    /* 2. Output cap overflow (> 4 KiB) with stubborn sleep-30 grandchild: must kill entire pgroup & never hang */
+    char pidf1[320], cmd1[512];
+    snprintf(pidf1, sizeof(pidf1), "%s/hotd_cap_gc.pid", tmp_root);
+    snprintf(cmd1, sizeof(cmd1), "sleep 30 & echo $! > '%s'; yes XXXXXXXXXXXXXXXX", pidf1);
+    char *av_cap[] = { "/bin/sh", "-c", cmd1, NULL };
+    uint64_t t0 = hotd_monotonic_ms();
+    rc = hotd_run_argv_bounded(av_cap, out, 4096u, &used, 5000ULL, 500ULL, 2000ULL, &serr);
+    uint64_t dt_cap = hotd_monotonic_ms() - t0;
+    assert(serr == 0 && rc == -SIGKILL && used == 4096u && dt_cap < 2000ULL);
+    usleep(50000);
+    FILE *fp1 = fopen(pidf1, "r");
+    if (fp1 != NULL) {
+        long gpid = 0;
+        if (fscanf(fp1, "%ld", &gpid) == 1 && gpid > 1) {
+            assert(kill((pid_t)gpid, 0) < 0 && errno == ESRCH);
+        }
+        fclose(fp1);
+    }
+
+    /* 3. Monotonic timeout (250 ms) with stubborn sleep-30 grandchild: kills entire pgroup cleanly */
+    char pidf2[320], cmd2[512];
+    snprintf(pidf2, sizeof(pidf2), "%s/hotd_tmo_gc.pid", tmp_root);
+    snprintf(cmd2, sizeof(cmd2), "sleep 30 & echo $! > '%s'; sleep 30", pidf2);
+    char *av_tmo[] = { "/bin/sh", "-c", cmd2, NULL };
+    t0 = hotd_monotonic_ms();
+    rc = hotd_run_argv_bounded(av_tmo, out, sizeof(out), &used, 250ULL, 500ULL, 2000ULL, &serr);
+    uint64_t dt_tmo = hotd_monotonic_ms() - t0;
+    assert(serr == 0 && rc == -SIGKILL && dt_tmo >= 200ULL && dt_tmo < 2000ULL);
+    usleep(50000);
+    FILE *fp2 = fopen(pidf2, "r");
+    assert(fp2 != NULL);
+    long gpid2 = 0;
+    assert(fscanf(fp2, "%ld", &gpid2) == 1 && gpid2 > 1);
+    fclose(fp2);
+    assert(kill((pid_t)gpid2, 0) < 0 && errno == ESRCH);
+
+    printf("  [PASS] hotd_run_argv_bounded (ok + 4KiB cap kill-pgroup %llums + 250ms timeout kill-pgroup %llums, 0 orphan grandchildren)\n",
+           (unsigned long long)dt_cap, (unsigned long long)dt_tmo);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc >= 2);
@@ -405,6 +456,7 @@ int main(int argc, char **argv)
     test_copy_tree_hot_incremental(argv[1]);
     test_tun_wait_and_idle_sleep();
     test_serve_fd_get_file_203406b_and_revert(argv[1]);
+    test_run_argv_bounded_pgroup_and_cap(argv[1]);
     puts("HOTD_WAVE29_C_UNIT_PASS");
     return 0;
 }

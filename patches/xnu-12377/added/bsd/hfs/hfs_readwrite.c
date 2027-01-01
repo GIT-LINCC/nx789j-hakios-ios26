@@ -78,6 +78,9 @@
 #include	"BTreesInternal.h"
 #include	"hfs_cnode.h"
 #include	"hfs_dbg.h"
+#if !CONFIG_PROTECT && defined(HFS_BUILTIN_XNU)
+#include	"hfs_dp_compat.h"
+#endif
 
 #if HFS_CONFIG_KEY_ROLL
 #include	"hfs_key_roll.h"
@@ -3361,6 +3364,20 @@ fail_change_next_allocation:
 
 	case F_GETDEFAULTPROTLEVEL:
 		return cp_get_default_level(vp, (uint32_t *)ap->a_data);
+#elif defined(HFS_BUILTIN_XNU)
+	case F_GETPROTECTIONLEVEL:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint32_t *)ap->a_data = hfs_dp_protection_level();
+		return 0;
+
+	case F_GETDEFAULTPROTLEVEL:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint32_t *)ap->a_data = hfs_dp_default_level();
+		return 0;
 #endif // CONFIG_PROTECT
 
 	case FIOPINSWAP:

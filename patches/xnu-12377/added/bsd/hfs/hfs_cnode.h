@@ -199,6 +199,8 @@ struct cnode {
 #endif /* HFS_COMPRESSION */
 #if CONFIG_PROTECT
 	struct cprotect *c_cpentry;	/* content protection data */
+#elif defined(HFS_BUILTIN_XNU)
+	uint8_t c_dp_class;		/* software data-protection class metadata (0=unset->D, N+1=class N) */
 #endif
 };
 typedef struct cnode cnode_t;

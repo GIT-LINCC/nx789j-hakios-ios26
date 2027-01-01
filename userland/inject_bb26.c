@@ -121,6 +121,7 @@
 #include <string.h>
 
 #ifndef RW_BB26_HOST_TEST
+#include <Block.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -131,6 +132,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
 #endif
 
 #define RW_BB26_CAP_PROLOGUE_INSNS     7u
@@ -265,6 +267,103 @@ static bool
 rw_bb26_is_ws(char c)
 {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/*
+ * Wave-102: SIM own-phone-number IMS trusted_number promotion helpers (pure C, zero PII).
+ * Some Chinese carrier SIMs ship EF_MSISDN blank ("") or country-code-only ("+86"/"86"),
+ * while VoLTE IMS 200 OK P-Associated-URI provides the carrier-authoritative full MSISDN
+ * (stored in CommCenter's rest::PhoneNumber.trusted_number). Promote trusted_number ONLY
+ * for the same SIM slot when the SIM/display number has < 6 digits (never overriding a
+ * valid >= 6-digit SIM or user-edited number, and never cross-contaminating Slot 1 <-> 2).
+ */
+#define RW_BB26_PHONE_MAX_LEN      36u
+#define RW_BB26_PHONE_MIN_SIM_DIG  6u
+#define RW_BB26_PHONE_MIN_IMS_DIG  7u
+#define RW_BB26_PHONE_SLOTS        3u /* index 1=Slot1, 2=Slot2 */
+
+static size_t
+rw_bb26_phone_digit_count(const char *s)
+{
+	size_t cnt = 0u;
+	if (s == NULL) {
+		return 0u;
+	}
+	for (size_t i = 0u; i < 64u && s[i] != '\0'; i++) {
+		if (s[i] >= '0' && s[i] <= '9') {
+			cnt++;
+		}
+	}
+	return cnt;
+}
+
+static bool
+rw_bb26_phone_is_incomplete(const char *s)
+{
+	return rw_bb26_phone_digit_count(s) < RW_BB26_PHONE_MIN_SIM_DIG;
+}
+
+static bool
+rw_bb26_phone_normalize_trusted(const char *raw, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (raw == NULL || out == NULL || cap < 2u) {
+		return false;
+	}
+	const char *p = raw;
+	while (*p == ' ' || *p == '\t') {
+		p++;
+	}
+	if (((p[0] == 't' || p[0] == 'T') && (p[1] == 'e' || p[1] == 'E') &&
+	     (p[2] == 'l' || p[2] == 'L') && p[3] == ':') ||
+	    ((p[0] == 's' || p[0] == 'S') && (p[1] == 'i' || p[1] == 'I') &&
+	     (p[2] == 'p' || p[2] == 'P') && p[3] == ':')) {
+		p += 4;
+	}
+	size_t len = 0u;
+	size_t digits = 0u;
+	while (*p != '\0' && *p != '@' && *p != ';' && *p != '>' && *p != '\r' && *p != '\n') {
+		unsigned char c = (unsigned char)*p++;
+		if (c == ' ' || c == '\t' || c == '-' || c == '(' || c == ')') {
+			continue;
+		}
+		if (c == '+') {
+			if (len != 0u) {
+				out[0] = '\0';
+				return false;
+			}
+		} else if (c >= '0' && c <= '9') {
+			digits++;
+		} else {
+			out[0] = '\0';
+			return false;
+		}
+		if (len + 1u >= cap || len >= RW_BB26_PHONE_MAX_LEN) {
+			out[0] = '\0';
+			return false;
+		}
+		out[len++] = (char)c;
+	}
+	if (digits < RW_BB26_PHONE_MIN_IMS_DIG) {
+		out[0] = '\0';
+		return false;
+	}
+	out[len] = '\0';
+	return true;
+}
+
+static bool
+rw_bb26_phone_should_promote(const char *cur_num, const char *trusted_raw, char *out_num, size_t cap)
+{
+	if (!rw_bb26_phone_is_incomplete(cur_num)) {
+		if (out_num != NULL && cap > 0u) {
+			out_num[0] = '\0';
+		}
+		return false;
+	}
+	return rw_bb26_phone_normalize_trusted(trusted_raw, out_num, cap);
 }
 
 /*
@@ -1483,6 +1582,84 @@ bb_log(const char *fmt, ...)
 }
 
 /* Host-only bridge helpers exported for C++17 inject_bb26_cxx.cpp MT + RAII stress tests */
+typedef struct mock_xpc_dict {
+	int  refcnt;
+	char number[64];
+	char qualified_number[64];
+	char trusted_number[64];
+} mock_xpc_dict_t;
+
+static int g_mock_xpc_live_objs;
+
+void *rw_bb26_host_make_xpc_phone(const char *num, const char *qnum, const char *trusted);
+const char *rw_bb26_host_xpc_get_str(void *obj, const char *key);
+void rw_bb26_host_xpc_release(void *obj);
+int rw_bb26_host_live_xpc_objs(void);
+void rw_bb26_host_reset_phone_cache(void);
+void rw_bb26_note_sim_slot(int slot);
+int rw_bb26_take_sim_slot(void);
+void rw_bb26_patch_rest_phone_number(void *xpc_dict, int hint_slot);
+bool rw_bb26_get_ims_trusted_num(int slot, char *out, size_t cap);
+
+void *
+rw_bb26_host_make_xpc_phone(const char *num, const char *qnum, const char *trusted)
+{
+	mock_xpc_dict_t *d = (mock_xpc_dict_t *)calloc(1u, sizeof(*d));
+	if (d == NULL) {
+		return NULL;
+	}
+	d->refcnt = 1;
+	if (num != NULL) {
+		snprintf(d->number, sizeof(d->number), "%s", num);
+	}
+	if (qnum != NULL) {
+		snprintf(d->qualified_number, sizeof(d->qualified_number), "%s", qnum);
+	}
+	if (trusted != NULL) {
+		snprintf(d->trusted_number, sizeof(d->trusted_number), "%s", trusted);
+	}
+	(void)__atomic_add_fetch(&g_mock_xpc_live_objs, 1, __ATOMIC_RELAXED);
+	return d;
+}
+
+const char *
+rw_bb26_host_xpc_get_str(void *obj, const char *key)
+{
+	const mock_xpc_dict_t *d = (const mock_xpc_dict_t *)obj;
+	if (d == NULL || key == NULL) {
+		return NULL;
+	}
+	if (strcmp(key, "number") == 0) {
+		return d->number;
+	}
+	if (strcmp(key, "qualified_number") == 0) {
+		return d->qualified_number;
+	}
+	if (strcmp(key, "trusted_number") == 0) {
+		return d->trusted_number;
+	}
+	return NULL;
+}
+
+void
+rw_bb26_host_xpc_release(void *obj)
+{
+	mock_xpc_dict_t *d = (mock_xpc_dict_t *)obj;
+	if (d == NULL) {
+		return;
+	}
+	if (__atomic_sub_fetch(&d->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+		free(d);
+		(void)__atomic_sub_fetch(&g_mock_xpc_live_objs, 1, __ATOMIC_RELAXED);
+	}
+}
+
+int
+rw_bb26_host_live_xpc_objs(void)
+{
+	return __atomic_load_n(&g_mock_xpc_live_objs, __ATOMIC_ACQUIRE);
+}
+
 void rw_bb26_host_set_gates(int ap_active, int sms_active);
 void rw_bb26_host_set_oom_after(int fail_after);
 int rw_bb26_host_live_cf_objs(void);
@@ -2193,6 +2370,7 @@ static size_t g_log_bytes;
 static int g_log_fd = -2;
 static int g_log_capped;
 static bool g_bb26_active;
+static bool g_bb26_is_cc;
 static int g_disable_skywalk_active;
 static uint32_t g_should_ap_count;
 static uint32_t g_skywalk_ff_count;
@@ -2480,6 +2658,136 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	}
 #endif
 	return root_mut;
+}
+
+/* -------------------------------------------------------------------------
+ * Wave-102: Per-slot IMS trusted_number cache & REST phone_numbers promoter
+ * (shared between arm64e iOS CommCenter and host ASan+LSan+UBSan/TSan tests)
+ * ------------------------------------------------------------------------- */
+
+static pthread_mutex_t g_ims_num_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_ims_trusted_num[RW_BB26_PHONE_SLOTS][RW_BB26_PHONE_MAX_LEN + 1u];
+static uint32_t g_ims_num_log_mask;
+static _Thread_local int t_bb26_last_sim_slot;
+
+void
+rw_bb26_note_sim_slot(int slot)
+{
+	if (slot == 1 || slot == 2) {
+		t_bb26_last_sim_slot = slot;
+	} else {
+		t_bb26_last_sim_slot = 0;
+	}
+}
+
+int
+rw_bb26_take_sim_slot(void)
+{
+	int s = t_bb26_last_sim_slot;
+	t_bb26_last_sim_slot = 0;
+	return s;
+}
+
+static bool
+rw_bb26_cache_ims_trusted_num(int slot, const char *trusted_raw)
+{
+	char norm[RW_BB26_PHONE_MAX_LEN + 1u];
+	if ((slot != 1 && slot != 2) ||
+	    !rw_bb26_phone_normalize_trusted(trusted_raw, norm, sizeof(norm))) {
+		return false;
+	}
+	pthread_mutex_lock(&g_ims_num_mu);
+	bool changed = strcmp(g_ims_trusted_num[slot], norm) != 0;
+	memcpy(g_ims_trusted_num[slot], norm, sizeof(norm));
+	pthread_mutex_unlock(&g_ims_num_mu);
+	return changed;
+}
+
+bool
+rw_bb26_get_ims_trusted_num(int slot, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if ((slot != 1 && slot != 2) || out == NULL || cap < 2u) {
+		return false;
+	}
+	pthread_mutex_lock(&g_ims_num_mu);
+	size_t len = strlen(g_ims_trusted_num[slot]);
+	if (len == 0u || len >= cap) {
+		pthread_mutex_unlock(&g_ims_num_mu);
+		return false;
+	}
+	memcpy(out, g_ims_trusted_num[slot], len + 1u);
+	pthread_mutex_unlock(&g_ims_num_mu);
+	return true;
+}
+
+#ifdef RW_BB26_HOST_TEST
+void
+rw_bb26_host_reset_phone_cache(void)
+{
+	pthread_mutex_lock(&g_ims_num_mu);
+	memset(g_ims_trusted_num, 0, sizeof(g_ims_trusted_num));
+	pthread_mutex_unlock(&g_ims_num_mu);
+	__atomic_store_n(&g_ims_num_log_mask, 0u, __ATOMIC_RELEASE);
+	t_bb26_last_sim_slot = 0;
+}
+#endif
+
+void
+rw_bb26_patch_rest_phone_number(void *xpc_dict, int hint_slot)
+{
+#ifndef RW_BB26_HOST_TEST
+	if (!g_bb26_active || !g_bb26_is_cc || xpc_dict == NULL) {
+		return;
+	}
+	xpc_object_t dict = (xpc_object_t)xpc_dict;
+	if (xpc_get_type(dict) != XPC_TYPE_DICTIONARY) {
+		return;
+	}
+	const char *trusted = xpc_dictionary_get_string(dict, "trusted_number");
+	const char *num = xpc_dictionary_get_string(dict, "number");
+	const char *qnum = xpc_dictionary_get_string(dict, "qualified_number");
+#else
+	if (xpc_dict == NULL) {
+		return;
+	}
+	mock_xpc_dict_t *dict = (mock_xpc_dict_t *)xpc_dict;
+	const char *trusted = dict->trusted_number;
+	const char *num = dict->number;
+	const char *qnum = dict->qualified_number;
+#endif
+	char norm[RW_BB26_PHONE_MAX_LEN + 1u];
+	if (!rw_bb26_phone_normalize_trusted(trusted, norm, sizeof(norm))) {
+		return;
+	}
+	if (hint_slot == 1 || hint_slot == 2) {
+		(void)rw_bb26_cache_ims_trusted_num(hint_slot, norm);
+	}
+	bool promoted = false;
+	size_t orig_dig = rw_bb26_phone_digit_count(num);
+	if (rw_bb26_phone_is_incomplete(num)) {
+#ifndef RW_BB26_HOST_TEST
+		xpc_dictionary_set_string(dict, "number", norm);
+#else
+		snprintf(dict->number, sizeof(dict->number), "%s", norm);
+#endif
+		promoted = true;
+	}
+	if (rw_bb26_phone_is_incomplete(qnum)) {
+#ifndef RW_BB26_HOST_TEST
+		xpc_dictionary_set_string(dict, "qualified_number", norm);
+#else
+		snprintf(dict->qualified_number, sizeof(dict->qualified_number), "%s", norm);
+#endif
+		promoted = true;
+	}
+	uint32_t bit = (hint_slot == 1) ? 1u : ((hint_slot == 2) ? 2u : 4u);
+	if ((__atomic_fetch_or(&g_ims_num_log_mask, bit, __ATOMIC_ACQ_REL) & bit) == 0u) {
+		bb_log("hakios-bb: ims trusted_number synced slot=%d orig_dig=%zu trusted_dig=%zu promoted=%d\n",
+		    hint_slot, orig_dig, rw_bb26_phone_digit_count(norm), promoted ? 1 : 0);
+	}
 }
 
 #ifndef RW_BB26_HOST_TEST
@@ -2908,6 +3216,213 @@ rw_bb26_log_mobilegestalt(void)
 	bb_log("hakios-bb: mg HasBaseband=%d cellular-data=%d\n", (int)(has_bb != 0u), (int)(cell_data != 0u));
 }
 
+/*
+ * Wave-102: CommCenter-only ObjC phone-number promotion hooks (zero new linked dylibs;
+ * uses dlsym(RTLD_DEFAULT) for libobjc + CoreFoundation toll-free bridging + libSystem blocks).
+ * Covers BOTH:
+ *   1. CTXPCServiceSubscriptionContext encodeWithCoder: (Settings -> Cellular / SpringBoard / Phone)
+ *   2. CTXPCClientHandler getPhoneNumberWithCompletion:completion: (Settings -> Phone -> My Number)
+ */
+static void *g_objc_msgSend_sym;
+static void *g_sel_slotID;
+static void *g_sel_phoneNumber;
+static void *g_sel_setPhoneNumber;
+static void *g_sel_number;
+static void *g_sel_setNumber;
+static void *g_sel_setDisplayPhoneNumber;
+static void *g_sel_setIsPresent;
+static void *g_sel_setIsRead;
+static void (*g_orig_ctx_encode)(void *, void *, void *);
+static void (*g_orig_get_phone_num)(void *, void *, void *, void *);
+static uint32_t g_ctx_promote_log_mask;
+static uint32_t g_info_promote_log_mask;
+
+static void
+rw_bb26_cfstr_to_cstr(CFStringRef cf, char *buf, size_t cap)
+{
+	if (buf == NULL || cap == 0u) {
+		return;
+	}
+	buf[0] = '\0';
+	if (cf == NULL) {
+		return;
+	}
+	if (!CFStringGetCString(cf, buf, (CFIndex)cap, kCFStringEncodingUTF8)) {
+		buf[0] = '\0';
+	}
+}
+
+static void
+rw_bb26_maybe_promote_phone_number_info(void *info, int slot)
+{
+	if (info == NULL || (slot != 1 && slot != 2) || g_objc_msgSend_sym == NULL) {
+		return;
+	}
+	typedef void *(*msg_id_fn_t)(void *, void *);
+	typedef void (*msg_void_id_fn_t)(void *, void *, void *);
+	typedef void (*msg_void_bool_fn_t)(void *, void *, signed char);
+
+	CFStringRef cur_cf = (CFStringRef)((msg_id_fn_t)g_objc_msgSend_sym)(info, g_sel_number);
+	char cur_buf[64];
+	char trusted[RW_BB26_PHONE_MAX_LEN + 1u];
+	rw_bb26_cfstr_to_cstr(cur_cf, cur_buf, sizeof(cur_buf));
+	if (!rw_bb26_phone_is_incomplete(cur_buf) ||
+	    !rw_bb26_get_ims_trusted_num(slot, trusted, sizeof(trusted))) {
+		return;
+	}
+	CFStringRef cf_num = CFStringCreateWithCString(kCFAllocatorDefault, trusted, kCFStringEncodingUTF8);
+	if (cf_num == NULL) {
+		return;
+	}
+	((msg_void_id_fn_t)g_objc_msgSend_sym)(info, g_sel_setNumber, (void *)(uintptr_t)cf_num);
+	((msg_void_id_fn_t)g_objc_msgSend_sym)(info, g_sel_setDisplayPhoneNumber, (void *)(uintptr_t)cf_num);
+	((msg_void_bool_fn_t)g_objc_msgSend_sym)(info, g_sel_setIsPresent, 1);
+	((msg_void_bool_fn_t)g_objc_msgSend_sym)(info, g_sel_setIsRead, 1);
+	CFRelease(cf_num);
+
+	uint32_t bit = (slot == 1) ? 1u : 2u;
+	if ((__atomic_fetch_or(&g_info_promote_log_mask, bit, __ATOMIC_ACQ_REL) & bit) == 0u) {
+		bb_log("hakios-bb: CTPhoneNumberInfo promoted slot=%d orig_dig=%zu trusted_dig=%zu\n",
+		    slot, rw_bb26_phone_digit_count(cur_buf), rw_bb26_phone_digit_count(trusted));
+	}
+}
+
+static void
+rw_bb26_hook_ctx_encode(void *self, void *_cmd, void *coder)
+{
+	if (self != NULL && g_objc_msgSend_sym != NULL) {
+		typedef long (*msg_long_fn_t)(void *, void *);
+		typedef void *(*msg_id_fn_t)(void *, void *);
+		typedef void (*msg_void_id_fn_t)(void *, void *, void *);
+
+		long slot = ((msg_long_fn_t)g_objc_msgSend_sym)(self, g_sel_slotID);
+		if (slot == 1L || slot == 2L) {
+			CFStringRef cur_cf = (CFStringRef)((msg_id_fn_t)g_objc_msgSend_sym)(self, g_sel_phoneNumber);
+			char cur_buf[64];
+			char trusted[RW_BB26_PHONE_MAX_LEN + 1u];
+			rw_bb26_cfstr_to_cstr(cur_cf, cur_buf, sizeof(cur_buf));
+			if (rw_bb26_phone_is_incomplete(cur_buf) &&
+			    rw_bb26_get_ims_trusted_num((int)slot, trusted, sizeof(trusted))) {
+				CFStringRef cf_num = CFStringCreateWithCString(kCFAllocatorDefault,
+				    trusted, kCFStringEncodingUTF8);
+				if (cf_num != NULL) {
+					((msg_void_id_fn_t)g_objc_msgSend_sym)(self, g_sel_setPhoneNumber,
+					    (void *)(uintptr_t)cf_num);
+					CFRelease(cf_num);
+					uint32_t bit = (slot == 1L) ? 1u : 2u;
+					if ((__atomic_fetch_or(&g_ctx_promote_log_mask, bit, __ATOMIC_ACQ_REL) & bit) == 0u) {
+						bb_log("hakios-bb: CTXPCServiceSubscriptionContext promoted slot=%ld orig_dig=%zu trusted_dig=%zu\n",
+						    slot, rw_bb26_phone_digit_count(cur_buf), rw_bb26_phone_digit_count(trusted));
+					}
+				}
+			}
+		}
+	}
+	void (*orig_fn)(void *, void *, void *) = __atomic_load_n(&g_orig_ctx_encode, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, coder);
+	}
+}
+
+static void
+rw_bb26_hook_get_phone_num(void *self, void *_cmd, void *ctx, void *completion)
+{
+	void (*orig_fn)(void *, void *, void *, void *) = __atomic_load_n(&g_orig_get_phone_num, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return;
+	}
+	long slot = 0L;
+	if (ctx != NULL && g_objc_msgSend_sym != NULL) {
+		typedef long (*msg_long_fn_t)(void *, void *);
+		slot = ((msg_long_fn_t)g_objc_msgSend_sym)(ctx, g_sel_slotID);
+	}
+	if ((slot != 1L && slot != 2L) || completion == NULL) {
+		orig_fn(self, _cmd, ctx, completion);
+		return;
+	}
+	typedef void (^rw_bb26_pn_comp_t)(void *info, void *err);
+	rw_bb26_pn_comp_t orig_comp = (rw_bb26_pn_comp_t)completion;
+	int slot_i = (int)slot;
+	rw_bb26_pn_comp_t wrapped = Block_copy(^(void *info, void *err) {
+		if (err == NULL && info != NULL) {
+			rw_bb26_maybe_promote_phone_number_info(info, slot_i);
+		}
+		orig_comp(info, err);
+	});
+	if (wrapped == NULL) {
+		orig_fn(self, _cmd, ctx, completion);
+		return;
+	}
+	orig_fn(self, _cmd, ctx, wrapped);
+	Block_release(wrapped);
+}
+
+static void
+rw_bb26_init_phone_number_hooks(void)
+{
+	typedef void *(*objc_get_cls_fn_t)(const char *);
+	typedef void *(*sel_reg_fn_t)(const char *);
+	typedef void *(*cls_get_meth_fn_t)(void *, void *);
+	typedef void *(*meth_get_imp_fn_t)(void *);
+	typedef void *(*meth_set_imp_fn_t)(void *, void *);
+
+	objc_get_cls_fn_t fn_get_cls = (objc_get_cls_fn_t)dlsym(RTLD_DEFAULT, "objc_getClass");
+	sel_reg_fn_t fn_sel_reg = (sel_reg_fn_t)dlsym(RTLD_DEFAULT, "sel_registerName");
+	cls_get_meth_fn_t fn_get_meth = (cls_get_meth_fn_t)dlsym(RTLD_DEFAULT, "class_getInstanceMethod");
+	meth_get_imp_fn_t fn_get_imp = (meth_get_imp_fn_t)dlsym(RTLD_DEFAULT, "method_getImplementation");
+	meth_set_imp_fn_t fn_set_imp = (meth_set_imp_fn_t)dlsym(RTLD_DEFAULT, "method_setImplementation");
+	void *fn_msg = dlsym(RTLD_DEFAULT, "objc_msgSend");
+	if (fn_get_cls == NULL || fn_sel_reg == NULL || fn_get_meth == NULL ||
+	    fn_get_imp == NULL || fn_set_imp == NULL || fn_msg == NULL) {
+		bb_log("hakios-bb: phone-number ObjC runtime unavailable (rest interpose still active)\n");
+		return;
+	}
+
+	g_objc_msgSend_sym = fn_msg;
+	g_sel_slotID = fn_sel_reg("slotID");
+	g_sel_phoneNumber = fn_sel_reg("phoneNumber");
+	g_sel_setPhoneNumber = fn_sel_reg("setPhoneNumber:");
+	g_sel_number = fn_sel_reg("number");
+	g_sel_setNumber = fn_sel_reg("setNumber:");
+	g_sel_setDisplayPhoneNumber = fn_sel_reg("setDisplayPhoneNumber:");
+	g_sel_setIsPresent = fn_sel_reg("setIsPresent:");
+	g_sel_setIsRead = fn_sel_reg("setIsRead:");
+
+	int hooked_ctx = 0;
+	int hooked_pb = 0;
+
+	void *cls_ctx = fn_get_cls("CTXPCServiceSubscriptionContext");
+	if (cls_ctx != NULL) {
+		void *m = fn_get_meth(cls_ctx, fn_sel_reg("encodeWithCoder:"));
+		if (m != NULL) {
+			void *orig = fn_get_imp(m);
+			if (orig != NULL && orig != (void *)(uintptr_t)&rw_bb26_hook_ctx_encode) {
+				__atomic_store_n(&g_orig_ctx_encode,
+				    (void (*)(void *, void *, void *))orig, __ATOMIC_RELEASE);
+				(void)fn_set_imp(m, (void *)(uintptr_t)&rw_bb26_hook_ctx_encode);
+				hooked_ctx = 1;
+			}
+		}
+	}
+
+	void *cls_handler = fn_get_cls("CTXPCClientHandler");
+	if (cls_handler != NULL) {
+		void *m = fn_get_meth(cls_handler, fn_sel_reg("getPhoneNumberWithCompletion:completion:"));
+		if (m != NULL) {
+			void *orig = fn_get_imp(m);
+			if (orig != NULL && orig != (void *)(uintptr_t)&rw_bb26_hook_get_phone_num) {
+				__atomic_store_n(&g_orig_get_phone_num,
+				    (void (*)(void *, void *, void *, void *))orig, __ATOMIC_RELEASE);
+				(void)fn_set_imp(m, (void *)(uintptr_t)&rw_bb26_hook_get_phone_num);
+				hooked_pb = 1;
+			}
+		}
+	}
+
+	bb_log("hakios-bb: phone-number IMS promotion hooks armed (ctx_encode=%d get_phone_num=%d)\n",
+	    hooked_ctx, hooked_pb);
+}
+
 __attribute__((constructor))
 static void
 rw_bb26_init(void)
@@ -2937,6 +3452,7 @@ rw_bb26_init(void)
 	rw_bb26_resolve_wave8_env(getenv("HAKIOS_BB_EMERG_QMI_EXT"), &pol);
 
 	bool is_cc = rw_bb26_is_commcenter(prog);
+	g_bb26_is_cc = is_cc;
 	bool enable_ap_hooks = pol.ap_media_stack && is_cc;
 	bool enable_skywalk_fix = pol.disable_skywalk && is_cc;
 	bool enable_sms_fallback = pol.sms_fallback && is_cc;
@@ -2952,6 +3468,10 @@ rw_bb26_init(void)
 	    (unsigned)effective_pdp_count, (int)enable_no_emerg_qmi_ext);
 
 	rw_bb26_log_mobilegestalt();
+
+	if (is_cc) {
+		rw_bb26_init_phone_number_hooks();
+	}
 
 	if (enable_sms_fallback) {
 		__atomic_store_n(&g_sms_fallback_active, 1, __ATOMIC_RELEASE);
@@ -5010,7 +5530,68 @@ rw_bb26_host_run_all_c_suites(void)
 		}
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 100000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-21, ASan+LSan+UBSan clean)\n");
+	/* 20. Wave-102: SIM own-phone-number IMS trusted_number promotion & strict slot isolation */
+	{
+		char norm[RW_BB26_PHONE_MAX_LEN + 1u];
+		ASSERT_TRUE(rw_bb26_phone_digit_count(NULL) == 0u);
+		ASSERT_TRUE(rw_bb26_phone_digit_count("") == 0u);
+		ASSERT_TRUE(rw_bb26_phone_digit_count("+86") == 2u);
+		ASSERT_TRUE(rw_bb26_phone_digit_count("86") == 2u);
+		ASSERT_TRUE(rw_bb26_phone_digit_count("+8613800138000") == 13u);
+
+		ASSERT_TRUE(rw_bb26_phone_is_incomplete(NULL));
+		ASSERT_TRUE(rw_bb26_phone_is_incomplete(""));
+		ASSERT_TRUE(rw_bb26_phone_is_incomplete("+86"));
+		ASSERT_TRUE(rw_bb26_phone_is_incomplete("86"));
+		ASSERT_TRUE(rw_bb26_phone_is_incomplete("+1-234"));
+		ASSERT_TRUE(!rw_bb26_phone_is_incomplete("123456"));
+		ASSERT_TRUE(!rw_bb26_phone_is_incomplete("+8613800138000"));
+
+		ASSERT_TRUE(rw_bb26_phone_normalize_trusted("tel:+8613800138000;phone-context=ims", norm, sizeof(norm)));
+		ASSERT_TRUE(strcmp(norm, "+8613800138000") == 0);
+		ASSERT_TRUE(rw_bb26_phone_normalize_trusted("sip:+86 139-0000-0001@ims.mnc001.mcc460.3gppnetwork.org", norm, sizeof(norm)));
+		ASSERT_TRUE(strcmp(norm, "+8613900000001") == 0);
+		ASSERT_TRUE(!rw_bb26_phone_normalize_trusted("+86", norm, sizeof(norm)));
+		ASSERT_TRUE(!rw_bb26_phone_normalize_trusted("sip:user@ims.example", norm, sizeof(norm)));
+		ASSERT_TRUE(!rw_bb26_phone_normalize_trusted("12+34567890", norm, sizeof(norm)));
+		ASSERT_TRUE(!rw_bb26_phone_normalize_trusted(NULL, norm, sizeof(norm)));
+
+		ASSERT_TRUE(rw_bb26_phone_should_promote("+86", "+8613800138000", norm, sizeof(norm)));
+		ASSERT_TRUE(strcmp(norm, "+8613800138000") == 0);
+		ASSERT_TRUE(rw_bb26_phone_should_promote("", "tel:+8613800138000", norm, sizeof(norm)));
+		/* NEVER override a valid >= 6-digit SIM or user-edited number */
+		ASSERT_TRUE(!rw_bb26_phone_should_promote("+8613000000000", "+8613800138000", norm, sizeof(norm)));
+
+		/* REST xpc dict promotion + per-slot isolation (Slot 1 MUST NOT leak to Slot 2) */
+		rw_bb26_host_reset_phone_cache();
+		ASSERT_TRUE(!rw_bb26_get_ims_trusted_num(1, norm, sizeof(norm)));
+		ASSERT_TRUE(!rw_bb26_get_ims_trusted_num(2, norm, sizeof(norm)));
+		rw_bb26_note_sim_slot(1);
+		void *d1 = rw_bb26_host_make_xpc_phone("+86", "+86", "+8613800138000");
+		ASSERT_TRUE(d1 != NULL);
+		rw_bb26_patch_rest_phone_number(d1, rw_bb26_take_sim_slot());
+		ASSERT_TRUE(strcmp(rw_bb26_host_xpc_get_str(d1, "number"), "+8613800138000") == 0);
+		ASSERT_TRUE(strcmp(rw_bb26_host_xpc_get_str(d1, "qualified_number"), "+8613800138000") == 0);
+		ASSERT_TRUE(rw_bb26_get_ims_trusted_num(1, norm, sizeof(norm)) && strcmp(norm, "+8613800138000") == 0);
+		ASSERT_TRUE(!rw_bb26_get_ims_trusted_num(2, norm, sizeof(norm)));
+		/* Zero-PII log verification: actual phone digits MUST NOT appear in log buffer */
+		ASSERT_TRUE(strstr(g_mock_last_log, "13800138000") == NULL);
+		ASSERT_TRUE(strstr(g_mock_last_log, "slot=1 orig_dig=2 trusted_dig=13 promoted=1") != NULL);
+		rw_bb26_host_xpc_release(d1);
+
+		/* Valid SIM number on Slot 2 stays untouched while Slot 2 cache updates independently */
+		rw_bb26_note_sim_slot(2);
+		void *d2 = rw_bb26_host_make_xpc_phone("+8613999999999", "+8613999999999", "+8613777777777");
+		ASSERT_TRUE(d2 != NULL);
+		rw_bb26_patch_rest_phone_number(d2, rw_bb26_take_sim_slot());
+		ASSERT_TRUE(strcmp(rw_bb26_host_xpc_get_str(d2, "number"), "+8613999999999") == 0);
+		ASSERT_TRUE(rw_bb26_get_ims_trusted_num(2, norm, sizeof(norm)) && strcmp(norm, "+8613777777777") == 0);
+		ASSERT_TRUE(rw_bb26_get_ims_trusted_num(1, norm, sizeof(norm)) && strcmp(norm, "+8613800138000") == 0);
+		rw_bb26_host_xpc_release(d2);
+		ASSERT_TRUE(rw_bb26_host_live_xpc_objs() == 0);
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 19 suites, 100000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-21+W102Phone, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 

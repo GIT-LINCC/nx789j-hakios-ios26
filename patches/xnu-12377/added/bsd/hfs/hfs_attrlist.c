@@ -53,6 +53,9 @@
 #include "hfs_attrlist.h"
 #include "hfs_btreeio.h"
 #include "hfs_cprotect.h"
+#if !CONFIG_PROTECT && defined(HFS_BUILTIN_XNU)
+#include "hfs_dp_compat.h"
+#endif
 
 /* Packing routines: */
 
@@ -356,7 +359,7 @@ hfs_readdirattr_internal(struct vnode *dvp, struct attrlist *alist,
 
 		if (((alist->commonattr & ATTR_CMN_USERACCESS) &&
 		    (cattrp->ca_recflags & kHFSHasSecurityMask))
-#if CONFIG_PROTECT
+#if CONFIG_PROTECT || defined(HFS_BUILTIN_XNU)
 		    ||
 		   ((alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) && (vap))
 #endif
@@ -453,6 +456,13 @@ hfs_readdirattr_internal(struct vnode *dvp, struct attrlist *alist,
 					VATTR_RETURN(vap, va_dataprotect_class,
 					    (uint32_t)class);
 				}
+			}
+#elif defined(HFS_BUILTIN_XNU)
+			if ((alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) &&
+			    vp) {
+				uint8_t dp_enc = __atomic_load_n(&VTOC(vp)->c_dp_class, __ATOMIC_RELAXED);
+				VATTR_RETURN(vap, va_dataprotect_class,
+				    hfs_dp_effective_class(dp_enc));
 			}
 #endif
 			error = vfs_attr_pack(vp, uio, alist, options, vap,

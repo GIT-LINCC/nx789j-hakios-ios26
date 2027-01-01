@@ -776,11 +776,13 @@ def gate4_xpc_sink_wave34_audit() -> None:
 
     w30 = pack_mod.XPC_SINK_WAVE30_IMMEDIATE_SERVICES
     w34 = pack_mod.XPC_SINK_WAVE34_IMMEDIATE_SERVICES
+    w102 = pack_mod.XPC_SINK_WAVE102_IMMEDIATE_SERVICES
     all_svcs = pack_mod.XPC_SINK_ALL_IMMEDIATE_SERVICES
     assert len(w30) == len(set(w30)) == 31
     assert len(w34) == len(set(w34)) == 21
+    assert w102 == ("com.apple.backupd",)
     assert not (set(w30) & set(w34)), f"Duplicate between W30 and W34: {set(w30) & set(w34)}"
-    assert len(all_svcs) == len(set(all_svcs)) == 52
+    assert len(all_svcs) == len(set(all_svcs)) == 53
     assert pack_mod.XPC_SINK_WAVE34_MAX_SERVICES == srp_mod.PANDORA_SINK_MAX_SERVICES == 128
 
     base_sink = plistlib.loads((REPO / "userland/com.redwood.xpc-sink.plist").read_bytes())
@@ -790,8 +792,8 @@ def gate4_xpc_sink_wave34_audit() -> None:
     assert rep1["changed"] is True
     assert rep1["mach_services_orig"] == 14
     assert rep1["mach_services_total"] == 66 <= 128
-    assert rep1["immediate_orig"] == 4
-    assert rep1["immediate_total"] == 56
+    assert rep1["immediate_orig"] == 5
+    assert rep1["immediate_total"] == 57
     assert len(rep1["added_mach_services"]) == 52
     assert rep1["skipped_active_collisions"] == []
 
@@ -805,6 +807,7 @@ def gate4_xpc_sink_wave34_audit() -> None:
     imm1 = set(doc1["ImmediateRejectServices"])
     for sk in pack_mod.XPC_SINK_HELD_ONLY_ALL:
         assert sk in ms1 and sk not in imm1
+    assert "com.apple.backupd" in ms1 and "com.apple.backupd" in imm1
     assert "com.apple.spaceattributiond" not in ms1 and "com.apple.spaceattributiond" not in imm1
 
     # Fail-closed denylist on all protected/active/dynamic/push-wake services
@@ -1026,9 +1029,10 @@ def gate5_embedded_pyxpc_e2e() -> None:
             ],
             capture_output=True, text=True, check=True,
         )
-        assert "total=65/128" in proc.stdout and "imm=55" in proc.stdout and "skipped_active=1" in proc.stdout, proc.stdout
+        assert "total=65/128" in proc.stdout and "imm=56" in proc.stdout and "skipped_active=1" in proc.stdout, proc.stdout
         out_doc = plistlib.loads((ld / "com.redwood.xpc-sink.plist").read_bytes())
         assert "com.apple.CarPlayApp.non-launching-service" in out_doc["MachServices"]
+        assert "com.apple.backupd" in out_doc["ImmediateRejectServices"]
         assert not (set(out_doc["ImmediateRejectServices"]) & pack_mod.XPC_SINK_HELD_ONLY_ALL)
         aud = srp_mod.audit_launch_daemons_dir(ld)
         assert aud["mach_collisions"] == {} and aud["respawn_risks"] == []

@@ -4288,9 +4288,9 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 		vol_attributes_attr_t *attrp = &fsap->f_attributes;
 
         	attrp->validattr.commonattr = HFS_ATTR_CMN_VOL_VALIDMASK;
-#if CONFIG_PROTECT
+#if CONFIG_PROTECT || defined(HFS_BUILTIN_XNU)
         	attrp->validattr.commonattr |= ATTR_CMN_DATA_PROTECT_FLAGS;
-#endif // CONFIG_PROTECT
+#endif // CONFIG_PROTECT || HFS_BUILTIN_XNU
 
         	attrp->validattr.volattr = HFS_ATTR_VOL_VALIDMASK;
         	attrp->validattr.dirattr = ATTR_DIR_VALIDMASK;
@@ -4298,9 +4298,9 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
         	attrp->validattr.forkattr = 0;
 
 		attrp->nativeattr.commonattr = HFS_ATTR_CMN_VOL_VALIDMASK;
-#if CONFIG_PROTECT
+#if CONFIG_PROTECT || defined(HFS_BUILTIN_XNU)
 		attrp->nativeattr.commonattr |= ATTR_CMN_DATA_PROTECT_FLAGS;
-#endif // CONFIG_PROTECT
+#endif // CONFIG_PROTECT || HFS_BUILTIN_XNU
 		
         	attrp->nativeattr.volattr = HFS_ATTR_VOL_VALIDMASK;
         	attrp->nativeattr.dirattr = ATTR_DIR_VALIDMASK;

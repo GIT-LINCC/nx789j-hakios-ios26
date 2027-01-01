@@ -889,15 +889,192 @@ static void handle_sysctl(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
 }
 #endif
 
-static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+#define HOTD_RUN_DEFAULT_TIMEOUT_MS 20000ULL
+#define HOTD_RUN_EOF_GRACE_MS       500ULL
+#define HOTD_RUN_REAP_LIMIT_MS      2000ULL
+
+static void
+hotd_kill_pgroup(pid_t pid)
 {
-    if (len == 0 || len >= 4096u) {
-        send_text(fd, seq, EINVAL, "bad argv");
+    if (pid <= 1) return;
+    (void)kill(-pid, SIGKILL);
+    (void)kill(pid, SIGKILL);
+}
+
+static bool
+hotd_reap_child_bounded(pid_t pid, bool already_killed, uint64_t grace_ms,
+    uint64_t limit_ms, int *wstat_out)
+{
+    int wstat = 0;
+    uint64_t t0 = hotd_monotonic_ms();
+    bool killed = already_killed;
+    for (;;) {
+        pid_t r = waitpid(pid, &wstat, WNOHANG);
+        if (r == pid) {
+            if (wstat_out != NULL) *wstat_out = wstat;
+            return true;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (wstat_out != NULL) *wstat_out = 0;
+            return true;
+        }
+        uint64_t now = hotd_monotonic_ms();
+        uint64_t elapsed = (now >= t0) ? (now - t0) : limit_ms;
+        if (!killed && elapsed >= grace_ms) {
+            hotd_kill_pgroup(pid);
+            killed = true;
+        }
+        if (elapsed >= limit_ms) {
+            hotd_kill_pgroup(pid);
+            if (waitpid(pid, &wstat, WNOHANG) == pid) {
+                if (wstat_out != NULL) *wstat_out = wstat;
+                return true;
+            }
+            return false;
+        }
+        usleep(10000);
+    }
+}
+
+static int32_t
+hotd_run_argv_bounded(char *const argv[], uint8_t *out_buf, size_t out_cap,
+    size_t *out_used, uint64_t timeout_ms, uint64_t grace_ms, uint64_t reap_limit_ms,
+    int *spawn_err_out)
+{
+    if (out_used != NULL) *out_used = 0u;
+    if (spawn_err_out != NULL) *spawn_err_out = 0;
+    if (argv == NULL || argv[0] == NULL) {
+        if (spawn_err_out != NULL) *spawn_err_out = EINVAL;
+        return -EINVAL;
+    }
+
+    /* Reap any straggling zombies from an earlier uninterruptible child */
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+
+    int pfd[2];
+    if (pipe(pfd) < 0) {
+        int e = errno;
+        if (spawn_err_out != NULL) *spawn_err_out = e;
+        return -e;
+    }
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+    }
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    (void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    (void)posix_spawnattr_setpgroup(&attr, 0);
+
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, argv[0], &fa, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pfd[1]);
+    if (rc != 0) {
+        close(pfd[0]);
+        if (spawn_err_out != NULL) *spawn_err_out = rc;
+        return -rc;
+    }
+#ifndef HOTD_HOST_TEST
+    /* Ensure spawned child does not inherit PRIO_DARWIN_BG timer coalescing */
+    (void)setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, 0);
+#endif
+
+    /* Collect up to out_cap output with bounded monotonic timeout & full pgroup teardown */
+    size_t used = 0u;
+    bool killed = false;
+    uint64_t t0_ms = hotd_monotonic_ms();
+    for (;;) {
+        if (g_stop) {
+            hotd_kill_pgroup(pid);
+            killed = true;
+            break;
+        }
+        uint64_t now_ms = hotd_monotonic_ms();
+        if (now_ms >= t0_ms && (now_ms - t0_ms) >= timeout_ms) {
+            hotd_kill_pgroup(pid);
+            killed = true;
+            break;
+        }
+        struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
+        int pr = poll(&pf, 1, 100);
+        if (pr < 0 && errno == EINTR) {
+            if (g_stop) {
+                hotd_kill_pgroup(pid);
+                killed = true;
+                break;
+            }
+            continue;
+        }
+        if (pr > 0) {
+            bool eof = false;
+            while (used < out_cap) {
+                size_t chunk = (out_cap - used > 16384u) ? 16384u : (out_cap - used);
+                ssize_t r = read(pfd[0], out_buf + used, chunk);
+                if (r > 0) {
+                    used += (size_t)r;
+                } else if (r == 0) {
+                    eof = true;
+                    break;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    eof = true;
+                    break;
+                }
+            }
+            if (used >= out_cap) {
+                /* Cap reached: kill entire pgroup so waitpid never hangs on noisy/long commands */
+                hotd_kill_pgroup(pid);
+                killed = true;
+                break;
+            }
+            if (eof || (pf.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                break;
+            }
+        }
+    }
+    close(pfd[0]);
+    if (out_used != NULL) *out_used = used;
+
+    int wstat = 0;
+    bool reaped = hotd_reap_child_bounded(pid, killed, grace_ms, reap_limit_ms, &wstat);
+    if (!reaped) {
+        return -SIGKILL;
+    }
+    if (WIFEXITED(wstat)) {
+        return (int32_t)WEXITSTATUS(wstat);
+    }
+    if (WIFSIGNALED(wstat)) {
+        return -(int32_t)WTERMSIG(wstat);
+    }
+    return -SIGKILL;
+}
+
+static void handle_run(int fd, uint32_t seq, const uint8_t *payload, uint32_t len)
+{
+    if (len == 0 || len > 4096) {
+        send_text(fd, seq, EINVAL, "invalid argv payload");
         return;
     }
-    char argbuf[4096];
-    memcpy(argbuf, p, len);
+    static char argbuf[4098];
+    memcpy(argbuf, payload, len);
     argbuf[len] = '\0';
+    argbuf[len + 1] = '\0';
+
     char *argv[64];
     int argc = 0;
     size_t pos = 0;
@@ -912,74 +1089,18 @@ static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
         return;
     }
 
-    int pfd[2];
-    if (pipe(pfd) < 0) {
-        send_text(fd, seq, (uint32_t)errno, "pipe failed");
+    size_t out_used = 0u;
+    int spawn_err = 0;
+    int32_t exit_code = hotd_run_argv_bounded(argv, rep_buf + 4u, 256u * 1024u - 4u,
+        &out_used, HOTD_RUN_DEFAULT_TIMEOUT_MS, HOTD_RUN_EOF_GRACE_MS,
+        HOTD_RUN_REAP_LIMIT_MS, &spawn_err);
+    if (spawn_err != 0) {
+        send_text(fd, seq, (uint32_t)spawn_err, "posix_spawn %s failed: %s",
+            argv[0], strerror(spawn_err));
         return;
     }
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addclose(&fa, pfd[0]);
-    posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&fa, pfd[1]);
-
-    pid_t pid = 0;
-    int rc = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(pfd[1]);
-    if (rc != 0) {
-        close(pfd[0]);
-        send_text(fd, seq, (uint32_t)rc, "posix_spawn %s failed: %s", argv[0], strerror(rc));
-        return;
-    }
-#ifndef HOTD_HOST_TEST
-    /* Ensure spawned child does not inherit PRIO_DARWIN_BG timer coalescing */
-    (void)setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, 0);
-#endif
-
-    /* Collect up to 256 KiB output with 20s monotonic timeout */
-    size_t used = 4u;
-    size_t cap = 256u * 1024u;
-    uint64_t t0_ms = hotd_monotonic_ms();
-    for (;;) {
-        if (g_stop) {
-            kill(pid, SIGKILL);
-            break;
-        }
-        uint64_t now_ms = hotd_monotonic_ms();
-        if (now_ms >= t0_ms && (now_ms - t0_ms) >= 20000ULL) {
-            kill(pid, SIGKILL);
-            break;
-        }
-        struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
-        int pr = poll(&pf, 1, 200);
-        if (pr < 0 && errno == EINTR) {
-            if (g_stop) {
-                kill(pid, SIGKILL);
-                break;
-            }
-            continue;
-        }
-        if (pr > 0) {
-            size_t chunk = (cap - used > 16384u) ? 16384u : (cap - used);
-            ssize_t r = read(pfd[0], rep_buf + used, chunk);
-            if (r > 0) {
-                used += (size_t)r;
-                if (used >= cap) break;
-            } else if (r == 0) {
-                break;
-            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-                break;
-            }
-        }
-    }
-    close(pfd[0]);
-    int wstat = 0;
-    (void)waitpid(pid, &wstat, 0);
-    int32_t exit_code = WIFEXITED(wstat) ? (int32_t)WEXITSTATUS(wstat) : -WTERMSIG(wstat);
     memcpy(rep_buf, &exit_code, 4);
-    send_reply(fd, seq, 0, rep_buf, (uint32_t)used);
+    send_reply(fd, seq, 0, rep_buf, (uint32_t)(4u + out_used));
 }
 
 /* ---- Step 26: Multiplexed non-blocking TCP port-forwarding tunnel (SSH/SFTP over USB-C) ---------- */

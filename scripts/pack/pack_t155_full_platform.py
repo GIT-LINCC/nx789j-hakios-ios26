@@ -478,7 +478,17 @@ XPC_SINK_WAVE34_IMMEDIATE_SERVICES = (
     "com.apple.corespotlight.receiver.images",
     "com.apple.corespotlight.receiver.corespotlight",
 )
-XPC_SINK_ALL_IMMEDIATE_SERVICES = XPC_SINK_WAVE30_IMMEDIATE_SERVICES + XPC_SINK_WAVE34_IMMEDIATE_SERVICES
+# Wave 102: com.apple.backupd hard-requires APFS snapshots + SEP keybags; moving it from
+# [HOLD] to ImmediateRejectServices eliminates the 100s+ serial MBConnection timeout & infinite
+# spinner in Settings -> Apple Account -> iCloud -> iCloud Backup (0 background poll risk).
+XPC_SINK_WAVE102_IMMEDIATE_SERVICES = (
+    "com.apple.backupd",
+)
+XPC_SINK_ALL_IMMEDIATE_SERVICES = (
+    XPC_SINK_WAVE30_IMMEDIATE_SERVICES
+    + XPC_SINK_WAVE34_IMMEDIATE_SERVICES
+    + XPC_SINK_WAVE102_IMMEDIATE_SERVICES
+)
 # Hard fail-closed denylist: dynamic/active/push-wake/peer-owned services MUST NEVER enter xpc-sink.
 XPC_SINK_FORBIDDEN_EXACT = frozenset({
     "com.apple.accessibility.AXSpringBoardServer",

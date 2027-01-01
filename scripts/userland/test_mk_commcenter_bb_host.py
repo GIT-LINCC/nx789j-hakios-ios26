@@ -595,7 +595,7 @@ def test_inject_bb26_host_and_arm64e(
                 env=host_env,
             )
             res = run_cmd([str(host_bin_exe)], env=host_env)
-            assert "[PASS] inject_bb26 host unit tests (all 18 suites, 100000 fuzz steps" in res.stdout, res.stdout
+            assert "[PASS] inject_bb26 host unit tests (all 19 suites, 100000 fuzz steps" in res.stdout, res.stdout
 
             c_lib_obj = Path(td) / f"inject_bb26_host_lib_{tc_name}.o"
             cxx_mt_exe = Path(td) / f"test_inject_bb26_cxx_mt_host_{tc_name}"
@@ -620,8 +620,8 @@ def test_inject_bb26_host_and_arm64e(
             )
             res_cxx = run_cmd([str(cxx_mt_exe)], env=host_env)
             assert (
-                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy+WideDict stress "
-                "(7/7 suites, up to 16 threads, depth 1..16, 150000 concurrent ops"
+                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy+WideDict+W102Phone stress "
+                "(8/8 suites, up to 16 threads, depth 1..16, 150000 concurrent ops"
             ) in res_cxx.stdout, res_cxx.stdout
             compilers_tested.append(tc_name)
 
@@ -654,8 +654,8 @@ def test_inject_bb26_host_and_arm64e(
             )
             res_tsan = run_cmd(tsan_argv, env=tsan_env)
             assert (
-                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy+WideDict stress "
-                "(7/7 suites, up to 16 threads, depth 1..16, 150000 concurrent ops"
+                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy+WideDict+W102Phone stress "
+                "(8/8 suites, up to 16 threads, depth 1..16, 150000 concurrent ops"
             ) in res_tsan.stdout, res_tsan.stdout
             tsan_tested.append(tc_name)
 
@@ -663,8 +663,8 @@ def test_inject_bb26_host_and_arm64e(
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
     assert dylib_info["x8_sret_verified"] is True
     assert dylib_info["codesign_valid"] is True
-    assert dylib_info["interpose_entries"] == 7
-    assert dylib_info["interpose_bytes"] == 112
+    assert dylib_info["interpose_entries"] == 9
+    assert dylib_info["interpose_bytes"] == 144
     assert mcc.CARRIER_BUNDLE_UTILS_INSTALL_NAME in dylib_info["linked_dylibs"]
     assert mcc.COMMCENTER_BASE_INSTALL_NAME in dylib_info["linked_dylibs"]
 
@@ -687,8 +687,8 @@ def test_inject_bb26_host_and_arm64e(
     tc_tag = "+".join(compilers_tested)
     tsan_tag = "+".join(tsan_tested)
     print(
-        f"[PASS] 5. inject_bb26 [{tc_tag} strict-UBSan + {tsan_tag} TSan] C(18/18, 100k fuzz) + C++17 MT(7/7, 16T d1..16 wide32-128 x 150k ops = 250k/tc, 800k total) + arm64e dylib OK "
-        f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
+        f"[PASS] 5. inject_bb26 [{tc_tag} strict-UBSan + {tsan_tag} TSan] C(19/19, 100k fuzz) + C++17 MT(8/8, 16T d1..16 wide32-128 x 150k ops = 250k/tc, 800k total) + arm64e dylib OK "
+        f"({dylib_info['size']} B, 9 interpose / 144 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
 

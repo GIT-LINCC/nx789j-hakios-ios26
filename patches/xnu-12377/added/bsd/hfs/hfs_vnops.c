@@ -70,6 +70,9 @@
 #include "hfs_endian.h"
 #include "hfs_kdebug.h"
 #include "hfs_cprotect.h"
+#if !CONFIG_PROTECT && defined(HFS_BUILTIN_XNU)
+#include "hfs_dp_compat.h"
+#endif
 
 #if HFS_CONFIG_KEY_ROLL
 #include "hfs_key_roll.h"
@@ -1173,6 +1176,12 @@ hfs_vnop_getattr(struct vnop_getattr_args *ap)
     		vap->va_dataprotect_class = cp->c_cpentry ? CP_CLASS(cp->c_cpentry->cp_pclass) : 0;
     		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
     	} 	
+#elif defined(HFS_BUILTIN_XNU)
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+		uint8_t dp_enc = __atomic_load_n(&cp->c_dp_class, __ATOMIC_RELAXED);
+		vap->va_dataprotect_class = hfs_dp_effective_class(dp_enc);
+		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+	}
 #endif
 	if (VATTR_IS_ACTIVE(vap, va_write_gencount)) {
 		if (ubc_is_mapped_writable(vp)) {
@@ -1634,6 +1643,19 @@ hfs_vnop_setattr(struct vnop_setattr_args *ap)
 		cp->c_flag |= C_MODIFIED;
 		hfs_setencodingbits(hfsmp, cp->c_encoding);
 	}
+
+#if !CONFIG_PROTECT && defined(HFS_BUILTIN_XNU)
+	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+		uint8_t dp_enc = 0;
+		error = hfs_dp_validate_and_encode((int32_t)vap->va_dataprotect_class,
+		    vnode_isdir(vp), &dp_enc);
+		if (error != 0) {
+			goto out;
+		}
+		__atomic_store_n(&cp->c_dp_class, dp_enc, __ATOMIC_RELAXED);
+	}
+#endif
 
 	if ((error = hfs_update(vp, 0)) != 0)
 		goto out;
@@ -6845,6 +6867,9 @@ hfs_makenode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 		keywrap_flags &= ~CP_KEYWRAP_DIFFCLASS;
 	}
 	int protected_mount = 0;	
+#elif defined(HFS_BUILTIN_XNU)
+	uint8_t dp_enc = 0;
+	bool dp_explicit = VATTR_IS_ACTIVE(vap, va_dataprotect_class);
 #endif
 
 
@@ -6877,6 +6902,16 @@ hfs_makenode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 	if (S_ISDIR (mode) || S_ISREG (mode)) {
 		protectable_target = 1;
 	}
+#if !CONFIG_PROTECT && defined(HFS_BUILTIN_XNU)
+	if (dp_explicit) {
+		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+		error = hfs_dp_validate_and_encode((int32_t)vap->va_dataprotect_class,
+		    vnodetype == VDIR, &dp_enc);
+		if (error != 0) {
+			goto exit;
+		}
+	}
+#endif
 	
 
 	/* Check if were out of usable disk space. */
@@ -7155,6 +7190,17 @@ hfs_makenode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 	cp = VTOC(tvp);
 
 	cp->c_update_txn = txn;
+
+#if !CONFIG_PROTECT && defined(HFS_BUILTIN_XNU)
+	if (dp_explicit) {
+		__atomic_store_n(&cp->c_dp_class, dp_enc, __ATOMIC_RELAXED);
+	} else {
+		uint8_t par_enc = __atomic_load_n(&dcp->c_dp_class, __ATOMIC_RELAXED);
+		__atomic_store_n(&cp->c_dp_class,
+		    hfs_dp_inherit_from_parent(par_enc, vnodetype == VDIR),
+		    __ATOMIC_RELAXED);
+	}
+#endif
 
 	struct doc_tombstone *ut;
 	ut = doc_tombstone_get();

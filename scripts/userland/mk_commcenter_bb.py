@@ -96,8 +96,10 @@ CARRIER_BUNDLE_UTILS_VERIFY_TYPE_SYM = (
 )
 COMMCENTER_BASE_INSTALL_NAME = "/System/Library/Frameworks/CoreTelephony.framework/Support/libCommCenterBase.dylib"
 COMMCENTER_BASE_SHOULD_AP_SYM = "__ZN2sd28IMSSubscriberConfigInterface21shouldUseAPMediaStackEbbb"
+COMMCENTER_BASE_WRITE_PHONE_SYM = "__ZN4rest16write_rest_valueERKNS_11PhoneNumberE"
+COMMCENTER_BASE_SIMSLOT_STR_SYM = "__ZN10subscriber8asStringENS_7SimSlotE"
 INJECT_BB26_INSTALL_NAME = "/redwood/lib/libredwood26_bb.dylib"
-INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES = 7
+INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES = 9
 INJECT_BB26_EXPECTED_INTERPOSE_BYTES = INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES * 16
 
 
@@ -836,15 +838,17 @@ def verify_x8_sret_disassembly(cxx_obj_path: Path, objdump_bin: str) -> list[str
     stores_back = bool(re.search(r"\bstr\s+x0,\s*\[x(?:8|19|20|21|22|23|24|25|26|27|28)\b", body))
     calls_patcher = "_rw_bb26_patch_ims_config_plist" in body
     calls_orig = CARRIER_BUNDLE_UTILS_MERGE_SYM in body
+    calls_phone_patcher = "_rw_bb26_patch_rest_phone_number" in body
+    calls_phone_orig = COMMCENTER_BASE_WRITE_PHONE_SYM in body
     if not (uses_x8 and stores_back):
         raise RuntimeError(
             f"x8 sret ABI check FAILED for rw_dictAfterMergingPlistsAtPath "
             f"(uses_x8={uses_x8}, stores_back={stores_back}):\n{body}"
         )
-    if not (calls_patcher and calls_orig):
+    if not (calls_patcher and calls_orig and calls_phone_patcher and calls_phone_orig):
         raise RuntimeError(
-            f"rw_dictAfterMergingPlistsAtPath missing expected relocations "
-            f"(orig={calls_orig} patcher={calls_patcher}):\n{body}"
+            f"inject_bb26_cxx.o missing expected relocations "
+            f"(orig={calls_orig} patcher={calls_patcher} phone_orig={calls_phone_orig} phone_patcher={calls_phone_patcher}):\n{body}"
         )
     return fn_lines
 
@@ -936,7 +940,11 @@ def build_inject_bb26(
             tdir,
             "libCommCenterBase",
             COMMCENTER_BASE_INSTALL_NAME,
-            [COMMCENTER_BASE_SHOULD_AP_SYM],
+            [
+                COMMCENTER_BASE_SHOULD_AP_SYM,
+                COMMCENTER_BASE_WRITE_PHONE_SYM,
+                COMMCENTER_BASE_SIMSLOT_STR_SYM,
+            ],
             host_bin=host_bin,
             ios_sdk=ios_sdk,
             ios_env=ios_env,
@@ -945,7 +953,7 @@ def build_inject_bb26(
         obj_c = tdir / "inject_bb26.o"
         obj_cxx = tdir / "inject_bb26_cxx.o"
 
-        # Compile C unit
+        # Compile C unit (-fblocks uses libSystem.B.dylib's built-in libsystem_blocks, zero new dylibs)
         subprocess.run(
             [
                 str(host_bin / "xnu-clang"),
@@ -953,6 +961,7 @@ def build_inject_bb26(
                 "-isysroot", str(ios_sdk),
                 "-miphoneos-version-min=17.0",
                 "-Os",
+                "-fblocks",
                 "-Wall", "-Wextra", "-Wformat=2", "-Werror",
                 "-c", str(src_c),
                 "-o", str(obj_c),
@@ -1063,6 +1072,8 @@ def build_inject_bb26(
         CARRIER_BUNDLE_UTILS_VERIFY_SYM,
         CARRIER_BUNDLE_UTILS_VERIFY_TYPE_SYM,
         COMMCENTER_BASE_SHOULD_AP_SYM,
+        COMMCENTER_BASE_WRITE_PHONE_SYM,
+        COMMCENTER_BASE_SIMSLOT_STR_SYM,
         "_CFPropertyListCreateWithData",
         "_CFPropertyListCreateWithStream",
         "__os_feature_enabled_impl",

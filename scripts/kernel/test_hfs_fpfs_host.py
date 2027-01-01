@@ -14,7 +14,9 @@ HFS_DIR = REPO_ROOT / "patches" / "xnu-12377" / "added" / "bsd" / "hfs"
 
 TEST_C = r'''
 #define HFS_FPFS_HOST_TEST 1
+#define HFS_DP_HOST_TEST 1
 #include "hfs_fpfs_compat.h"
+#include "hfs_dp_compat.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -396,6 +398,53 @@ test_multithread_syncroot(void)
 	pthread_mutex_destroy(&g_mt.io_mtx);
 }
 
+static void
+test_hfs_dp_compat(void)
+{
+	uint8_t enc = 0xAAu;
+
+	/* Unset (0) and corrupted (>8) fall back to PROTECTION_CLASS_D (4) */
+	assert(hfs_dp_effective_class(0u) == HFS_DP_CLASS_D);
+	assert(hfs_dp_effective_class(9u) == HFS_DP_CLASS_D);
+	assert(hfs_dp_effective_class(255u) == HFS_DP_CLASS_D);
+	assert(hfs_dp_default_level() == HFS_DP_CLASS_D);
+	assert(hfs_dp_protection_level() == HFS_DP_PROTECTION_LEVEL_V5);
+
+	/* NULL out rejected */
+	assert(hfs_dp_validate_and_encode(4, false, NULL) == EINVAL);
+
+	/* PROTECTION_CLASS_DEFAULT (-1) maps to Class D (4) on both file and dir */
+	assert(hfs_dp_validate_and_encode(HFS_DP_CLASS_DEFAULT, false, &enc) == 0);
+	assert(hfs_dp_effective_class(enc) == HFS_DP_CLASS_D);
+	assert(hfs_dp_validate_and_encode(HFS_DP_CLASS_DEFAULT, true, &enc) == 0);
+	assert(hfs_dp_effective_class(enc) == HFS_DP_CLASS_D);
+
+	/* PROTECTION_CLASS_DIR_NONE (0): valid on dir ONLY, EINVAL on regular file */
+	assert(hfs_dp_validate_and_encode(0, false, &enc) == EINVAL);
+	assert(hfs_dp_validate_and_encode(0, true, &enc) == 0);
+	assert(hfs_dp_effective_class(enc) == HFS_DP_CLASS_DIR_NONE);
+	/* Child under DIR_NONE inherits default Class D (encoded 0) */
+	assert(hfs_dp_inherit_from_parent(enc, false) == 0u);
+	assert(hfs_dp_effective_class(hfs_dp_inherit_from_parent(enc, false)) == HFS_DP_CLASS_D);
+
+	/* Classes 1..7 roundtrip cleanly on both files and dirs + inherit to children */
+	for (int32_t cls = (int32_t)HFS_DP_CLASS_MIN; cls <= (int32_t)HFS_DP_CLASS_MAX; cls++) {
+		assert(hfs_dp_validate_and_encode(cls, false, &enc) == 0);
+		assert(hfs_dp_effective_class(enc) == (uint32_t)cls);
+		assert(hfs_dp_validate_and_encode(cls, true, &enc) == 0);
+		assert(hfs_dp_effective_class(enc) == (uint32_t)cls);
+		uint8_t child_enc = hfs_dp_inherit_from_parent(enc, false);
+		assert(hfs_dp_effective_class(child_enc) == (uint32_t)cls);
+	}
+
+	/* Out-of-range classes rejected */
+	assert(hfs_dp_validate_and_encode(-2, false, &enc) == EINVAL);
+	assert(hfs_dp_validate_and_encode(-100, true, &enc) == EINVAL);
+	assert(hfs_dp_validate_and_encode(8, false, &enc) == EINVAL);
+	assert(hfs_dp_validate_and_encode(8, true, &enc) == EINVAL);
+	assert(hfs_dp_validate_and_encode(999, false, &enc) == EINVAL);
+}
+
 int
 main(void)
 {
@@ -405,6 +454,7 @@ main(void)
 	test_dirstats_fill();
 	test_purgeable_roundtrip_and_lru();
 	test_multithread_syncroot();
+	test_hfs_dp_compat();
 	printf("HFS_FPFS_C_UNIT_PASS\n");
 	return 0;
 }
@@ -414,7 +464,10 @@ main(void)
 def verify_static_wiring() -> None:
     files = {
         "hfs_fpfs_compat.h": (HFS_DIR / "hfs_fpfs_compat.h").read_text(encoding="utf-8"),
+        "hfs_dp_compat.h": (HFS_DIR / "hfs_dp_compat.h").read_text(encoding="utf-8"),
         "hfs.h": (HFS_DIR / "hfs.h").read_text(encoding="utf-8"),
+        "hfs_cnode.h": (HFS_DIR / "hfs_cnode.h").read_text(encoding="utf-8"),
+        "hfs_cnode.c": (HFS_DIR / "hfs_cnode.c").read_text(encoding="utf-8"),
         "hfs_vfsops.c": (HFS_DIR / "hfs_vfsops.c").read_text(encoding="utf-8"),
         "hfs_xattr.c": (HFS_DIR / "hfs_xattr.c").read_text(encoding="utf-8"),
         "hfs_readwrite.c": (HFS_DIR / "hfs_readwrite.c").read_text(encoding="utf-8"),
@@ -542,10 +595,24 @@ def verify_static_wiring() -> None:
     assert "return ENOTDIR;" not in ds_block, "HFS_APFSIOC_*_DIR_STATS must return EINVAL (not ENOTDIR) on non-dirs!"
     assert ds_block.count("if (!vnode_isdir(vp))") == 2 and ds_block.count("return EINVAL;") >= 4
 
-    # Verify zero float/double types in hfs_fpfs_compat.h
+    # Verify zero float/double types in hfs_fpfs_compat.h & hfs_dp_compat.h
     compat = files["hfs_fpfs_compat.h"]
+    dp_compat = files["hfs_dp_compat.h"]
     for bad in ("float ", "double "):
         assert bad not in compat, f"Forbidden FP token {bad!r} in hfs_fpfs_compat.h"
+        assert bad not in dp_compat, f"Forbidden FP token {bad!r} in hfs_dp_compat.h"
+
+    # Wave-102: Verify software data-protection class wiring across HFSX & ensure
+    # VOL_CAP_FMT_CONTENT_PROTECTION stays OFF (non-SEP honest metadata semantics)
+    assert "c_dp_class" in files["hfs_cnode.h"] and "cp->c_dp_class = 0;" in files["hfs_cnode.c"]
+    assert "hfs_dp_effective_class(" in files["hfs_vnops.c"]
+    assert "hfs_dp_validate_and_encode(" in files["hfs_vnops.c"]
+    assert "hfs_dp_inherit_from_parent(" in files["hfs_vnops.c"]
+    assert "hfs_dp_effective_class(" in files["hfs_attrlist.c"]
+    assert "hfs_dp_protection_level(" in files["hfs_readwrite.c"]
+    assert "hfs_dp_default_level(" in files["hfs_readwrite.c"]
+    assert "CONFIG_PROTECT || defined(HFS_BUILTIN_XNU)" in files["hfs_vfsops.c"]
+    assert "VOL_CAP_FMT_CONTENT_PROTECTION" not in files["hfs_vfsops.c"]
 
     print("[1/3] Static wiring & contract check: PASS")
 

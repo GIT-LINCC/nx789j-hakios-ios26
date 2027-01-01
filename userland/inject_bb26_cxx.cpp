@@ -18,18 +18,27 @@
 #ifndef RW_BB26_HOST_TEST
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdint.h>
+#include <xpc/xpc.h>
 #else
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <pthread.h>
 #include <type_traits>
 
 typedef const void *CFTypeRef;
 typedef const void *CFDictionaryRef;
+typedef void *xpc_object_t;
 
 extern "C" {
 void rw_bb26_host_cf_release(CFTypeRef cf);
+void *rw_bb26_host_make_xpc_phone(const char *num, const char *qnum, const char *trusted);
+const char *rw_bb26_host_xpc_get_str(void *obj, const char *key);
+void rw_bb26_host_xpc_release(void *obj);
+int rw_bb26_host_live_xpc_objs(void);
+void rw_bb26_host_reset_phone_cache(void);
+bool rw_bb26_get_ims_trusted_num(int slot, char *out, size_t cap);
 bool rw_bb26_in_cb_verify(void);
 void rw_bb26_host_set_gates(int ap_active, int sms_active);
 void rw_bb26_host_set_oom_after(int fail_after);
@@ -56,12 +65,21 @@ CFRelease(CFTypeRef cf) noexcept
 {
 	rw_bb26_host_cf_release(cf);
 }
+
+static inline void
+xpc_release(xpc_object_t obj) noexcept
+{
+	rw_bb26_host_xpc_release(obj);
+}
 #endif
 
 extern "C" {
 CFTypeRef rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src);
 void rw_bb26_verify_enter(void);
 void rw_bb26_verify_leave(void);
+void rw_bb26_note_sim_slot(int slot);
+int rw_bb26_take_sim_slot(void);
+void rw_bb26_patch_rest_phone_number(void *xpc_dict, int hint_slot);
 }
 
 struct rw_cb_verify_scope {
@@ -91,6 +109,30 @@ struct rw_cf_shared_dict {
 	rw_cf_shared_dict &operator=(const rw_cf_shared_dict &) = delete;
 };
 
+/*
+ * ARM64e x8 indirect sret ABI mirror of xpc::object (non-trivial destructor calling xpc_release)
+ * returned by libCommCenterBase.dylib::rest::write_rest_value(rest::PhoneNumber const&).
+ */
+struct rw_xpc_object {
+	xpc_object_t p;
+
+	rw_xpc_object() noexcept : p(nullptr) {}
+	explicit rw_xpc_object(xpc_object_t o) noexcept : p(o) {}
+	rw_xpc_object(rw_xpc_object &&other) noexcept : p(other.p)
+	{
+		other.p = nullptr;
+	}
+	~rw_xpc_object() noexcept
+	{
+		if (p != nullptr) {
+			xpc_release(p);
+			p = nullptr;
+		}
+	}
+	rw_xpc_object(const rw_xpc_object &) = delete;
+	rw_xpc_object &operator=(const rw_xpc_object &) = delete;
+};
+
 #ifndef RW_BB26_HOST_TEST
 extern rw_cf_shared_dict orig_dictAfterMergingPlistsAtPath(const void *path, const void *files)
     __asm__("__Z28dictAfterMergingPlistsAtPathRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEERKNS_6vectorIS5_NS3_IS5_EEEE");
@@ -100,10 +142,18 @@ extern bool orig_VerifyCarrierBundleSignature(const void *path, uint64_t sig_typ
 
 extern bool orig_VerifyCarrierBundleSignatureForType(const void *path, uint64_t sig_type)
     __asm__("__Z35VerifyCarrierBundleSignatureForTypeRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType");
+
+extern rw_xpc_object orig_write_rest_value_phone_number(const void *phone_number)
+    __asm__("__ZN4rest16write_rest_valueERKNS_11PhoneNumberE");
+
+extern const char *orig_asString_sim_slot(int32_t slot)
+    __asm__("__ZN10subscriber8asStringENS_7SimSlotE");
 #else
 static rw_cf_shared_dict orig_dictAfterMergingPlistsAtPath(const void *path, const void *files);
 static bool orig_VerifyCarrierBundleSignature(const void *path, uint64_t sig_type, uint64_t key_type);
 static bool orig_VerifyCarrierBundleSignatureForType(const void *path, uint64_t sig_type);
+static rw_xpc_object orig_write_rest_value_phone_number(const void *phone_number);
+static const char *orig_asString_sim_slot(int32_t slot);
 #endif
 
 static rw_cf_shared_dict
@@ -129,6 +179,24 @@ rw_VerifyCarrierBundleSignatureForType(const void *path, uint64_t sig_type)
 {
 	rw_cb_verify_scope guard;
 	return orig_VerifyCarrierBundleSignatureForType(path, sig_type);
+}
+
+static const char *
+rw_asString_sim_slot(int32_t slot)
+{
+	rw_bb26_note_sim_slot((int)slot);
+	return orig_asString_sim_slot(slot);
+}
+
+static rw_xpc_object
+rw_write_rest_value_phone_number(const void *phone_number)
+{
+	int hint_slot = rw_bb26_take_sim_slot();
+	rw_xpc_object res = orig_write_rest_value_phone_number(phone_number);
+	if (res.p != nullptr) {
+		rw_bb26_patch_rest_phone_number((void *)res.p, hint_slot);
+	}
+	return res;
 }
 
 #ifndef RW_BB26_HOST_TEST
@@ -158,6 +226,24 @@ static const struct {
 	(const void *)(uintptr_t)&rw_VerifyCarrierBundleSignatureForType,
 	(const void *)(uintptr_t)&orig_VerifyCarrierBundleSignatureForType,
 };
+
+__attribute__((used))
+static const struct {
+	const void *replacement;
+	const void *replacee;
+} _interpose_write_rest_value_phone_number __attribute__((section("__DATA,__interpose"))) = {
+	(const void *)(uintptr_t)&rw_write_rest_value_phone_number,
+	(const void *)(uintptr_t)&orig_write_rest_value_phone_number,
+};
+
+__attribute__((used))
+static const struct {
+	const void *replacement;
+	const void *replacee;
+} _interpose_asString_sim_slot __attribute__((section("__DATA,__interpose"))) = {
+	(const void *)(uintptr_t)&rw_asString_sim_slot,
+	(const void *)(uintptr_t)&orig_asString_sim_slot,
+};
 #else /* RW_BB26_HOST_TEST: C++17 RAII + OOM + 16-Thread 50,000-Op Concurrent Chaos Stress */
 
 /* CXX-5: Compile-time ARM64e x8 indirect sret & move-only RAII ABI locks */
@@ -171,6 +257,14 @@ static_assert(std::is_nothrow_move_constructible<rw_cf_shared_dict>::value,
     "rw_cf_shared_dict move constructor must be noexcept");
 static_assert(sizeof(rw_cf_shared_dict) == sizeof(void *),
     "rw_cf_shared_dict layout must match single CFDictionaryRef slot");
+static_assert(!std::is_trivially_destructible<rw_xpc_object>::value,
+    "rw_xpc_object must be non-trivially destructible for ARM64e x8 indirect sret ABI");
+static_assert(!std::is_copy_constructible<rw_xpc_object>::value,
+    "rw_xpc_object must be move-only");
+static_assert(std::is_nothrow_move_constructible<rw_xpc_object>::value,
+    "rw_xpc_object move constructor must be noexcept");
+static_assert(sizeof(rw_xpc_object) == sizeof(void *),
+    "rw_xpc_object layout must match single xpc_object_t slot");
 static_assert(!std::is_copy_constructible<rw_cb_verify_scope>::value,
     "rw_cb_verify_scope must be non-copyable");
 
@@ -211,6 +305,28 @@ orig_dictAfterMergingPlistsAtPath(const void *path, const void *files)
 		return rw_cf_shared_dict(rw_bb26_host_make_non_ims_plist());
 	}
 	return rw_cf_shared_dict(rw_bb26_host_make_ims_plist(mode == 0 ? 1 : 0, 1));
+}
+
+struct mock_phone_input {
+	const char *num;
+	const char *qnum;
+	const char *trusted;
+};
+
+static const char *
+orig_asString_sim_slot(int32_t slot)
+{
+	return (slot == 1) ? "kCTSimSlotOne" : ((slot == 2) ? "kCTSimSlotTwo" : "kCTSimSlotUnknown");
+}
+
+static rw_xpc_object
+orig_write_rest_value_phone_number(const void *phone_number)
+{
+	if (phone_number == nullptr) {
+		return rw_xpc_object(nullptr);
+	}
+	const mock_phone_input *in = static_cast<const mock_phone_input *>(phone_number);
+	return rw_xpc_object(rw_bb26_host_make_xpc_phone(in->num, in->qnum, in->trusted));
 }
 
 static bool
@@ -804,8 +920,34 @@ main(void)
 	uint32_t wide_cnt = g_mt_wide_ops.load(std::memory_order_acquire);
 	CXX_ASSERT(oom_cnt >= 3500u && rbt_cnt == 13500u && nested_cnt == 33000u && wide_cnt == 24000u);
 
+	/* CXX-8 (Wave-102): rw_xpc_object x8-sret RAII + SimSlot->write_rest_value IMS trusted_number promotion */
+	{
+		rw_bb26_host_reset_phone_cache();
+		CXX_ASSERT(rw_bb26_host_live_xpc_objs() == 0);
+		CXX_ASSERT(std::strcmp(rw_asString_sim_slot(1), "kCTSimSlotOne") == 0);
+		mock_phone_input in1 = { "+86", "+86", "+8613800138000" };
+		{
+			rw_xpc_object res = rw_write_rest_value_phone_number(&in1);
+			CXX_ASSERT(res.p != nullptr);
+			CXX_ASSERT(std::strcmp(rw_bb26_host_xpc_get_str(res.p, "number"), "+8613800138000") == 0);
+			CXX_ASSERT(std::strcmp(rw_bb26_host_xpc_get_str(res.p, "qualified_number"), "+8613800138000") == 0);
+			rw_xpc_object moved(static_cast<rw_xpc_object &&>(res));
+			CXX_ASSERT(res.p == nullptr && moved.p != nullptr);
+		}
+		CXX_ASSERT(rw_bb26_host_live_xpc_objs() == 0);
+		char cached[40];
+		CXX_ASSERT(rw_bb26_get_ims_trusted_num(1, cached, sizeof(cached)) &&
+		    std::strcmp(cached, "+8613800138000") == 0);
+		CXX_ASSERT(!rw_bb26_get_ims_trusted_num(2, cached, sizeof(cached)));
+		{
+			rw_xpc_object null_res = rw_write_rest_value_phone_number(nullptr);
+			CXX_ASSERT(null_res.p == nullptr);
+		}
+		CXX_ASSERT(rw_bb26_host_live_xpc_objs() == 0);
+	}
+
 	std::printf(
-	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy+WideDict stress (7/7 suites, up to 16 threads, depth 1..16, 150000 concurrent ops, ims=%u sms=%u verify_bypass=%u oom_unwind=%u rbtree=%u nested=%u wide=%u, 0 leaks, ASan+LSan+UBSan/TSan clean)\n",
+	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy+WideDict+W102Phone stress (8/8 suites, up to 16 threads, depth 1..16, 150000 concurrent ops, ims=%u sms=%u verify_bypass=%u oom_unwind=%u rbtree=%u nested=%u wide=%u, 0 leaks, ASan+LSan+UBSan/TSan clean)\n",
 	    ims_cnt, sms_cnt, bypass_cnt, oom_cnt, rbt_cnt, nested_cnt, wide_cnt);
 	return 0;
 }
