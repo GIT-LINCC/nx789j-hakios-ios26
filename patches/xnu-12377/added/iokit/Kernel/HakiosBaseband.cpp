@@ -1345,6 +1345,8 @@ struct hakios_bb_runtime {
 	uint32_t                      log_nas_00a1_rsp;
 	uint32_t                      log_nas_004b_tx;
 	uint32_t                      log_nas_004b_rsp;
+	uint32_t                      log_nas_dc_tx;
+	uint32_t                      log_nas_dc_rsp;
 	uint32_t                      log_drop;
 	uint32_t                      log_dad_5561;
 	uint32_t                      log_bb_reset;
@@ -1909,6 +1911,11 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 			IOLog("HakiosBaseband: nas_004b_rsp err=0x%04x mask=0x%x\n",
 			    (unsigned)r.evt_qmi_err, (unsigned)r.evt_ms_a);
 		}
+	} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_DC_RSP) {
+		if (__atomic_fetch_add(&g_bb->log_nas_dc_rsp, 1U, __ATOMIC_RELAXED) < 16U) {
+			IOLog("HakiosBaseband: nas_dc_rsp sub=%u err=0x%04x st=%u\n",
+			    (unsigned)r.evt_ms_a, (unsigned)r.evt_qmi_err, (unsigned)r.evt_ms_b);
+		}
 	} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_PREF) {
 		/* Wave 25: routine passthrough (synth=0) is tracked in hw.nx789j_bb_qmi_stats; log only synthetic overrides */
 		if (((r.evt_ms_b >> 7) & 1U) != 0U) {
@@ -2028,7 +2035,8 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		uint32_t tmp_rel_port = 0U;
 		bool has_pending_del = (hakios_bb_qmux_peek_releases(&g_bb->qmux, &tmp_rel_port, 1U) > 0U);
 		bool dsds_4b_wake = bb_dsds_sync_qmux(&g_bb->dsds, &g_bb->qmux) ||
-		    hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux);
+		    hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux) ||
+		    hakios_bb_qmux_has_pending_nas_dc(&g_bb->qmux);
 		IOLockUnlock(g_bb->lock);
 
 		uint8_t *hbufs[2] = { nullptr, nullptr };
@@ -3428,7 +3436,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 		    "ims(1007=0,a1=0,e4=0) wms20=0 nasmux(bind=0,e03=0,v=0) "
 		    "a1pt(tx=0,ok=0,er=0,e4n=0,e4s=0,e6=0,4b=0) "
 		    "dsds(p=0,sim=0x0/0x0,srv=255/255,tgt=0x0,t=0,d=0,em=0) "
-		    "wk(v=0,s=0,dv=0,g=0) pbm=0 uimc=0/0 c7=0/0");
+		    "wk(v=0,s=0,dv=0,g=0) pbm=0 uimc=0/0 c7=0/0 dc=0/0/0");
 		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
 	}
 	uint32_t tx[HAKIOS_BB_BKT_COUNT];
@@ -3440,6 +3448,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	uint32_t a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx;
 	uint32_t ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em;
 	uint32_t wk_v, wk_s, wk_dv, wk_g, pbm_fo, uimc_d, uimc_f, wds_c7_tr, wds_c7_id;
+	uint32_t dc_tx, dc_ok, dc_er;
 
 	IOLockLock(g_bb->lock);
 	memcpy(tx, g_bb->qmux.svc_tx, sizeof(tx));
@@ -3498,6 +3507,9 @@ bb_format_qmi_stats(char *out, size_t cap)
 	uimc_f = g_bb->uim_coal.flushed_cnt;
 	wds_c7_tr = g_bb->qmux.wds_00c7_translated;
 	wds_c7_id = g_bb->qmux.wds_00c7_idemp;
+	dc_tx = g_bb->qmux.nas_dc_tx;
+	dc_ok = g_bb->qmux.nas_dc_rsp_ok;
+	dc_er = g_bb->qmux.nas_dc_rsp_err;
 	IOLockUnlock(g_bb->lock);
 
 	uint32_t app_uc = __atomic_load_n(&g_bb->stat_appender_uc, __ATOMIC_RELAXED);
@@ -3511,7 +3523,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    "ims(1007=%u,a1=%u,e4=%u) wms20=%u nasmux(bind=%u,e03=%u,v=%u) "
 	    "a1pt(tx=%u,ok=%u,er=%u,e4n=%u,e4s=%u,e6=%u,4b=%u) "
 	    "dsds(p=%u,sim=0x%x/0x%x,srv=%u/%u,tgt=0x%x,t=%u,d=%u,em=%u) "
-	    "wk(v=%u,s=%u,dv=%u,g=%u) pbm=%u uimc=%u/%u c7=%u/%u",
+	    "wk(v=%u,s=%u,dv=%u,g=%u) pbm=%u uimc=%u/%u c7=%u/%u dc=%u/%u/%u",
 	    tx[HAKIOS_BB_BKT_WDS], rx[HAKIOS_BB_BKT_WDS], er[HAKIOS_BB_BKT_WDS],
 	    tx[HAKIOS_BB_BKT_DMS], rx[HAKIOS_BB_BKT_DMS], er[HAKIOS_BB_BKT_DMS],
 	    tx[HAKIOS_BB_BKT_NAS], rx[HAKIOS_BB_BKT_NAS], er[HAKIOS_BB_BKT_NAS],
@@ -3531,7 +3543,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    nas1007, nasa1, nase4, wms20, nas_bc, nas_e03, nas_vp,
 	    a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx,
 	    ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em,
-	    wk_v, wk_s, wk_dv, wk_g, pbm_fo, uimc_d, uimc_f, wds_c7_tr, wds_c7_id);
+	    wk_v, wk_s, wk_dv, wk_g, pbm_fo, uimc_d, uimc_f, wds_c7_tr, wds_c7_id,
+	    dc_tx, dc_ok, dc_er);
 	if (n < 0) {
 		out[0] = '\0';
 		return 0U;
@@ -3602,16 +3615,19 @@ hakios_bb_bridge_start(void)
 	uint32_t ep_type = HAKIOS_BB_IPA_EP_EMBEDDED;
 	uint32_t ep_iface = HAKIOS_BB_IPA_IFACE_DEFAULT;
 	uint32_t nas_a1_pt = 1U;
+	uint32_t nas_dc_en = 1U;
 	uint32_t active_subs = 0U;
 	(void)PE_parse_boot_argn("bb_ipa_ep", &ep_type, sizeof(ep_type));
 	(void)PE_parse_boot_argn("bb_ipa_iface", &ep_iface, sizeof(ep_iface));
 	(void)PE_parse_boot_argn("bb_nas_callstate_pt", &nas_a1_pt, sizeof(nas_a1_pt));
+	(void)PE_parse_boot_argn("bb_data_centric", &nas_dc_en, sizeof(nas_dc_en));
 	(void)PE_parse_boot_argn("bb_active_subs", &active_subs, sizeof(active_subs));
 	if (active_subs > 3U) {
 		active_subs = 3U;
 	}
 	hakios_bb_qmux_set_ipa_ep(&rt->qmux, ep_type, ep_iface);
 	hakios_bb_qmux_set_nas_callstate_pt(&rt->qmux, nas_a1_pt != 0U);
+	hakios_bb_qmux_set_nas_data_centric(&rt->qmux, nas_dc_en != 0U);
 	hakios_bb_qmux_set_active_subs(&rt->qmux, (uint8_t)active_subs);
 	bb_dsds_init(&rt->dsds, (uint8_t)active_subs);
 	bb_uim_coal_init(&rt->uim_coal);
@@ -3832,7 +3848,8 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 		}
 	}
 	bool dsds_armed = bb_dsds_sync_qmux(&g_bb->dsds, &g_bb->qmux);
-	bool want_4b_wake = dsds_armed || hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux);
+	bool want_4b_wake = dsds_armed || hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux) ||
+	    hakios_bb_qmux_has_pending_nas_dc(&g_bb->qmux);
 	IOLockUnlock(g_bb->lock);
 
 	if (coal_drop_data != nullptr) {
@@ -3967,6 +3984,7 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 	}
 	if (r.action == HAKIOS_BB_ACT_DROP &&
 	    r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_NAS_004B_RSP &&
+	    r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_NAS_DC_RSP &&
 	    __atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
 		const uint8_t *sb = static_cast<const uint8_t *>(sdu);
 		uint16_t msgid = (len >= 5U)
@@ -4123,6 +4141,47 @@ hakios_bb_bridge_poll(void)
 				}
 			}
 		}
+		/* Wave-105: RAM-only NAS 0x0033 DATA_CENTRIC (TLV 0x17=0 POWER_CYCLE, TLV 0x21=2) per bound sub */
+		for (uint32_t round = 0U; round < HAKIOS_BB_NAS_POOL_SUBS; round++) {
+			uint8_t sub_dc = 0U;
+			uint32_t lp_dc = 0U, n_dc = 0U, p_dc = 0U, len_dc = 0U;
+			uint16_t txn_dc = 0U;
+			uint8_t sdu_dc[24];
+			bool send_dc = false;
+
+			IOLockLock(g_bb->lock);
+			if (hakios_bb_qmux_poll_nas_dc_req(&g_bb->qmux, &sub_dc, &lp_dc, &n_dc, &p_dc,
+			    &txn_dc, sdu_dc, (uint32_t)sizeof(sdu_dc), &len_dc)) {
+				send_dc = true;
+			}
+			IOLockUnlock(g_bb->lock);
+
+			if (!send_dc) {
+				break;
+			}
+			int rc_dc = tx_fn(tctx, lp_dc, n_dc, p_dc, sdu_dc, len_dc);
+			if (rc_dc == EAGAIN || rc_dc == -EAGAIN) {
+				IOLockLock(g_bb->lock);
+				hakios_bb_qmux_retry_nas_dc(&g_bb->qmux, sub_dc, txn_dc);
+				g_bb->tx_eagain_requeues++;
+				IOLockUnlock(g_bb->lock);
+				break;
+			} else if (rc_dc == 0) {
+				if (__atomic_fetch_add(&g_bb->log_nas_dc_tx, 1U, __ATOMIC_RELAXED) < 16U) {
+					IOLog("HakiosBaseband: nas_dc_tx sub=%u port=0x%x->%u:%u len=%u\n",
+					    (unsigned)sub_dc, (unsigned)lp_dc, (unsigned)n_dc, (unsigned)p_dc,
+					    (unsigned)len_dc);
+				}
+			} else {
+				IOLockLock(g_bb->lock);
+				g_bb->tx_dropped++;
+				IOLockUnlock(g_bb->lock);
+				if (__atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
+					IOLog("HakiosBaseband: drop dir=tx_dc sub=%u port=0x%x->%u:%u rc=%d\n",
+					    (unsigned)sub_dc, (unsigned)lp_dc, (unsigned)n_dc, (unsigned)p_dc, rc_dc);
+				}
+			}
+		}
 	}
 	/*
 	 * P0-3: Drain QRTR_PKT_DEL_CLIENT using peek -> send -> ack so GLINK EAGAIN never
@@ -4205,6 +4264,8 @@ hakios_bb_bridge_ssr_notify(void)
 	__atomic_store_n(&g_bb->log_nas_00a1_rsp, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_nas_004b_tx, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_nas_004b_rsp, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_nas_dc_tx, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_nas_dc_rsp, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_drop, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_dad_5561, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_bb_reset, 0U, __ATOMIC_RELAXED);

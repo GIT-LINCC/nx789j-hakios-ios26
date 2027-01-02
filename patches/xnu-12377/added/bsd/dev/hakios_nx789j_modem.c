@@ -9855,6 +9855,16 @@ mpss_ims_quiesce_reset(struct mpss_ims_quiesce *st)
 	mpss_ims_quiesce_reset_sub(st, QMI_IMS_SUB_PRIMARY);
 }
 
+static void
+mpss_ims_quiesce_mark_disabled(struct mpss_ims_quiesce *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	st->phase = MPSS_IMS_P_DONE;
+	st->skipped_unavail = true;
+}
+
 static inline uint8_t
 mpss_ims_retry_limit(const struct mpss_ims_quiesce *st)
 {
@@ -14994,7 +15004,16 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	uint32_t dms_online = 0U;
 	uint32_t bb_ipa_arg = 0U;
 	uint32_t bb_ipa_pm = 1U;
-	uint32_t bb_ims_quiesce = 1U;
+	/*
+	 * Wave-105c: Default bb_ims_quiesce=0 (keep bb_ims_quiesce=1 opt-in via boot-arg).
+	 * On SM8750 (MPSS.DE.7.0), Modem ims_task runs in HYBRID DCM mode (requires Android
+	 * QMI_IMS_DCM imsdatadaemon), so it never brings up a competing pdp_ip1 PDN or installs
+	 * qpdplnet port-5060 DL filters on iOS. Conversely, sending IMSS 0x008F (ims_en=0)
+	 * causes CU/CMCC carrier_policy.xml <volte_enabled/> to evaluate false, locking
+	 * PolicyMan voice_domain_pref=0 (CS_ONLY, mandatory=true) and cmsds_nr5g VONR=0,
+	 * triggering a 15-29s 5G NR SA -> LTE CM 1110 / LIMITED_REGIONAL service drop.
+	 */
+	uint32_t bb_ims_quiesce = 0U;
 	uint32_t bb_pdc_guard = 1U;
 	uint32_t assign_en = 1U, rails_en = 1U, allow_again = 0U, dadawifi = 0U, dadampss = 0U;
 	bool m2_en = (mode == 6U);
@@ -15917,8 +15936,15 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 
-				/* P0-2 Tier 1: zero-EFS Modem IMS quiesce (IMSS 18 + IMSA 33; overlaps 500ms settle, zero LUN 5 writes) */
-				if (mpss_ims_should_step(ctx->ims_quiesce_en, glp->open, glp->broken,
+				/* P0-2 Tier 1: zero-EFS Modem IMS quiesce (IMSS 18 + IMSA 33; opt-in via bb_ims_quiesce=1, zero LUN 5 writes) */
+				if (!ctx->ims_quiesce_en && ctx->bb_bridge_active &&
+				    ctx->bb_ready_gate.published &&
+				    ctx->ims.phase != MPSS_IMS_P_DONE) {
+					mpss_ims_quiesce_mark_disabled(&ctx->ims);
+					mpss_ims_quiesce_mark_disabled(&ctx->ims_sub1);
+					mpss_ims_log_done(&ctx->ims, "disabled_by_cfg");
+					mpss_ims_log_done(&ctx->ims_sub1, "disabled_by_cfg");
+				} else if (mpss_ims_should_step(ctx->ims_quiesce_en, glp->open, glp->broken,
 				    ctx->bb_bridge_active, ctx->bb_ready_gate.published,
 				    ctx->bb_ready_gate.core_seen, ctx->imss_found, ctx->imsa_found,
 				    ssr_online_hold)) {

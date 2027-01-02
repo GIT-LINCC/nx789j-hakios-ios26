@@ -1768,6 +1768,21 @@ test_p0_ims_quiesce_codecs_and_sm(void)
 		assert(sm.phase == MPSS_IMS_P_DONE && !sm.set_done);
 	}
 
+	/* 5b. Wave-105c disabled-by-config (bb_ims_quiesce=0) marks DONE+skipped cleanly */
+	{
+		struct mpss_ims_quiesce sm0, sm1;
+		mpss_ims_quiesce_reset(&sm0);
+		mpss_ims_quiesce_reset_sub(&sm1, QMI_IMS_SUB_SECONDARY);
+		mpss_ims_quiesce_mark_disabled(&sm0);
+		mpss_ims_quiesce_mark_disabled(&sm1);
+		assert(sm0.phase == MPSS_IMS_P_DONE && sm0.skipped_unavail);
+		assert(sm1.phase == MPSS_IMS_P_DONE && sm1.skipped_unavail);
+		assert(sm0.imss_before.ims_en == -1 && sm0.imss_after.ims_en == -1);
+		assert(sm1.imss_before.ims_en == -1 && sm1.imss_after.ims_en == -1);
+		assert(mpss_ims_quiesce_eval(&sm0, false, true, true, 100ULL) == MPSS_IMS_ACT_NONE);
+		assert(mpss_ims_quiesce_eval(&sm1, false, true, true, 100ULL) == MPSS_IMS_ACT_NONE);
+	}
+
 	/* 6. IMS_NOT_READY retry backoff, IMSA error non-blocking, tx_err & bounded timeout give-up + SSR reset */
 	{
 		static const uint8_t ok_tlv[] = { 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };

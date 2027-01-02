@@ -322,6 +322,7 @@ enum hakios_bb_ms_event {
 	HAKIOS_BB_MS_NAS_IMS_PREF,   /* NAS 0x0074/0x0073 Voice bit restored or 0x0003 synthesized */
 	HAKIOS_BB_MS_NAS_00A1_RSP,   /* MPSS NAS 0x00A1 RESP (raw err + synth/0x00E4 flags, zero PII) */
 	HAKIOS_BB_MS_NAS_004B_RSP,   /* MPSS NAS 0x004B SetDualStandbyPref RESP (zero PII) */
+	HAKIOS_BB_MS_NAS_DC_RSP,     /* MPSS NAS 0x0033 DATA_CENTRIC RESP (zero PII) */
 };
 
 /* Default SM8750 embedded IPA endpoint parameters (runtime configurable) */
@@ -365,6 +366,7 @@ struct hakios_bb_qmux {
 	/* Policy switches */
 	uint8_t  wds_translate_00c7;  /* 1 = rewrite WDS 0x00c7 -> 0x0028 + strip TLVs; 0 = NOT_SUPPORTED */
 	uint8_t  nas_callstate_pt;    /* 1 (default) = passthrough NAS 0x00A1/0x00E6 to MPSS; 0 = local rollback */
+	uint8_t  nas_data_centric_en; /* 1 (default) = apply RAM-only NAS 0x0033 DATA_CENTRIC per bound sub */
 	uint8_t  active_subs_mask;    /* 0 (default) = untouched; 1..3 = boot-idle NAS 0x004B ActiveSubs mask */
 	uint8_t  active_subs_sent;    /* 1 once boot-idle NAS 0x004B sent in current MPSS epoch (reset on SSR) */
 	uint8_t  active_call_depth;   /* count of active NAS 0x00A1 calls (guards 0x004B against active call) */
@@ -439,6 +441,10 @@ struct hakios_bb_qmux {
 	uint32_t nas_004b_tx;
 	uint32_t nas_004b_rsp_ok;
 	uint32_t nas_004b_rsp_err;
+	uint32_t nas_dc_tx;
+	uint32_t nas_dc_rsp_ok;
+	uint32_t nas_dc_rsp_err;
+	uint32_t nas_dc_host_rewritten;
 	uint32_t nas_mux_bind_cached;
 	uint32_t nas_0003_empty_ok;
 	uint32_t nas_ims_voice_patched;
@@ -500,6 +506,13 @@ uint32_t hakios_bb_qmux_svc_bucket(uint8_t service);
 void     hakios_bb_qmux_init(struct hakios_bb_qmux *q);
 void     hakios_bb_qmux_set_ipa_ep(struct hakios_bb_qmux *q, uint32_t ep_type, uint32_t iface_id);
 void     hakios_bb_qmux_set_nas_callstate_pt(struct hakios_bb_qmux *q, bool enable);
+void     hakios_bb_qmux_set_nas_data_centric(struct hakios_bb_qmux *q, bool enable);
+uint32_t hakios_bb_qmux_build_nas_dc_sdu(uint16_t txn, uint8_t *out, uint32_t room);
+bool     hakios_bb_qmux_has_pending_nas_dc(const struct hakios_bb_qmux *q);
+bool     hakios_bb_qmux_poll_nas_dc_req(struct hakios_bb_qmux *q,
+    uint8_t *sub_out, uint32_t *local_port_out, uint32_t *node_out, uint32_t *port_out,
+    uint16_t *mux_txn_out, uint8_t *sdu_out, uint32_t sdu_room, uint32_t *sdu_len_out);
+void     hakios_bb_qmux_retry_nas_dc(struct hakios_bb_qmux *q, uint8_t sub, uint16_t mux_txn);
 void     hakios_bb_qmux_set_active_subs(struct hakios_bb_qmux *q, uint8_t mask);
 uint32_t hakios_bb_qmux_build_nas_004b_sdu(uint16_t txn, uint8_t active_mask,
     uint8_t *out, uint32_t room);

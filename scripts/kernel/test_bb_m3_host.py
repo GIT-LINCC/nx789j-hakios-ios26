@@ -4264,6 +4264,215 @@ test_wave104e_wds_00c7_idempotent_cache(void)
 	printf("  [PASS] Suite AB: Wave-104e WDS 0x00C7 128-bit idempotent cache (hit/miss/err/APN-change/0027/0028/0029/LRU/SSR)\n");
 }
 
+static void
+test_wave105_nas_data_centric(void)
+{
+	struct hakios_bb_qmux q;
+	uint8_t pkt[256], h0[512], h1[512], m[512], sdu[256], tlv[128];
+	uint8_t res_ok[4] = { 0x00, 0x00, 0x00, 0x00 };
+	uint8_t res_noeff[4] = { 0x01, 0x00, 0x1A, 0x00 };
+	uint8_t res_notrdy[4] = { 0x01, 0x00, 0x34, 0x00 };
+
+	/* 1. Exact 18B NAS 0x0033 wire encoding + bounds fail-closed */
+	assert(hakios_bb_qmux_build_nas_dc_sdu(0x1234U, NULL, 18U) == 0U);
+	assert(hakios_bb_qmux_build_nas_dc_sdu(0x1234U, sdu, 17U) == 0U);
+	uint32_t dlen = hakios_bb_qmux_build_nas_dc_sdu(0x1234U, sdu, sizeof(sdu));
+	assert(dlen == 18U);
+	assert(sdu[0] == HAKIOS_BB_QMI_FLAG_REQ);
+	assert(rd16(sdu + 1U) == 0x1234U);
+	assert(rd16(sdu + 3U) == 0x0033U);
+	assert(rd16(sdu + 5U) == 11U);
+	/* TLV 0x17 = 0x00 (POWER_CYCLE, strictly RAM-only) */
+	assert(sdu[7] == 0x17U && rd16(sdu + 8U) == 1U && sdu[10] == 0x00U);
+	/* TLV 0x21 = 0x00000002 (DATA_CENTRIC) */
+	assert(sdu[11] == 0x21U && rd16(sdu + 12U) == 4U &&
+	    sdu[14] == 0x02U && sdu[15] == 0x00U && sdu[16] == 0x00U && sdu[17] == 0x00U);
+
+	/* 2. Gating: does NOT fire before NAS server / NAS 0x0045 BindSubscription */
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_reset_radio_stats();
+	assert(q.nas_data_centric_en == 1U);
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q));
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 1, 0, 300);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_UIM, 1, 0, 301);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_DMS, 1, 0, 302);
+	uint8_t c_nas0 = alloc_cid(&q, 0, HAKIOS_BB_SVC_NAS);
+	uint8_t c_nas1 = alloc_cid(&q, 0, HAKIOS_BB_SVC_NAS);
+	uint8_t c_uim = alloc_cid(&q, 0, HAKIOS_BB_SVC_UIM);
+	uint8_t c_dms = alloc_cid(&q, 0, HAKIOS_BB_SVC_DMS);
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	/* 3. Bind sub 0 -> gated until DMS ONLINE (0), then eligible -> EAGAIN retry -> resend & OK */
+	uint8_t sub0_v[4] = { 0x00, 0x00, 0x00, 0x00 };
+	uint32_t tl = put_tlv(tlv, 0x01U, sub0_v, 4U);
+	uint32_t fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, c_nas0, 0x6001U, 0x0045U, tlv, (uint16_t)tl);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q)); /* BINDING, not BOUND yet */
+	uint16_t bind0_txn = rd16(m + 1U);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, bind0_txn, 0x0045U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q)); /* Wave-105b: still pre-ONLINE */
+
+	/* DMS SetOperatingMode ONLINE (0) unlocks NAS DATA_CENTRIC */
+	uint8_t op_on = 0U;
+	tl = put_tlv(tlv, 0x01U, &op_on, 1U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_DMS, c_dms, 0x6000U, 0x002EU, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	assert(hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	/* Disabled via policy -> suppressed; re-enabled -> pending */
+	hakios_bb_qmux_set_nas_data_centric(&q, false);
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q));
+	hakios_bb_qmux_set_nas_data_centric(&q, true);
+	assert(hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	/* Active call depth > 0 -> suppressed cleanly */
+	q.active_call_depth = 1U;
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q));
+	q.active_call_depth = 0U;
+
+	uint8_t sub_out = 0xFFU;
+	uint32_t lp = 0U, nd = 0U, pt = 0U, len_out = 0U;
+	uint16_t txn_dc = 0U;
+	assert(hakios_bb_qmux_poll_nas_dc_req(&q, &sub_out, &lp, &nd, &pt, &txn_dc, m, sizeof(m), &len_out));
+	assert(sub_out == 0U && lp == HAKIOS_BB_NAS_POOL_PORT(0U) && nd == 0U && pt == 300U && len_out == 18U);
+	assert(q.nas_dc_tx == 1U && !hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	/* EAGAIN retry restores IDLE & decrements nas_dc_tx */
+	hakios_bb_qmux_retry_nas_dc(&q, 0U, txn_dc);
+	assert(q.nas_dc_tx == 0U && hakios_bb_qmux_has_pending_nas_dc(&q));
+	assert(hakios_bb_qmux_poll_nas_dc_req(&q, &sub_out, &lp, &nd, &pt, &txn_dc, m, sizeof(m), &len_out));
+	assert(sub_out == 0U && q.nas_dc_tx == 1U);
+
+	/* MPSS returns QMI_ERR_NONE -> consumed cleanly (ACT_DROP + HAKIOS_BB_MS_NAS_DC_RSP), APPLIED */
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, txn_dc, 0x0033U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_DROP && r.evt_ms_kind == HAKIOS_BB_MS_NAS_DC_RSP);
+	assert(r.evt_qmi_err == 0U && r.evt_ms_a == 0U && r.evt_ms_b == 2U);
+	assert(q.nas_dc_rsp_ok == 1U && q.nas_dc_rsp_err == 0U && !hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	/* 3b. Wave-105b: NAS 0x0034 IND reporting TLV 0x1F=1 (VOICE_CENTRIC) boundedly re-arms DATA_CENTRIC */
+	uint8_t u_vc[4] = { 0x01, 0x00, 0x00, 0x00 };
+	uint8_t u_dc[4] = { 0x02, 0x00, 0x00, 0x00 };
+	tl = put_tlv(tlv, 0x1FU, u_dc, 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0034U, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q)); /* already DATA_CENTRIC */
+	tl = put_tlv(tlv, 0x1FU, u_vc, 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0034U, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_has_pending_nas_dc(&q)); /* reverted -> auto re-armed */
+	assert(hakios_bb_qmux_poll_nas_dc_req(&q, &sub_out, &lp, &nd, &pt, &txn_dc, m, sizeof(m), &len_out));
+	assert(sub_out == 0U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, txn_dc, 0x0033U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(q.nas_dc_rsp_ok == 2U && !hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	/* 4. Bind sub 1 -> NO_EFFECT (0x001A) counts as APPLIED OK; error while ONLINE gives up cleanly */
+	uint8_t sub1_v[4] = { 0x01, 0x00, 0x00, 0x00 };
+	tl = put_tlv(tlv, 0x01U, sub1_v, 4U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, c_nas1, 0x6002U, 0x0045U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, rd16(m + 1U), 0x0045U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(1U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_poll_nas_dc_req(&q, &sub_out, &lp, &nd, &pt, &txn_dc, m, sizeof(m), &len_out));
+	assert(sub_out == 1U && lp == HAKIOS_BB_NAS_POOL_PORT(1U));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, txn_dc, 0x0033U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_noeff, 4U));
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(1U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_DROP && r.evt_ms_kind == HAKIOS_BB_MS_NAS_DC_RSP);
+	assert(r.evt_qmi_err == 0x001AU && r.evt_ms_b == 2U && q.nas_dc_rsp_ok == 3U);
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q));
+	(void)res_notrdy;
+
+	/* 5. Physical SIM hot-swap on slot 0 (pres 1->0 then CARD USIM READY) re-arms sub 0 ONLY */
+	uint32_t uim_port = 0U;
+	for (uint32_t i = 0U; i < HAKIOS_BB_NAS_POOL_SLOT_BASE; i++) {
+		if (q.clients[i].used != 0U && q.clients[i].service == HAKIOS_BB_SVC_UIM && q.clients[i].cid == c_uim) {
+			uim_port = HAKIOS_BB_QRTR_PORT_BASE + i;
+			break;
+		}
+	}
+	assert(uim_port != 0U);
+	/* Establish initial pres_mask=0x03 (both slots present) via UIM 0x0048 IND */
+	uint8_t slots_both[1U + 2U * 10U];
+	memset(slots_both, 0, sizeof(slots_both));
+	slots_both[0] = 2U;
+	slots_both[1] = 2U; /* slot0 CARD_PRESENT */
+	slots_both[11] = 2U; /* slot1 CARD_PRESENT */
+	tl = put_tlv(tlv, 0x10U, slots_both, (uint16_t)sizeof(slots_both));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0048U, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, uim_port, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(q.uim_pres_mask == 0x03U && !hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	/* Remove slot 0 (slot0 ABSENT=1, slot1 PRESENT=2) */
+	slots_both[1] = 1U;
+	tl = put_tlv(tlv, 0x10U, slots_both, (uint16_t)sizeof(slots_both));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0048U, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, uim_port, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(q.uim_pres_mask == 0x02U && !hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	/* Reinsert slot 0 -> UIM 0x0032 IND reports slot0 USIM READY (card_st=1, app_type=2, app_st=7) */
+	uint8_t card_rdy[9U + 6U + 14U + 6U + 14U];
+	memset(card_rdy, 0, sizeof(card_rdy));
+	card_rdy[8] = 2U; /* 2 cards */
+	/* Card 0: present=1, apps=1, USIM(2), READY(7), aid_len=0 */
+	card_rdy[9] = 1U; card_rdy[14] = 1U;
+	card_rdy[15] = 2U; card_rdy[16] = 7U;
+	/* Card 1: present=1, apps=1, USIM(2), READY(7), aid_len=0 */
+	card_rdy[29] = 1U; card_rdy[34] = 1U;
+	card_rdy[35] = 2U; card_rdy[36] = 7U;
+	tl = put_tlv(tlv, 0x10U, card_rdy, (uint16_t)sizeof(card_rdy));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0032U, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, uim_port, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_has_pending_nas_dc(&q));
+	assert(hakios_bb_qmux_poll_nas_dc_req(&q, &sub_out, &lp, &nd, &pt, &txn_dc, m, sizeof(m), &len_out));
+	assert(sub_out == 0U); /* ONLY slot 0 re-armed; slot 1 stayed APPLIED */
+	assert(!hakios_bb_qmux_has_pending_nas_dc(&q));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, txn_dc, 0x0033U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_DROP && r.evt_ms_kind == HAKIOS_BB_MS_NAS_DC_RSP && q.nas_dc_rsp_ok == 4U);
+
+	/* 6. Outbound host NAS 0x0033 guard: VOICE_CENTRIC (1) -> DATA_CENTRIC (2); omitted TLV 0x21 untouched */
+	uint8_t mode_p[2] = { 0x10, 0x00 };
+	uint8_t vc_v[4] = { 0x01, 0x00, 0x00, 0x00 };
+	tl = put_tlv(tlv, 0x11U, mode_p, 2U);
+	tl += put_tlv(tlv + tl, 0x21U, vc_v, 4U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, c_nas0, 0x6010U, 0x0033U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.nas_dc_host_rewritten == 1U);
+	/* Verify TLV 0x21 in m was rewritten to 2 (DATA_CENTRIC) and TLV 0x11 preserved */
+	assert(m[7] == 0x11U && m[10] == 0x10U);
+	assert(m[12] == 0x21U && rd16(m + 13U) == 4U && m[15] == 0x02U && m[16] == 0x00U);
+
+	tl = put_tlv(tlv, 0x11U, mode_p, 2U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, c_nas0, 0x6011U, 0x0033U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.nas_dc_host_rewritten == 1U);
+	assert(rd16(m + 5U) == 5U); /* TLV 0x11 only, no injected TLV 0x21 */
+
+	/* 7. SSR reset preserves nas_data_centric_en and resets dc_state for fresh post-SSR apply */
+	uint8_t syncs[2][32];
+	uint32_t slens[2] = { 0, 0 };
+	(void)hakios_bb_qmux_ssr_reset(&q, syncs, slens);
+	assert(q.nas_data_centric_en == 1U);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 1, 0, 300);
+	uint8_t c_post = alloc_cid(&q, 0, HAKIOS_BB_SVC_NAS);
+	tl = put_tlv(tlv, 0x01U, sub0_v, 4U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, c_post, 0x6020U, 0x0045U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, rd16(m + 1U), 0x0045U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_has_pending_nas_dc(&q));
+
+	hakios_bb_qmux_reset_radio_stats();
+	printf("  [PASS] Suite AC: Wave-105 NAS 0x0033 DATA_CENTRIC (18B wire/POWER_CYCLE/per-sub/EAGAIN/pre-ONLINE/hotswap/host-guard/SSR)\n");
+}
+
 int
 main(void)
 {
@@ -4295,6 +4504,7 @@ main(void)
 	test_wave27_wms_precamp_defer_and_sub1_probes();
 	test_wave104c_bsp_prov_pbm_fanout_and_uim_coalesce();
 	test_wave104e_wds_00c7_idempotent_cache();
+	test_wave105_nas_data_centric();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -4684,6 +4894,11 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_qmux_nas_ind_targets",
             "_hakios_bb_qmux_pbm_ind_targets",
             "_hakios_bb_qmux_set_nas_callstate_pt",
+            "_hakios_bb_qmux_set_nas_data_centric",
+            "_hakios_bb_qmux_build_nas_dc_sdu",
+            "_hakios_bb_qmux_has_pending_nas_dc",
+            "_hakios_bb_qmux_poll_nas_dc_req",
+            "_hakios_bb_qmux_retry_nas_dc",
             "_hakios_bb_qmux_set_active_subs",
             "_hakios_bb_qmux_build_nas_004b_sdu",
             "_hakios_bb_qmux_has_pending_active_subs",

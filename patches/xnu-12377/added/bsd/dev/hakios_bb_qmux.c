@@ -831,7 +831,17 @@ struct qmux_wds_dad_cache {
 #define QMUX_NAS_TXN_MAP_CAP    64U
 #define QMUX_NAS_MSG_IND_REG    0x0003U
 #define QMUX_NAS_MSG_SERVING    0x0024U
+#define QMUX_NAS_MSG_SET_SYS_SEL 0x0033U
+#define QMUX_NAS_MSG_GET_SYS_SEL 0x0034U
 #define QMUX_NAS_MSG_BIND_SUB   0x0045U
+#define QMUX_NAS_TLV_CHANGE_DUR 0x17U
+#define QMUX_NAS_TLV_GET_USAGE  0x1FU
+#define QMUX_NAS_TLV_USAGE_PREF 0x21U
+#define QMUX_NAS_CHANGE_POWER_CYCLE 0x00U
+#define QMUX_NAS_USAGE_VOICE_CENTRIC 1U
+#define QMUX_NAS_USAGE_DATA_CENTRIC  2U
+#define QMUX_NAS_DC_MAX_RETRIES 2U
+#define QMUX_NAS_DC_MAX_REAPPLY 3U
 #define QMUX_NAS_MSG_SYS_INFO   0x004DU
 #define QMUX_NAS_MSG_SYS_IND    0x004EU
 #define QMUX_NAS_MSG_GET_IMSP   0x0073U
@@ -1058,6 +1068,9 @@ qmux_radio_fmt_deci(char *dst, size_t cap, int32_t deci)
 static volatile uint32_t g_wds_00c7_log_cnt;
 static volatile uint32_t g_nas_lte_log_cnt;
 static volatile uint32_t g_nas_lte_prev[HAKIOS_BB_NAS_POOL_SUBS] = { 0xFFFFFFFFU, 0xFFFFFFFFU };
+static volatile uint32_t g_nas_34_log_cnt;
+static volatile uint32_t g_nas_34_prev[HAKIOS_BB_NAS_POOL_SUBS] = { 0xFFFFFFFFU, 0xFFFFFFFFU };
+static volatile uint32_t g_wds_20_err_log_cnt;
 #endif
 
 void
@@ -1090,10 +1103,13 @@ hakios_bb_qmux_reset_radio_stats(void)
 		__atomic_store_n(&g_bb_radio_obs.endc_drop_streak[s], 0U, __ATOMIC_RELEASE);
 #ifdef KERNEL
 		__atomic_store_n(&g_nas_lte_prev[s], 0xFFFFFFFFU, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_nas_34_prev[s], 0xFFFFFFFFU, __ATOMIC_RELEASE);
 #endif
 	}
 #ifdef KERNEL
 	__atomic_store_n(&g_nas_lte_log_cnt, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nas_34_log_cnt, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_wds_20_err_log_cnt, 0U, __ATOMIC_RELEASE);
 #endif
 	__atomic_store_n(&g_bb_radio_obs.rat_jitter_suppressed, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.drop_host, 0U, __ATOMIC_RELEASE);
@@ -1126,6 +1142,14 @@ enum qmux_nas_bind_state {
 	QMUX_NAS_BOUND   = 2,
 };
 
+enum qmux_nas_dc_state {
+	QMUX_NAS_DC_IDLE        = 0,
+	QMUX_NAS_DC_INFLIGHT    = 1,
+	QMUX_NAS_DC_APPLIED     = 2,
+	QMUX_NAS_DC_WAIT_ONLINE = 3,
+	QMUX_NAS_DC_GIVEUP      = 4,
+};
+
 struct qmux_nas_client_track {
 	uint8_t sub;    /* 0=Primary (default for unbound clients), 1=Secondary */
 	uint8_t bound;  /* 1 after host sent NAS 0x0045 BindSubscription */
@@ -1137,6 +1161,10 @@ struct qmux_nas_pool_port {
 	uint8_t  release_pending;  /* 1 when refcount drops to 0 and MPSS needs DEL_CLIENT */
 	uint8_t  last_sys_mode;    /* cached registered RAT: 0x08=LTE, 0x0C=NR5G, 0=none */
 	uint8_t  native_00e4_seen; /* 1 once MPSS sent native NAS 0x00E4 IND since last 0x00A1 Start */
+	uint8_t  dc_state;         /* enum qmux_nas_dc_state (Wave-105 RAM-only DATA_CENTRIC) */
+	uint8_t  dc_retries;       /* bounded retries per epoch/hot-swap cycle */
+	uint8_t  dc_reapply_cnt;   /* bounded re-applies if NAS 0x0034 TLV 0x1F reverts to VOICE_CENTRIC */
+	uint8_t  dc_rearm_pending; /* 1 after UIM physical removal; re-arms once USIM READY returns */
 	uint32_t ind_reg_mask[4];  /* 128-bit OR-union of enabled standard 1B TLV flags (<0x80) in NAS 0x0003 */
 };
 
@@ -1946,6 +1974,10 @@ qmux_nas_reap_unused_pools(struct hakios_bb_qmux *q, struct qmux_wds_state *st)
 			st->nas_pool[sub].release_pending = 1U;
 			st->nas_pool[sub].last_sys_mode = 0U;
 			st->nas_pool[sub].native_00e4_seen = 0U;
+			st->nas_pool[sub].dc_state = QMUX_NAS_DC_IDLE;
+			st->nas_pool[sub].dc_retries = 0U;
+			st->nas_pool[sub].dc_reapply_cnt = 0U;
+			st->nas_pool[sub].dc_rearm_pending = 0U;
 			memset(st->nas_pool[sub].ind_reg_mask, 0, sizeof(st->nas_pool[sub].ind_reg_mask));
 			for (uint32_t t = 0U; t < QMUX_NAS_TXN_MAP_CAP; t++) {
 				if (st->nas_txn[t].used != 0U && st->nas_txn[t].sub == sub) {
@@ -2039,6 +2071,34 @@ qmux_clear_absent_sim_identities(struct hakios_bb_qmux *q, uint32_t num_slots, u
 }
 
 static void
+qmux_nas_dc_on_uim(struct hakios_bb_qmux *q, uint8_t prev_pres, uint32_t new_pres,
+    uint32_t new_ready, bool has_ready)
+{
+	if (q == NULL) {
+		return;
+	}
+	struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	if (st == NULL) {
+		return;
+	}
+	for (uint8_t sub = 0U; sub < HAKIOS_BB_NAS_POOL_SUBS; sub++) {
+		uint32_t bit = (1U << sub);
+		if (((uint32_t)prev_pres & bit) != 0U && (new_pres & bit) == 0U) {
+			/* Physical SIM removed: arm DATA_CENTRIC re-apply once USIM READY returns */
+			st->nas_pool[sub].dc_rearm_pending = 1U;
+		}
+		if (has_ready && st->nas_pool[sub].dc_rearm_pending != 0U && (new_ready & bit) != 0U) {
+			st->nas_pool[sub].dc_rearm_pending = 0U;
+			st->nas_pool[sub].dc_retries = 0U;
+			st->nas_pool[sub].dc_reapply_cnt = 0U;
+			if (st->nas_pool[sub].dc_state != QMUX_NAS_DC_INFLIGHT) {
+				st->nas_pool[sub].dc_state = QMUX_NAS_DC_IDLE;
+			}
+		}
+	}
+}
+
+static void
 qmux_radio_observe_uim(struct hakios_bb_qmux *q, uint8_t flags, uint16_t msg_id,
     const uint8_t *tlvs, uint32_t tlv_len)
 {
@@ -2093,7 +2153,9 @@ qmux_radio_observe_uim(struct hakios_bb_qmux *q, uint8_t flags, uint16_t msg_id,
 		__atomic_store_n(&g_bb_radio_obs.uim_ready_mask, cur_ready & pres_mask, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&g_bb_radio_obs.uim_obs_cnt, 1U, __ATOMIC_RELAXED);
 		if (q != NULL) {
+			uint8_t prev_pres = q->uim_pres_mask;
 			q->uim_pres_mask = (uint8_t)(pres_mask & 0x03U);
+			qmux_nas_dc_on_uim(q, prev_pres, pres_mask, cur_ready & pres_mask, false);
 		}
 		qmux_clear_absent_sim_identities(q, (uint32_t)nslots, pres_mask);
 		return;
@@ -2136,14 +2198,16 @@ qmux_radio_observe_uim(struct hakios_bb_qmux *q, uint8_t flags, uint16_t msg_id,
 		__atomic_store_n(&g_bb_radio_obs.uim_ready_mask, ready_mask, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&g_bb_radio_obs.uim_obs_cnt, 1U, __ATOMIC_RELAXED);
 		if (q != NULL) {
+			uint8_t prev_pres = q->uim_pres_mask;
 			q->uim_pres_mask = (uint8_t)(pres_mask & 0x03U);
+			qmux_nas_dc_on_uim(q, prev_pres, pres_mask, ready_mask, true);
 		}
 		qmux_clear_absent_sim_identities(q, slots, pres_mask);
 	}
 }
 
 static void
-qmux_radio_observe_uim_ef_ready(uint8_t sim_slot, bool is_imsi)
+qmux_radio_observe_uim_ef_ready(struct hakios_bb_qmux *q, uint8_t sim_slot, bool is_imsi)
 {
 	if (sim_slot >= HAKIOS_BB_SIM_SLOTS) {
 		return;
@@ -2156,7 +2220,12 @@ qmux_radio_observe_uim_ef_ready(uint8_t sim_slot, bool is_imsi)
 	}
 	__atomic_fetch_or(&g_bb_radio_obs.uim_pres_mask, bit, __ATOMIC_RELEASE);
 	if (is_imsi) {
-		__atomic_fetch_or(&g_bb_radio_obs.uim_ready_mask, bit, __ATOMIC_RELEASE);
+		uint32_t rdy = __atomic_fetch_or(&g_bb_radio_obs.uim_ready_mask, bit, __ATOMIC_RELEASE) | bit;
+		if (q != NULL) {
+			uint8_t prev_pres = q->uim_pres_mask;
+			q->uim_pres_mask |= (uint8_t)bit;
+			qmux_nas_dc_on_uim(q, prev_pres, (uint32_t)q->uim_pres_mask, rdy, true);
+		}
 	}
 	__atomic_fetch_add(&g_bb_radio_obs.uim_obs_cnt, 1U, __ATOMIC_RELAXED);
 }
@@ -2842,6 +2911,45 @@ qmux_radio_observe_nas(uint8_t sub, uint8_t flags, uint16_t msg_id,
 			qmux_radio_recompute_bars(sub, true);
 			__atomic_fetch_add(&g_bb_radio_obs.sig_obs_cnt[sub], 1U, __ATOMIC_RELAXED);
 		}
+	} else if (msg_id == QMUX_NAS_MSG_GET_SYS_SEL) {
+#ifdef KERNEL
+		if (sub < HAKIOS_BB_NAS_POOL_SUBS) {
+			if (flags == HAKIOS_BB_QMI_FLAG_RESP) {
+				uint16_t rvl = 0U;
+				const uint8_t *rv = qmi_tlv_find(tlvs, tlv_len, 0x02U, &rvl);
+				if (rv != NULL && (rvl < 4U || bb_rd16(rv) != 0U)) {
+					return;
+				}
+			}
+			int t18 = -1, t1f = -1, t20 = -1, t2e = -1;
+			uint16_t vl = 0U;
+			const uint8_t *v;
+			if ((v = qmi_tlv_find(tlvs, tlv_len, 0x18U, &vl)) != NULL && vl >= 4U) {
+				t18 = (int)bb_rd32(v);
+			}
+			if ((v = qmi_tlv_find(tlvs, tlv_len, QMUX_NAS_TLV_GET_USAGE, &vl)) != NULL && vl >= 4U) {
+				t1f = (int)bb_rd32(v);
+			}
+			if ((v = qmi_tlv_find(tlvs, tlv_len, 0x20U, &vl)) != NULL && vl >= 4U) {
+				t20 = (int)bb_rd32(v);
+			}
+			if ((v = qmi_tlv_find(tlvs, tlv_len, 0x2EU, &vl)) != NULL && vl >= 4U) {
+				t2e = (int)bb_rd32(v);
+			}
+			if (t18 >= 0 || t1f >= 0 || t20 >= 0 || t2e >= 0) {
+				uint32_t sig = ((uint32_t)(t18 & 0xFF) << 24) |
+				    ((uint32_t)(t1f & 0xFF) << 16) |
+				    ((uint32_t)(t20 & 0xFF) << 8) |
+				    (uint32_t)(t2e & 0xFF);
+				uint32_t prev = __atomic_exchange_n(&g_nas_34_prev[sub], sig, __ATOMIC_ACQ_REL);
+				if (prev != sig &&
+				    __atomic_fetch_add(&g_nas_34_log_cnt, 1U, __ATOMIC_RELAXED) < 16U) {
+					printf("HakiosBaseband: nas_0034 sub=%u usage=%d dom=%d vdom=%d nrdis=%d\n",
+					    (unsigned)sub, t1f, t18, t20, t2e);
+				}
+			}
+		}
+#endif
 	}
 }
 
@@ -3295,6 +3403,7 @@ hakios_bb_qmux_init(struct hakios_bb_qmux *q)
 	q->ipa_iface_id = HAKIOS_BB_IPA_IFACE_DEFAULT;
 	q->wds_translate_00c7 = 1U;
 	q->nas_callstate_pt = 1U;
+	q->nas_data_centric_en = 1U;
 	q->active_subs_mask = 0U;
 	(void)qmux_wds_state_of(q, true, true);
 }
@@ -3316,6 +3425,159 @@ hakios_bb_qmux_set_nas_callstate_pt(struct hakios_bb_qmux *q, bool enable)
 		return;
 	}
 	q->nas_callstate_pt = enable ? 1U : 0U;
+}
+
+void
+hakios_bb_qmux_set_nas_data_centric(struct hakios_bb_qmux *q, bool enable)
+{
+	if (q == NULL) {
+		return;
+	}
+	q->nas_data_centric_en = enable ? 1U : 0U;
+}
+
+uint32_t
+hakios_bb_qmux_build_nas_dc_sdu(uint16_t txn, uint8_t *out, uint32_t room)
+{
+	/*
+	 * Wave-105 (3GPP TS 24.301 / QMI NAS 0x0033 SetSystemSelectionPreference):
+	 *   TLV 0x17 (change_duration, 1B) = 0x00 (POWER_CYCLE: strictly RAM-only, zero EFS/LUN 5 writes)
+	 *   TLV 0x21 (usage_preference, 4B LE) = 0x00000002 (DATA_CENTRIC)
+	 * Prevents SM8750 cmsds.c from downgrading LTE to LIMITED_REGIONAL (srv=3) / rejecting IMS PDN
+	 * (CM 1110 emm-invalid-state) when Modem IMS is quiesced (ims_en=0) and network reports CS cause #18.
+	 * Total: 7B SDU header + 4B TLV 0x17 + 7B TLV 0x21 = 18B.
+	 */
+	uint8_t dur = QMUX_NAS_CHANGE_POWER_CYCLE;
+	uint8_t usage[4];
+
+	if (out == NULL || room < 18U) {
+		return 0U;
+	}
+	bb_wr32(usage, QMUX_NAS_USAGE_DATA_CENTRIC);
+	out[0] = HAKIOS_BB_QMI_FLAG_REQ;
+	bb_wr16(out + 1U, txn);
+	bb_wr16(out + 3U, QMUX_NAS_MSG_SET_SYS_SEL);
+	bb_wr16(out + 5U, 11U);
+	uint32_t w = HAKIOS_BB_QMI_SDU_HDR_LEN;
+	uint32_t n1 = qmi_tlv_put(out + w, room - w, QMUX_NAS_TLV_CHANGE_DUR, &dur, 1U);
+	if (n1 != 4U) {
+		return 0U;
+	}
+	w += n1;
+	uint32_t n2 = qmi_tlv_put(out + w, room - w, QMUX_NAS_TLV_USAGE_PREF, usage, 4U);
+	if (n2 != 7U) {
+		return 0U;
+	}
+	w += n2;
+	return w;
+}
+
+static bool
+qmux_nas_sub_dc_due(const struct hakios_bb_qmux *q, const struct qmux_nas_pool_port *pool)
+{
+	if (pool->bound_state != QMUX_NAS_BOUND) {
+		return false;
+	}
+	/* Wave-105b: wait for DMS ONLINE (0) so pre-ONLINE load_online_pref never overwrites DATA_CENTRIC */
+	if (q->dms_op_mode_valid == 0U || q->last_dms_op_mode != 0U) {
+		return false;
+	}
+	if (pool->dc_state == QMUX_NAS_DC_IDLE || pool->dc_state == QMUX_NAS_DC_WAIT_ONLINE) {
+		return true;
+	}
+	return false;
+}
+
+bool
+hakios_bb_qmux_has_pending_nas_dc(const struct hakios_bb_qmux *q)
+{
+	if (q == NULL || q->nas_data_centric_en == 0U || q->active_call_depth != 0U) {
+		return false;
+	}
+	if (qmux_server_find(q, HAKIOS_BB_SVC_NAS) == NULL) {
+		return false;
+	}
+	const struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	if (st == NULL) {
+		return false;
+	}
+	for (uint8_t sub = 0U; sub < HAKIOS_BB_NAS_POOL_SUBS; sub++) {
+		if (qmux_nas_sub_dc_due(q, &st->nas_pool[sub])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+hakios_bb_qmux_poll_nas_dc_req(struct hakios_bb_qmux *q,
+    uint8_t *sub_out, uint32_t *local_port_out, uint32_t *node_out, uint32_t *port_out,
+    uint16_t *mux_txn_out, uint8_t *sdu_out, uint32_t sdu_room, uint32_t *sdu_len_out)
+{
+	if (q == NULL || q->nas_data_centric_en == 0U || q->active_call_depth != 0U ||
+	    sub_out == NULL || local_port_out == NULL || node_out == NULL || port_out == NULL ||
+	    mux_txn_out == NULL || sdu_out == NULL || sdu_len_out == NULL || sdu_room < 18U) {
+		return false;
+	}
+	const struct hakios_bb_qmi_server *srv = qmux_server_find(q, HAKIOS_BB_SVC_NAS);
+	struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	if (srv == NULL || st == NULL) {
+		return false;
+	}
+	for (uint8_t sub = 0U; sub < HAKIOS_BB_NAS_POOL_SUBS; sub++) {
+		struct qmux_nas_pool_port *pool = &st->nas_pool[sub];
+		if (!qmux_nas_sub_dc_due(q, pool)) {
+			continue;
+		}
+		struct qmux_nas_txn_entry *ent = NULL;
+		uint16_t mux_txn = qmux_nas_txn_alloc(st, sub, 0xFFU, 0xFFU, 0U, 0U,
+		    QMUX_NAS_MSG_SET_SYS_SEL, 0U, &ent);
+		if (ent == NULL) {
+			return false;
+		}
+		uint32_t len = hakios_bb_qmux_build_nas_dc_sdu(mux_txn, sdu_out, sdu_room);
+		if (len != 18U) {
+			memset(ent, 0, sizeof(*ent));
+			return false;
+		}
+		ent->is_internal = 1U;
+		pool->dc_state = QMUX_NAS_DC_INFLIGHT;
+		pool->used_on_modem = 1U;
+		q->nas_dc_tx++;
+		*sub_out = sub;
+		*local_port_out = HAKIOS_BB_NAS_POOL_PORT(sub);
+		*node_out = srv->node;
+		*port_out = srv->port;
+		*mux_txn_out = mux_txn;
+		*sdu_len_out = len;
+		return true;
+	}
+	return false;
+}
+
+void
+hakios_bb_qmux_retry_nas_dc(struct hakios_bb_qmux *q, uint8_t sub, uint16_t mux_txn)
+{
+	if (q == NULL || sub >= HAKIOS_BB_NAS_POOL_SUBS) {
+		return;
+	}
+	struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	if (st != NULL) {
+		for (uint32_t i = 0U; i < QMUX_NAS_TXN_MAP_CAP; i++) {
+			struct qmux_nas_txn_entry *e = &st->nas_txn[i];
+			if (e->used != 0U && e->is_internal != 0U && e->sub == sub &&
+			    e->mux_txn == mux_txn && e->msg_id == QMUX_NAS_MSG_SET_SYS_SEL) {
+				memset(e, 0, sizeof(*e));
+				break;
+			}
+		}
+		if (st->nas_pool[sub].dc_state == QMUX_NAS_DC_INFLIGHT) {
+			st->nas_pool[sub].dc_state = QMUX_NAS_DC_IDLE;
+			if (q->nas_dc_tx > 0U) {
+				q->nas_dc_tx--;
+			}
+		}
+	}
 }
 
 void
@@ -4455,6 +4717,20 @@ qmux_clean_outbound_sdu(struct hakios_bb_qmux *q, uint8_t service,
 		if (t == 0x13U) {
 			saw_wms_ims = true;
 		}
+		if (service == HAKIOS_BB_SVC_NAS && msg_id == QMUX_NAS_MSG_SET_SYS_SEL &&
+		    q->nas_data_centric_en != 0U &&
+		    t == QMUX_NAS_TLV_USAGE_PREF && l == 4U &&
+		    bb_rd32(v) == QMUX_NAS_USAGE_VOICE_CENTRIC) {
+			uint8_t dc_val[4];
+			bb_wr32(dc_val, QMUX_NAS_USAGE_DATA_CENTRIC);
+			uint32_t added = qmi_tlv_put(out + w, out_room - w, t, dc_val, 4U);
+			if (added == 0U) {
+				return 0U;
+			}
+			w += added;
+			q->nas_dc_host_rewritten++;
+			continue;
+		}
 		if (check_ep && t == ep_tlv && l == 8U) {
 			saw_ep = true;
 			uint32_t cur_type = bb_rd32(v);
@@ -4606,7 +4882,7 @@ uim_capture_read_resp(struct hakios_bb_qmux *q, uint8_t cid, const uint8_t *sdu,
 			    (memcmp(q->iccid_bcd[sim_slot], bcd, sizeof(bcd)) != 0);
 			memcpy(q->iccid_bcd[sim_slot], bcd, sizeof(bcd));
 			q->iccid_valid_mask |= bit;
-			qmux_radio_observe_uim_ef_ready(sim_slot, false);
+			qmux_radio_observe_uim_ef_ready(q, sim_slot, false);
 		}
 		qmux_secure_zero(bcd, sizeof(bcd));
 		return changed;
@@ -4619,7 +4895,7 @@ uim_capture_read_resp(struct hakios_bb_qmux *q, uint8_t cid, const uint8_t *sdu,
 			    (memcmp(q->imsi_bcd[sim_slot], bcd, sizeof(bcd)) != 0);
 			memcpy(q->imsi_bcd[sim_slot], bcd, sizeof(bcd));
 			q->imsi_valid_mask |= bit;
-			qmux_radio_observe_uim_ef_ready(sim_slot, true);
+			qmux_radio_observe_uim_ef_ready(q, sim_slot, true);
 		}
 		qmux_secure_zero(bcd, sizeof(bcd));
 		return changed;
@@ -5264,6 +5540,31 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 		if (tlvs_ok) {
 			qmux_nas_cache_sys_mode(pool, sdu_flags, sdu_msg, sdu_tlvs, sdu_tlen);
 			qmux_radio_observe_nas(nas_sub, sdu_flags, sdu_msg, sdu_tlvs, sdu_tlen);
+			/*
+			 * Wave-105b: If MPSS NAS 0x0034 RESP/IND reports TLV 0x1F (Usage Preference)
+			 * reverted to VOICE_CENTRIC (1) after DATA_CENTRIC was applied (e.g. PolicyMan /
+			 * MCFG reload), boundedly re-arm DATA_CENTRIC (<= QMUX_NAS_DC_MAX_REAPPLY).
+			 */
+			if (sdu_msg == QMUX_NAS_MSG_GET_SYS_SEL && q->nas_data_centric_en != 0U &&
+			    pool->dc_state == QMUX_NAS_DC_APPLIED &&
+			    pool->dc_reapply_cnt < QMUX_NAS_DC_MAX_REAPPLY) {
+				bool ok34 = (sdu_flags == HAKIOS_BB_QMI_FLAG_IND);
+				if (sdu_flags == HAKIOS_BB_QMI_FLAG_RESP) {
+					uint16_t rvl34 = 0U;
+					const uint8_t *rv34 = qmi_tlv_find(sdu_tlvs, sdu_tlen, 0x02U, &rvl34);
+					ok34 = (rv34 != NULL && rvl34 >= 4U && bb_rd16(rv34) == 0U);
+				}
+				if (ok34) {
+					uint16_t uvl = 0U;
+					const uint8_t *uv = qmi_tlv_find(sdu_tlvs, sdu_tlen,
+					    QMUX_NAS_TLV_GET_USAGE, &uvl);
+					if (uv != NULL && uvl >= 4U &&
+					    bb_rd32(uv) == QMUX_NAS_USAGE_VOICE_CENTRIC) {
+						pool->dc_reapply_cnt++;
+						pool->dc_state = QMUX_NAS_DC_IDLE;
+					}
+				}
+			}
 		}
 
 		if (sdu_flags == HAKIOS_BB_QMI_FLAG_RESP) {
@@ -5273,7 +5574,7 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 				return r;
 			}
 			if (ent.is_internal != 0U) {
-				/* Bridge-originated boot-idle NAS 0x004B RESP: log 0-PII result & consume cleanly. */
+				/* Bridge-originated internal NAS RESP (0x004B ActiveSubs or 0x0033 DATA_CENTRIC) */
 				uint16_t raw_err = 0U;
 				if (tlvs_ok) {
 					uint16_t rvl = 0U;
@@ -5284,17 +5585,36 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 						raw_err = (res == 0U) ? 0U : ((err != 0U) ? err : res);
 					}
 				}
-				if (raw_err == 0U) {
-					q->nas_004b_rsp_ok++;
-				} else {
-					q->nas_004b_rsp_err++;
-				}
 				r.action = HAKIOS_BB_ACT_DROP;
 				r.service = HAKIOS_BB_SVC_NAS;
-				r.evt_ms_kind = HAKIOS_BB_MS_NAS_004B_RSP;
 				r.evt_msg_id = sdu_msg;
 				r.evt_qmi_err = raw_err;
-				r.evt_ms_a = q->active_subs_mask;
+				if (ent.msg_id == QMUX_NAS_MSG_SET_SYS_SEL) {
+					if (raw_err == 0U || raw_err == 0x001AU) {
+						q->nas_dc_rsp_ok++;
+						pool->dc_state = QMUX_NAS_DC_APPLIED;
+					} else {
+						q->nas_dc_rsp_err++;
+						if (pool->dc_retries < QMUX_NAS_DC_MAX_RETRIES &&
+						    (q->dms_op_mode_valid == 0U || q->last_dms_op_mode != 0U)) {
+							pool->dc_retries++;
+							pool->dc_state = QMUX_NAS_DC_WAIT_ONLINE;
+						} else {
+							pool->dc_state = QMUX_NAS_DC_GIVEUP;
+						}
+					}
+					r.evt_ms_kind = HAKIOS_BB_MS_NAS_DC_RSP;
+					r.evt_ms_a = nas_sub;
+					r.evt_ms_b = pool->dc_state;
+				} else {
+					if (raw_err == 0U) {
+						q->nas_004b_rsp_ok++;
+					} else {
+						q->nas_004b_rsp_err++;
+					}
+					r.evt_ms_kind = HAKIOS_BB_MS_NAS_004B_RSP;
+					r.evt_ms_a = q->active_subs_mask;
+				}
 				return r;
 			}
 			if (ent.slot >= HAKIOS_BB_NAS_POOL_SLOT_BASE) {
@@ -5611,6 +5931,24 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 						q->wds_0020_ok++;
 					} else {
 						q->wds_0020_err++;
+#ifdef KERNEL
+						if (__atomic_fetch_add(&g_wds_20_err_log_cnt, 1U, __ATOMIC_RELAXED) < 12U) {
+							int cer = -1, vt = -1, vr = -1;
+							uint16_t evl = 0U;
+							const uint8_t *ev = qmi_tlv_find(sdu_tlvs, sdu_tlen, 0x10U, &evl);
+							if (ev != NULL && evl >= 2U) {
+								cer = (int)bb_rd16(ev);
+							}
+							ev = qmi_tlv_find(sdu_tlvs, sdu_tlen, 0x11U, &evl);
+							if (ev != NULL && evl >= 4U) {
+								vt = (int)bb_rd16(ev);
+								vr = (int)bb_rd16(ev + 2U);
+							}
+							printf("HakiosBaseband: wds_20_fail mux=%u ip=%u err=0x%x cer=%d v=%d/%d\n",
+							    (unsigned)wds_mux_snap, (unsigned)wds_ip_snap,
+							    (unsigned)((err != 0U) ? err : res), cer, vt, vr);
+						}
+#endif
 					}
 					r.evt_ms_kind = HAKIOS_BB_MS_WDS_START_NET;
 					r.evt_msg_id = sdu_msg;

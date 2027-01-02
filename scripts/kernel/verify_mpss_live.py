@@ -2326,9 +2326,12 @@ def verify_mpss_serial_log(
     sub0_latest = [s for s in parsed["sub0_done"] if s["boot"] == last_boot_id]
     sub1_latest = [s for s in parsed["sub1_done"] if s["boot"] == last_boot_id]
     giveup_latest = [g for g in parsed["ims_give_ups"] if g["boot"] == last_boot_id]
-    sub0_ok = bool(sub0_latest) and all(s["en_after"] == 0 or s["reason"] == "already_disabled" for s in sub0_latest)
+    sub0_ok = bool(sub0_latest) and all(
+        s["en_after"] == 0 or s["reason"] in ("already_disabled", "disabled_by_cfg")
+        for s in sub0_latest
+    )
     sub1_ok = bool(sub1_latest) and all(
-        s["en_after"] == 0 or s["skipped"] == 1 or s["reason"] in ("already_disabled", "sub_unavail")
+        s["en_after"] == 0 or s["skipped"] == 1 or s["reason"] in ("already_disabled", "sub_unavail", "disabled_by_cfg")
         for s in sub1_latest
     )
     add("serial_sub0_ims_quiesced", sub0_ok and not any(g["sub"] == "sub0" for g in giveup_latest),
@@ -2550,6 +2553,31 @@ def run_offline_serial_suite() -> dict[str, Any]:
 
     base_clean = _make_serial_fixture("clean-boot")
     base_ssr = _make_serial_fixture("ssr-recovered")
+    # Positive check: Wave-105c bb_ims_quiesce=0 (disabled_by_cfg) clean boot passes
+    cfg_off_log = (
+        base_clean
+        .replace(
+            "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 2->0 retries=0)",
+            "mpss-ims:  done (disabled_by_cfg: ims_en -1->-1 volte -1->-1 reg -1->-1 retries=0)",
+        )
+        .replace(
+            "mpss-ims[sub1]: done (quiesced: ims_en 1->0 volte 1->1 skipped=0 retries=0)",
+            "mpss-ims[sub1]: done (disabled_by_cfg: ims_en -1->-1 volte -1->-1 skipped=1 retries=0)",
+        )
+    )
+    cfg_off_res = verify_mpss_serial_log(cfg_off_log, serial_profile="clean-boot")
+    serial_results["ims_quiesce_disabled_by_cfg"] = {
+        "verdict": cfg_off_res["verdict"],
+        "ready_boots": cfg_off_res["summary"]["ready_boots"],
+        "ssr_events": cfg_off_res["summary"]["ssr_events"],
+        "checks_passed": cfg_off_res["checks_passed"],
+        "checks_failed": cfg_off_res["checks_failed"],
+    }
+    total_passed += cfg_off_res["checks_passed"]
+    total_failed += cfg_off_res["checks_failed"]
+    if cfg_off_res["verdict"] != "PASS":
+        all_ok = False
+
     neg_cases: list[tuple[str, str, str]] = [
         (
             "tamper_serial_abort_line",
