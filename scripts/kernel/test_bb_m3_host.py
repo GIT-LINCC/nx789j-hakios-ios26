@@ -111,6 +111,37 @@ extern void hakios_bb_test_recent_qmi_push(struct bb_recent_qmi_ring *ring, uint
 extern uint32_t hakios_bb_test_recent_qmi_snapshot(const struct bb_recent_qmi_ring *ring,
     struct bb_recent_qmi_entry *out, uint32_t cap);
 
+struct bb_uim_coal_slot {
+	uint8_t  used;
+	uint8_t  channel;
+	uint8_t  cid;
+	uint8_t  kind;
+	uint8_t  last_pres;
+	uint8_t  held_pres;
+	uint32_t held_len;
+	uint64_t held_deadline;
+	uint8_t *held_data;
+};
+struct bb_uim_coalescer {
+	struct bb_uim_coal_slot slots[4];
+	uint32_t                held_cnt;
+	uint32_t                coalesced_cnt;
+	uint32_t                flushed_cnt;
+};
+extern void hakios_bb_test_uim_coal_init(struct bb_uim_coalescer *c);
+extern bool hakios_bb_test_uim_parse_sdu_pres(const uint8_t *sdu, uint32_t len,
+    uint8_t *kind_out, bool *is_ind_out, uint8_t *pres_out, uint8_t *abs_out);
+extern void hakios_bb_test_uim_coal_observe_resp(struct bb_uim_coalescer *c, uint8_t channel, uint8_t cid,
+    uint8_t kind, uint8_t pres, uint8_t **drop_data_out, uint32_t *drop_len_out);
+extern int hakios_bb_test_uim_coal_on_ind(struct bb_uim_coalescer *c, uint8_t channel, uint8_t cid,
+    uint8_t kind, uint8_t pres, uint8_t *frame_data, uint32_t frame_len,
+    uint64_t new_deadline, uint8_t **drop_data_out, uint32_t *drop_len_out,
+    bool *arm_timer_out, uint64_t *arm_deadline_out);
+extern bool hakios_bb_test_uim_coal_pop_expired(struct bb_uim_coalescer *c, uint64_t now,
+    uint8_t *ch_out, uint8_t **data_out, uint32_t *len_out, uint64_t *next_deadline_out);
+extern uint32_t hakios_bb_test_uim_coal_reset_drain(struct bb_uim_coalescer *c,
+    uint8_t **out_data, uint32_t *out_len, uint32_t cap);
+
 static uint16_t
 rd16(const uint8_t *p)
 {
@@ -534,13 +565,13 @@ test_apple_private_and_protected(void)
 	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
 	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 2);
 	assert(resp_qmi_err(h0, r.host_len[0], false) == 0);
-	/* Verify IND h1 has 0x01=0, 0x4f=2, 0x50=2, 0x56=1, 0x57=1, 0x42(10B), 0x43(8B) */
+	/* Verify IND h1 has 0x01=0, 0x4f=2, 0x50=3 (Mav13 card_prov), 0x56=1, 0x57=1, 0x42(10B), 0x43(8B) */
 	assert(h1[6] == HAKIOS_BB_QMI_FLAG_IND && rd16(h1 + 9) == 0xB00C);
 	const uint8_t *ind_tlvs = h1 + 13;
 	uint16_t ind_tlen = rd16(h1 + 11);
 	v = find_tlv(ind_tlvs, ind_tlen, 0x01, &vl); assert(v && vl == 1 && v[0] == 0);
 	v = find_tlv(ind_tlvs, ind_tlen, 0x4F, &vl); assert(v && vl == 1 && v[0] == 2);
-	v = find_tlv(ind_tlvs, ind_tlen, 0x50, &vl); assert(v && vl == 1 && v[0] == 2);
+	v = find_tlv(ind_tlvs, ind_tlen, 0x50, &vl); assert(v && vl == 1 && v[0] == 3);
 	v = find_tlv(ind_tlvs, ind_tlen, 0x56, &vl); assert(v && vl == 1 && v[0] == 1);
 	v = find_tlv(ind_tlvs, ind_tlen, 0x57, &vl); assert(v && vl == 1 && v[0] == 1);
 	v = find_tlv(ind_tlvs, ind_tlen, 0x42, &vl); assert(v && vl == 10 && memcmp(v, fake_iccid, 10) == 0);
@@ -1734,7 +1765,7 @@ test_dual_sim_bsp_vinyl_and_qmi_stats(void)
 	it = h1 + 13U;
 	il = rd16(h1 + 11U);
 	assert(il <= 128U);
-	v = find_tlv(it, il, 0x51U, &vl); assert(v && vl == 1U && v[0] == 2U);
+	v = find_tlv(it, il, 0x51U, &vl); assert(v && vl == 1U && v[0] == 3U);
 	v = find_tlv(it, il, 0x42U, &vl); assert(v && vl == 10U && memcmp(v, q.iccid_bcd[0], 10U) == 0);
 	v = find_tlv(it, il, 0x43U, &vl); assert(v && vl == 8U && memcmp(v, q.imsi_bcd[0], 8U) == 0);
 	v = find_tlv(it, il, 0x46U, &vl); assert(v && vl == 10U && memcmp(v, q.iccid_bcd[1], 10U) == 0);
@@ -3871,6 +3902,368 @@ test_wave27_wms_precamp_defer_and_sub1_probes(void)
 	printf("  [PASS] Suite Z: Wave 27 WMS pre-camp 0x0038 defer (L4137), 0x003C/0x0043 0x0034 probes (L4139/L4141) & fail-closed diag\n");
 }
 
+static void
+test_wave104c_bsp_prov_pbm_fanout_and_uim_coalesce(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_reset_radio_stats();
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_UIM, 1U, 0U, 20U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_PBM, 1U, 0U, 21U));
+
+	uint8_t req[256], h0[512], h1[512], m[256], sdu[256], tlvs[128];
+	uint16_t vl = 0U;
+	const uint8_t *v = NULL;
+
+	/* 1. Bug #2: BSP 0xB00C TLV 0x4F=2, 0x50=3, 0x51=3 emitted immediately once UIM sees Slot 2 present */
+	uint8_t bsp_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_BSP);
+	uint8_t uim_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_UIM);
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_BSP, bsp_cid, 1U, 0xB00CU, NULL, 0U);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 2U);
+	v = find_tlv(h1 + 13U, rd16(h1 + 11U), 0x4FU, &vl); assert(v && vl == 1U && v[0] == 2U);
+	v = find_tlv(h1 + 13U, rd16(h1 + 11U), 0x50U, &vl); assert(v && vl == 1U && v[0] == 3U);
+	assert(find_tlv(h1 + 13U, rd16(h1 + 11U), 0x51U, &vl) == NULL);
+
+	/* UIM 0x0032 reports both slots present -> q.uim_pres_mask == 0x03 -> 0xB00C includes 0x51=3 even before Slot 2 EF read */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_UIM, uim_cid, 2U, 0x002FU, NULL, 0U);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t uim_port = r.local_port;
+	uint8_t u32_both[21] = {
+		0x00U, 0x00U, 0xFFU, 0xFFU, 0x01U, 0x00U, 0xFFU, 0xFFU, 2U,
+		1U, 0U, 0U, 0U, 0U, 0U, /* Slot 1 PRESENT */
+		1U, 0U, 0U, 0U, 0U, 0U, /* Slot 2 PRESENT */
+	};
+	uint32_t rw = put_tlv(tlvs, 0x10U, u32_both, sizeof(u32_both));
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0032U, tlvs, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, uim_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && q.uim_pres_mask == 0x03U);
+	uint32_t alen = hakios_bb_qmux_build_activation_ind(&q, h1, sizeof(h1));
+	assert(alen > 13U);
+	v = find_tlv(h1 + 13U, rd16(h1 + 11U), 0x4FU, &vl); assert(v && vl == 1U && v[0] == 2U);
+	v = find_tlv(h1 + 13U, rd16(h1 + 11U), 0x50U, &vl); assert(v && vl == 1U && v[0] == 3U);
+	v = find_tlv(h1 + 13U, rd16(h1 + 11U), 0x51U, &vl); assert(v && vl == 1U && v[0] == 3U);
+
+	/* Slot 2 becomes absent -> q.uim_pres_mask == 0x01 -> 0x51 omitted again */
+	u32_both[15] = 0U;
+	rw = put_tlv(tlvs, 0x10U, u32_both, sizeof(u32_both));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0032U, tlvs, (uint16_t)rw);
+	(void)hakios_bb_qmux_from_modem(&q, uim_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(q.uim_pres_mask == 0x01U);
+	alen = hakios_bb_qmux_build_activation_ind(&q, h1, sizeof(h1));
+	assert(alen > 13U && find_tlv(h1 + 13U, rd16(h1 + 11U), 0x51U, &vl) == NULL);
+
+	/* 2. Bug #3: QMI_PBM (svc=0x0C) ALL_PB_INIT_DONE_IND (0x000D) fan-out to all active PBM clients */
+	uint8_t pbm_c1 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_PBM);
+	uint8_t pbm_c2 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_PBM);
+	uint8_t pbm_c3 = alloc_cid(&q, 1U, HAKIOS_BB_SVC_PBM);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_PBM, pbm_c2, 10U, 0x0001U, NULL, 0U);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	uint32_t pbm_p2 = r.local_port;
+
+	/* 0x000D IND on pb.qmi.2 -> evt_pbm_fanout==1, targets == { (ch0, pbm_c1), (ch1, pbm_c3) } */
+	uint8_t pbm_payload[4] = { 0x01U, 0x00U, 0x01U, 0x00U };
+	rw = put_tlv(tlvs, 0x01U, pbm_payload, sizeof(pbm_payload));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x000DU, tlvs, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, pbm_p2, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.service == HAKIOS_BB_SVC_PBM && r.cid == pbm_c2);
+	assert(r.evt_pbm_fanout == 1U);
+	struct hakios_bb_nas_target ptgts[HAKIOS_BB_PBM_FANOUT_MAX];
+	uint32_t npbm = hakios_bb_qmux_pbm_ind_targets(&q, r.host_ch[0], r.cid, ptgts, HAKIOS_BB_PBM_FANOUT_MAX);
+	assert(npbm == 2U);
+	assert((ptgts[0].channel == 0U && ptgts[0].cid == pbm_c1) || (ptgts[1].channel == 0U && ptgts[1].cid == pbm_c1));
+	assert((ptgts[0].channel == 1U && ptgts[0].cid == pbm_c3) || (ptgts[1].channel == 1U && ptgts[1].cid == pbm_c3));
+	for (uint32_t i = 0U; i < npbm; i++) {
+		assert(!(ptgts[i].channel == 0U && ptgts[i].cid == pbm_c2));
+	}
+
+	/* 0x000B PB_READY_IND and 0x000D RESP MUST NOT trigger fan-out */
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x000BU, tlvs, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, pbm_p2, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_pbm_fanout == 0U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 10U, 0x000DU, tlvs, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, pbm_p2, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_pbm_fanout == 0U);
+
+	/* 3. Bug #1: Dual-SIM non-atomic UIM 0x0032 tray-pull & re-insert coalescer (ASan+LSan+UBSan) */
+	struct bb_uim_coalescer coal;
+	hakios_bb_test_uim_coal_init(&coal);
+	uint8_t *drop_p = NULL;
+	uint32_t drop_l = 0U;
+	bool arm = false;
+	uint64_t arm_dl = 0ULL;
+
+	/* Seed symmetric both-present from initial 0x002F RESP */
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	u32_both[9] = 1U;
+	u32_both[15] = 1U;
+	rw = put_tlv(tlvs, 0x02U, res_ok, 4U);
+	rw += put_tlv(tlvs + rw, 0x10U, u32_both, sizeof(u32_both));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 3U, 0x002FU, tlvs, (uint16_t)rw);
+	uint8_t uk = 9U, up = 9U, ua = 9U;
+	bool uind = true;
+	assert(hakios_bb_test_uim_parse_sdu_pres(sdu, sl, &uk, &uind, &up, &ua));
+	assert(uk == 0U && !uind && up == 0x03U && ua == 0x00U);
+	hakios_bb_test_uim_coal_observe_resp(&coal, 0U, uim_cid, uk, up, &drop_p, &drop_l);
+	assert(drop_p == NULL);
+
+	/* Tray pull Frame 1: Slot 1 ABSENT, Slot 2 PRESENT (pres=0x02) -> HELD with deadline 120 */
+	uint8_t *f1 = (uint8_t *)malloc(16U);
+	assert(f1 != NULL);
+	memset(f1, 0xA1, 16U);
+	int act = hakios_bb_test_uim_coal_on_ind(&coal, 0U, uim_cid, 0U, 0x02U, f1, 16U, 120ULL,
+	    &drop_p, &drop_l, &arm, &arm_dl);
+	assert(act == 1 && drop_p == NULL && arm && arm_dl == 120ULL && coal.held_cnt == 1U);
+
+	/* Repeated partial update (pres=0x02) while held -> replaces f1, keeps original deadline 120 */
+	uint8_t *f1b = (uint8_t *)malloc(20U);
+	assert(f1b != NULL);
+	memset(f1b, 0xA2, 20U);
+	act = hakios_bb_test_uim_coal_on_ind(&coal, 0U, uim_cid, 0U, 0x02U, f1b, 20U, 130ULL,
+	    &drop_p, &drop_l, &arm, &arm_dl);
+	assert(act == 1 && drop_p == f1 && drop_l == 16U && !arm);
+	free(drop_p);
+
+	/* Tray pull Frame 2 (<1 ms later): both ABSENT (pres=0x00) -> drops f1b, PASSES atomic f2! */
+	uint8_t *f2 = (uint8_t *)malloc(24U);
+	assert(f2 != NULL);
+	memset(f2, 0xA3, 24U);
+	act = hakios_bb_test_uim_coal_on_ind(&coal, 0U, uim_cid, 0U, 0x00U, f2, 24U, 121ULL,
+	    &drop_p, &drop_l, &arm, &arm_dl);
+	assert(act == 0 && drop_p == f1b && drop_l == 20U && !arm && coal.coalesced_cnt == 1U);
+	free(drop_p);
+	free(f2);
+
+	/* Tray re-insert non-atomic (0x00 -> 0x02 held -> 0x03 atomic) -> drops intermediate 0x02 */
+	uint8_t *r1 = (uint8_t *)malloc(16U);
+	uint8_t *r2 = (uint8_t *)malloc(16U);
+	assert(r1 != NULL && r2 != NULL);
+	act = hakios_bb_test_uim_coal_on_ind(&coal, 0U, uim_cid, 0U, 0x02U, r1, 16U, 500ULL,
+	    &drop_p, &drop_l, &arm, &arm_dl);
+	assert(act == 1 && arm && arm_dl == 500ULL);
+	act = hakios_bb_test_uim_coal_on_ind(&coal, 0U, uim_cid, 0U, 0x03U, r2, 16U, 510ULL,
+	    &drop_p, &drop_l, &arm, &arm_dl);
+	assert(act == 0 && drop_p == r1 && drop_l == 16U && coal.coalesced_cnt == 2U);
+	free(drop_p);
+	free(r2);
+
+	/* Genuine single-SIM removal (0x03 -> 0x01 held -> expires at t=700 -> flushed, next 0x01 passes immediately) */
+	uint8_t *s1 = (uint8_t *)malloc(32U);
+	assert(s1 != NULL);
+	memset(s1, 0x55, 32U);
+	act = hakios_bb_test_uim_coal_on_ind(&coal, 0U, uim_cid, 0U, 0x01U, s1, 32U, 700ULL,
+	    &drop_p, &drop_l, &arm, &arm_dl);
+	assert(act == 1 && arm && arm_dl == 700ULL);
+	uint8_t out_ch = 9U;
+	uint8_t *out_p = NULL;
+	uint32_t out_l = 0U;
+	uint64_t next_dl = 999ULL;
+	/* Before deadline (t=650): NOT popped, next_dl == 700 */
+	assert(!hakios_bb_test_uim_coal_pop_expired(&coal, 650ULL, &out_ch, &out_p, &out_l, &next_dl));
+	assert(out_p == NULL && next_dl == 700ULL);
+	/* At deadline (t=700): flushed unmodified, next_dl == 0 */
+	assert(hakios_bb_test_uim_coal_pop_expired(&coal, 700ULL, &out_ch, &out_p, &out_l, &next_dl));
+	assert(out_ch == 0U && out_p == s1 && out_l == 32U && next_dl == 0ULL && coal.flushed_cnt == 1U);
+	free(out_p);
+	/* Subsequent single-SIM update (0x01 -> 0x01): passes immediately with 0 delay */
+	uint8_t *s2 = (uint8_t *)malloc(16U);
+	assert(s2 != NULL);
+	act = hakios_bb_test_uim_coal_on_ind(&coal, 0U, uim_cid, 0U, 0x01U, s2, 16U, 820ULL,
+	    &drop_p, &drop_l, &arm, &arm_dl);
+	assert(act == 0 && drop_p == NULL && !arm);
+	free(s2);
+
+	/* SSR reset drains held frames cleanly with zero leaks */
+	hakios_bb_test_uim_coal_observe_resp(&coal, 0U, uim_cid, 0U, 0x03U, &drop_p, &drop_l);
+	uint8_t *ssr_f = (uint8_t *)malloc(18U);
+	assert(ssr_f != NULL);
+	act = hakios_bb_test_uim_coal_on_ind(&coal, 0U, uim_cid, 0U, 0x02U, ssr_f, 18U, 999ULL,
+	    &drop_p, &drop_l, &arm, &arm_dl);
+	assert(act == 1);
+	uint8_t *drained[4] = { NULL, NULL, NULL, NULL };
+	uint32_t dlens[4] = { 0U, 0U, 0U, 0U };
+	uint32_t nd = hakios_bb_test_uim_coal_reset_drain(&coal, drained, dlens, 4U);
+	assert(nd == 1U && drained[0] == ssr_f && dlens[0] == 18U);
+	free(drained[0]);
+
+	hakios_bb_qmux_reset_radio_stats();
+	printf("  [PASS] Suite AA: Wave-104c BSP 0xB00C TLV 0x50/0x51=3, PBM 0x000D fan-out & UIM dual-SIM coalescer\n");
+}
+
+static void
+test_wave104e_wds_00c7_idempotent_cache(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 1, 0, 201);
+
+	uint8_t c0 = alloc_cid(&q, 0, HAKIOS_BB_SVC_WDS);
+	uint8_t pkt[256], h0[256], h1[256], m[256], sdu[256], tlv[128];
+	uint8_t res_ok[4] = { 0, 0, 0, 0 };
+	uint8_t res_err[4] = { 1, 0, 0x11, 0 };
+	uint8_t prof6[2] = { 0x00, 0x06 };
+	uint8_t prof7[2] = { 0x00, 0x07 };
+	const uint8_t apn_a[5] = { '3', 'G', 'N', 'E', 'T' };
+	const uint8_t apn_b[5] = { 'C', 'M', 'N', 'E', 'T' };
+	const uint8_t apn_ims[3] = { 'i', 'm', 's' };
+	uint8_t apple_v1[2] = { 0xAA, 0x11 };
+	uint8_t apple_v2[2] = { 0xBB, 0x22 };
+
+	/* 1. Cold-boot WDS 0x00C7 for prof (0,6) -> MISS -> translated to 0x0028 */
+	uint32_t tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_a, 5U);
+	tl += put_tlv(tlv + tl, 0xC2U, apple_v1, 2U);
+	uint32_t fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5001U, 0x00C7U, tlv, (uint16_t)tl);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, pkt, fl,
+	    h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3U) == 0x0028U);
+	assert(q.wds_00c7_translated == 1U && q.wds_00c7_idemp == 0U);
+	uint32_t port0 = r.local_port;
+
+	/* 2. MPSS error response (res=1, err=0x11) MUST NOT commit to cache */
+	uint32_t rtl = put_tlv(tlv, 0x02U, res_err, 4U);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x5001U, 0x0028U, tlv, (uint16_t)rtl);
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x00C7U);
+
+	/* 3. Retry identical 0x00C7 after error -> STILL MISS -> forwards 0x0028 */
+	tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_a, 5U);
+	tl += put_tlv(tlv + tl, 0xC2U, apple_v1, 2U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5002U, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3U) == 0x0028U);
+	assert(q.wds_00c7_translated == 2U && q.wds_00c7_idemp == 0U);
+
+	/* 4. MPSS OK response (res=0) commits prof (0,6) fingerprint */
+	rtl = put_tlv(tlv, 0x02U, res_ok, 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x5002U, 0x0028U, tlv, (uint16_t)rtl);
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x00C7U);
+
+	/* 5. Hot-swap redundant 0x00C7 (even with different stripped Apple >=0x80 TLV) -> HIT local OK! */
+	tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_a, 5U);
+	tl += put_tlv(tlv + tl, 0xC2U, apple_v2, 2U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5003U, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U && r.modem_len == 0U);
+	assert(rd16(h0 + 7U) == 0x5003U && rd16(h0 + 9U) == 0x00C7U);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+	assert(q.wds_00c7_translated == 2U && q.wds_00c7_idemp == 1U);
+
+	/* 6. Carrier swap / APN edit on same prof (0,6) with same-length different APN -> MISS -> fwd 0x0028! */
+	tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_b, 5U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5004U, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3U) == 0x0028U);
+	assert(q.wds_00c7_translated == 3U && q.wds_00c7_idemp == 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x5004U, 0x0028U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x00C7U);
+	/* Repeat APN B -> HIT */
+	tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_b, 5U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5005U, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && q.wds_00c7_idemp == 2U);
+
+	/* 7. Independent second profile (0,7) ims caches without evicting (0,6) */
+	tl = put_tlv(tlv, 0x01U, prof7, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_ims, 3U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5006U, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.wds_00c7_translated == 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x5006U, 0x0028U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x00C7U);
+
+	/* 8. Host WDS 0x0029 (DELETE_PROFILE) on (0,6) invalidates (0,6) only; (0,7) still hits */
+	tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5007U, 0x0029U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3U) == 0x0029U);
+	/* (0,7) still hits */
+	tl = put_tlv(tlv, 0x01U, prof7, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_ims, 3U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5008U, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && q.wds_00c7_idemp == 3U);
+	/* (0,6) now misses */
+	tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_b, 5U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x5009U, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.wds_00c7_translated == 5U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x5009U, 0x0028U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+
+	/* 9. MPSS WDS 0x0027 (CREATE_PROFILE) RESP res=0 returning (0,7) invalidates (0,7) only */
+	rtl = put_tlv(tlv, 0x02U, res_ok, 4U);
+	rtl += put_tlv(tlv + rtl, 0x01U, prof7, 2U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x500AU, 0x0027U, tlv, (uint16_t)rtl);
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	tl = put_tlv(tlv, 0x01U, prof7, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_ims, 3U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x500BU, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.wds_00c7_translated == 6U);
+
+	/* 10. Direct host WDS 0x0028 on (0,6) invalidates (0,6) */
+	tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x500CU, 0x0028U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	tl = put_tlv(tlv, 0x01U, prof6, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_b, 5U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x500DU, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.wds_00c7_translated == 7U);
+
+	/* 11. >16 distinct profiles evict LRU cleanly (0 OOB), latest 16 hit */
+	for (uint8_t idx = 1U; idx <= 20U; idx++) {
+		uint8_t pr[2] = { 0x00, idx };
+		tl = put_tlv(tlv, 0x01U, pr, 2U);
+		tl += put_tlv(tlv + tl, 0x14U, apn_a, 5U);
+		uint16_t tx = (uint16_t)(0x5100U + idx);
+		fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, tx, 0x00C7U, tlv, (uint16_t)tl);
+		r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+		sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, tx, 0x0028U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+		(void)hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	}
+	uint32_t pre_hits = q.wds_00c7_idemp;
+	for (uint8_t idx = 5U; idx <= 20U; idx++) {
+		uint8_t pr[2] = { 0x00, idx };
+		tl = put_tlv(tlv, 0x01U, pr, 2U);
+		tl += put_tlv(tlv + tl, 0x14U, apn_a, 5U);
+		fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, (uint16_t)(0x5200U + idx), 0x00C7U, tlv, (uint16_t)tl);
+		r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	}
+	assert(q.wds_00c7_idemp == pre_hits + 16U);
+
+	/* 12. SSR reset clears entire prof_cache -> post-SSR 0x00C7 forwards to fresh MPSS */
+	uint8_t syncs[2][32];
+	uint32_t slens[2] = { 0, 0 };
+	(void)hakios_bb_qmux_ssr_reset(&q, syncs, slens);
+	while (hakios_bb_qmux_next_release(&q) != 0U) { }
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 1, 0, 201);
+	uint8_t c_post = alloc_cid(&q, 0, HAKIOS_BB_SVC_WDS);
+	uint8_t pr20[2] = { 0x00, 20U };
+	tl = put_tlv(tlv, 0x01U, pr20, 2U);
+	tl += put_tlv(tlv + tl, 0x14U, apn_a, 5U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c_post, 0x5301U, 0x00C7U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3U) == 0x0028U);
+
+	hakios_bb_qmux_reset_radio_stats();
+	printf("  [PASS] Suite AB: Wave-104e WDS 0x00C7 128-bit idempotent cache (hit/miss/err/APN-change/0027/0028/0029/LRU/SSR)\n");
+}
+
 int
 main(void)
 {
@@ -3900,6 +4293,8 @@ main(void)
 	test_wave25_benign_probes_and_ctl_sync_cleanup();
 	test_wave26_wms_pre_ims_defer_stratification();
 	test_wave27_wms_precamp_defer_and_sub1_probes();
+	test_wave104c_bsp_prov_pbm_fanout_and_uim_coalesce();
+	test_wave104e_wds_00c7_idempotent_cache();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -3992,7 +4387,7 @@ def check_static_invariants() -> None:
         "svc(wds=", "dms=", "nas=", "qos=", "wms=", "voi=", "uim=", "wda=", "pdc=", "dsd=", "bsp=", "vin=", "oth=",
         "ms(act=", "id=0x%x/0x%x", "b001=", "b00c=", "a000=", "u20=", "u6e=",
         "wda20=", "wdsa2=", "wds20=", "wds2d=", "nas24=", "nas4d=", "dms2d=", "app=", "dad5561=",
-        "ims(1007=", "wms20=", "nasmux(bind=", "a1pt(tx=",
+        "ims(1007=", "wms20=", "nasmux(bind=", "a1pt(tx=", "c7=",
     ):
         assert req_qfield in qstats_body, f"hw.nx789j_bb_qmi_stats missing required field: {req_qfield}"
     assert "iccid_bcd" not in qstats_body and "imsi_bcd" not in qstats_body, (
@@ -4287,6 +4682,7 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_qmux_peek_releases",
             "_hakios_bb_qmux_ack_release",
             "_hakios_bb_qmux_nas_ind_targets",
+            "_hakios_bb_qmux_pbm_ind_targets",
             "_hakios_bb_qmux_set_nas_callstate_pt",
             "_hakios_bb_qmux_set_active_subs",
             "_hakios_bb_qmux_build_nas_004b_sdu",

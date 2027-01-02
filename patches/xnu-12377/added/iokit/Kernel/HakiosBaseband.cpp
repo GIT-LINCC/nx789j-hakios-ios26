@@ -547,9 +547,11 @@ bb_dsds_parse_uim_cards_block(const uint8_t *v, uint16_t vl, uint32_t start_off,
 }
 
 static inline bool
-bb_dsds_observe_uim_sdu(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len)
+bb_uim_parse_sdu_pres(const uint8_t *sdu, uint32_t len,
+    uint8_t *kind_out, bool *is_ind_out, uint8_t *pres_out, uint8_t *abs_out)
 {
-	if (g == nullptr || sdu == nullptr || len < HAKIOS_BB_QMI_SDU_HDR_LEN) {
+	if (sdu == nullptr || len < HAKIOS_BB_QMI_SDU_HDR_LEN ||
+	    pres_out == nullptr || abs_out == nullptr) {
 		return false;
 	}
 	uint8_t flags = sdu[0];
@@ -560,11 +562,15 @@ bb_dsds_observe_uim_sdu(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len)
 	}
 	const uint8_t *tlvs = sdu + HAKIOS_BB_QMI_SDU_HDR_LEN;
 	uint8_t pres = 0U, abs_m = 0U;
+	uint8_t kind = 0U;
+	bool is_ind = false;
 	bool parsed = false;
 
 	if ((flags == HAKIOS_BB_QMI_FLAG_RESP && msg_id == 0x0047U) ||
 	    (flags == HAKIOS_BB_QMI_FLAG_IND && msg_id == 0x0048U)) {
-		if (flags == HAKIOS_BB_QMI_FLAG_RESP && !bb_dsds_resp_result_ok(tlvs, tlv_len)) {
+		kind = 1U;
+		is_ind = (flags == HAKIOS_BB_QMI_FLAG_IND);
+		if (!is_ind && !bb_dsds_resp_result_ok(tlvs, tlv_len)) {
 			return false;
 		}
 		const uint8_t *v = nullptr;
@@ -574,7 +580,8 @@ bb_dsds_observe_uim_sdu(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len)
 		}
 	} else if ((flags == HAKIOS_BB_QMI_FLAG_RESP && msg_id == 0x002FU) ||
 	    (flags == HAKIOS_BB_QMI_FLAG_IND && msg_id == 0x0032U)) {
-		bool is_ind = (flags == HAKIOS_BB_QMI_FLAG_IND);
+		kind = 0U;
+		is_ind = (flags == HAKIOS_BB_QMI_FLAG_IND);
 		if (!is_ind && !bb_dsds_resp_result_ok(tlvs, tlv_len)) {
 			return false;
 		}
@@ -597,8 +604,295 @@ bb_dsds_observe_uim_sdu(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len)
 	if (!parsed) {
 		return false;
 	}
+	if (kind_out != nullptr) {
+		*kind_out = kind;
+	}
+	if (is_ind_out != nullptr) {
+		*is_ind_out = is_ind;
+	}
+	*pres_out = pres;
+	*abs_out = abs_m;
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+bb_dsds_observe_uim_sdu(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len)
+{
+	if (g == nullptr) {
+		return false;
+	}
+	uint8_t pres = 0U, abs_m = 0U;
+	if (!bb_uim_parse_sdu_pres(sdu, len, nullptr, nullptr, &pres, &abs_m)) {
+		return false;
+	}
 	bb_dsds_record_uim_sample(g, pres, abs_m);
 	return true;
+}
+
+/*
+ * Wave-104c: Dual-SIM non-atomic physical tray-pull / re-insert UIM IND coalescer.
+ *
+ * A single physical dual-sided tray pull emits two UIM 0x0032/0x0048 indications <1 ms
+ * apart (pres=0x02 then pres=0x00), causing CommCenter to persist default voice & data
+ * onto Slot 2 (kTwo). Coalescing transient symmetric (0x03/0x00) -> partial (0x01/0x02)
+ * indications over a bounded 120 ms window delivers a single atomic transition on tray
+ * pull/re-insert while flushing genuine single-SIM changes unmodified upon deadline.
+ */
+#define BB_UIM_COAL_SLOTS      4U
+#define BB_UIM_COAL_WINDOW_MS  120ULL
+
+enum bb_uim_coal_action {
+	BB_UIM_COAL_PASS = 0,
+	BB_UIM_COAL_HELD = 1,
+};
+
+struct bb_uim_coal_slot {
+	uint8_t  used;
+	uint8_t  channel;
+	uint8_t  cid;
+	uint8_t  kind;          /* 0=CardStatus(0x002F/0x0032), 1=SlotsStatus(0x0047/0x0048) */
+	uint8_t  last_pres;     /* 0xFF=unknown, else 0x00..0x03 */
+	uint8_t  held_pres;
+	uint32_t held_len;
+	uint64_t held_deadline;
+	uint8_t *held_data;
+};
+
+struct bb_uim_coalescer {
+	bb_uim_coal_slot slots[BB_UIM_COAL_SLOTS];
+	uint32_t         held_cnt;
+	uint32_t         coalesced_cnt;
+	uint32_t         flushed_cnt;
+};
+
+static inline void
+bb_uim_coal_init(bb_uim_coalescer *c)
+{
+	if (c == nullptr) {
+		return;
+	}
+	memset(c, 0, sizeof(*c));
+	for (uint32_t i = 0U; i < BB_UIM_COAL_SLOTS; i++) {
+		c->slots[i].last_pres = 0xFFU;
+	}
+}
+
+static inline bb_uim_coal_slot *
+bb_uim_coal_find_or_alloc(bb_uim_coalescer *c, uint8_t channel, uint8_t cid, uint8_t kind)
+{
+	if (c == nullptr) {
+		return nullptr;
+	}
+	bb_uim_coal_slot *free_s = nullptr;
+	bb_uim_coal_slot *idle_s = nullptr;
+	for (uint32_t i = 0U; i < BB_UIM_COAL_SLOTS; i++) {
+		bb_uim_coal_slot *s = &c->slots[i];
+		if (s->used != 0U && s->channel == channel && s->cid == cid && s->kind == kind) {
+			return s;
+		}
+		if (s->used == 0U && free_s == nullptr) {
+			free_s = s;
+		} else if (s->used != 0U && s->held_data == nullptr && idle_s == nullptr) {
+			idle_s = s;
+		}
+	}
+	bb_uim_coal_slot *dst = (free_s != nullptr) ? free_s : idle_s;
+	if (dst == nullptr) {
+		return nullptr;
+	}
+	memset(dst, 0, sizeof(*dst));
+	dst->used = 1U;
+	dst->channel = channel;
+	dst->cid = cid;
+	dst->kind = kind;
+	dst->last_pres = 0xFFU;
+	return dst;
+}
+
+static inline uint64_t
+bb_uim_coal_earliest_deadline(const bb_uim_coalescer *c)
+{
+	uint64_t earliest = 0ULL;
+	if (c == nullptr) {
+		return 0ULL;
+	}
+	for (uint32_t i = 0U; i < BB_UIM_COAL_SLOTS; i++) {
+		const bb_uim_coal_slot *s = &c->slots[i];
+		if (s->used != 0U && s->held_data != nullptr && s->held_deadline != 0ULL) {
+			if (earliest == 0ULL || s->held_deadline < earliest) {
+				earliest = s->held_deadline;
+			}
+		}
+	}
+	return earliest;
+}
+
+static inline void
+bb_uim_coal_observe_resp(bb_uim_coalescer *c, uint8_t channel, uint8_t cid,
+    uint8_t kind, uint8_t pres, uint8_t **drop_data_out, uint32_t *drop_len_out)
+{
+	if (drop_data_out != nullptr) {
+		*drop_data_out = nullptr;
+	}
+	if (drop_len_out != nullptr) {
+		*drop_len_out = 0U;
+	}
+	if (c == nullptr || pres > 0x03U) {
+		return;
+	}
+	bb_uim_coal_slot *s = bb_uim_coal_find_or_alloc(c, channel, cid, kind);
+	if (s == nullptr) {
+		return;
+	}
+	if (s->held_data != nullptr && (pres == 0x00U || pres == 0x03U)) {
+		if (drop_data_out != nullptr) {
+			*drop_data_out = s->held_data;
+		}
+		if (drop_len_out != nullptr) {
+			*drop_len_out = s->held_len;
+		}
+		s->held_data = nullptr;
+		s->held_len = 0U;
+		s->held_deadline = 0ULL;
+		c->coalesced_cnt++;
+		s->last_pres = pres;
+	} else if (s->held_data == nullptr) {
+		s->last_pres = pres;
+	}
+}
+
+static inline enum bb_uim_coal_action
+bb_uim_coal_on_ind(bb_uim_coalescer *c, uint8_t channel, uint8_t cid,
+    uint8_t kind, uint8_t pres, uint8_t *frame_data, uint32_t frame_len,
+    uint64_t new_deadline, uint8_t **drop_data_out, uint32_t *drop_len_out,
+    bool *arm_timer_out, uint64_t *arm_deadline_out)
+{
+	if (drop_data_out != nullptr) {
+		*drop_data_out = nullptr;
+	}
+	if (drop_len_out != nullptr) {
+		*drop_len_out = 0U;
+	}
+	if (arm_timer_out != nullptr) {
+		*arm_timer_out = false;
+	}
+	if (arm_deadline_out != nullptr) {
+		*arm_deadline_out = 0ULL;
+	}
+	if (c == nullptr || frame_data == nullptr || frame_len == 0U || pres > 0x03U) {
+		return BB_UIM_COAL_PASS;
+	}
+	bb_uim_coal_slot *s = bb_uim_coal_find_or_alloc(c, channel, cid, kind);
+	if (s == nullptr) {
+		return BB_UIM_COAL_PASS;
+	}
+	bool symmetric_prev = (s->last_pres == 0x03U || s->last_pres == 0x00U);
+	bool partial_new = (pres == 0x01U || pres == 0x02U);
+	if (symmetric_prev && partial_new) {
+		if (s->held_data != nullptr) {
+			/* Keep original deadline so repeated partial updates never starve flush */
+			if (drop_data_out != nullptr) {
+				*drop_data_out = s->held_data;
+			}
+			if (drop_len_out != nullptr) {
+				*drop_len_out = s->held_len;
+			}
+			s->held_data = frame_data;
+			s->held_len = frame_len;
+			s->held_pres = pres;
+			return BB_UIM_COAL_HELD;
+		}
+		s->held_data = frame_data;
+		s->held_len = frame_len;
+		s->held_pres = pres;
+		s->held_deadline = new_deadline;
+		c->held_cnt++;
+		uint64_t earliest = bb_uim_coal_earliest_deadline(c);
+		if (arm_timer_out != nullptr && arm_deadline_out != nullptr && earliest != 0ULL) {
+			*arm_timer_out = true;
+			*arm_deadline_out = earliest;
+		}
+		return BB_UIM_COAL_HELD;
+	}
+	if (s->held_data != nullptr) {
+		if (drop_data_out != nullptr) {
+			*drop_data_out = s->held_data;
+		}
+		if (drop_len_out != nullptr) {
+			*drop_len_out = s->held_len;
+		}
+		s->held_data = nullptr;
+		s->held_len = 0U;
+		s->held_deadline = 0ULL;
+		c->coalesced_cnt++;
+	}
+	s->last_pres = pres;
+	return BB_UIM_COAL_PASS;
+}
+
+static inline bool
+bb_uim_coal_pop_expired(bb_uim_coalescer *c, uint64_t now,
+    uint8_t *ch_out, uint8_t **data_out, uint32_t *len_out, uint64_t *next_deadline_out)
+{
+	if (data_out != nullptr) {
+		*data_out = nullptr;
+	}
+	if (len_out != nullptr) {
+		*len_out = 0U;
+	}
+	if (next_deadline_out != nullptr) {
+		*next_deadline_out = 0ULL;
+	}
+	if (c == nullptr) {
+		return false;
+	}
+	for (uint32_t i = 0U; i < BB_UIM_COAL_SLOTS; i++) {
+		bb_uim_coal_slot *s = &c->slots[i];
+		if (s->used != 0U && s->held_data != nullptr && now >= s->held_deadline) {
+			if (ch_out != nullptr) {
+				*ch_out = s->channel;
+			}
+			if (data_out != nullptr) {
+				*data_out = s->held_data;
+			}
+			if (len_out != nullptr) {
+				*len_out = s->held_len;
+			}
+			s->last_pres = s->held_pres;
+			s->held_data = nullptr;
+			s->held_len = 0U;
+			s->held_deadline = 0ULL;
+			c->flushed_cnt++;
+			if (next_deadline_out != nullptr) {
+				*next_deadline_out = bb_uim_coal_earliest_deadline(c);
+			}
+			return true;
+		}
+	}
+	if (next_deadline_out != nullptr) {
+		*next_deadline_out = bb_uim_coal_earliest_deadline(c);
+	}
+	return false;
+}
+
+static inline uint32_t
+bb_uim_coal_reset_drain(bb_uim_coalescer *c, uint8_t **out_data, uint32_t *out_len, uint32_t cap)
+{
+	uint32_t n = 0U;
+	if (c == nullptr) {
+		return 0U;
+	}
+	for (uint32_t i = 0U; i < BB_UIM_COAL_SLOTS; i++) {
+		bb_uim_coal_slot *s = &c->slots[i];
+		if (s->held_data != nullptr && out_data != nullptr && out_len != nullptr && n < cap) {
+			out_data[n] = s->held_data;
+			out_len[n] = s->held_len;
+			n++;
+		}
+		memset(s, 0, sizeof(*s));
+		s->last_pres = 0xFFU;
+	}
+	return n;
 }
 
 static inline bool
@@ -782,6 +1076,63 @@ extern "C" bool hakios_bb_test_dsds_observe_nas(bb_dsds_guard *g, uint8_t sub, c
 extern "C" bool hakios_bb_test_dsds_sync_qmux(bb_dsds_guard *g, struct hakios_bb_qmux *q);
 extern "C" void hakios_bb_test_wake_observe_rx(bb_wake_obs *w, uint8_t svc, uint8_t flags,
     uint16_t msg_id, uint64_t now_ms);
+extern "C" void hakios_bb_test_uim_coal_init(bb_uim_coalescer *c);
+extern "C" bool hakios_bb_test_uim_parse_sdu_pres(const uint8_t *sdu, uint32_t len,
+    uint8_t *kind_out, bool *is_ind_out, uint8_t *pres_out, uint8_t *abs_out);
+extern "C" void hakios_bb_test_uim_coal_observe_resp(bb_uim_coalescer *c, uint8_t channel, uint8_t cid,
+    uint8_t kind, uint8_t pres, uint8_t **drop_data_out, uint32_t *drop_len_out);
+extern "C" int hakios_bb_test_uim_coal_on_ind(bb_uim_coalescer *c, uint8_t channel, uint8_t cid,
+    uint8_t kind, uint8_t pres, uint8_t *frame_data, uint32_t frame_len,
+    uint64_t new_deadline, uint8_t **drop_data_out, uint32_t *drop_len_out,
+    bool *arm_timer_out, uint64_t *arm_deadline_out);
+extern "C" bool hakios_bb_test_uim_coal_pop_expired(bb_uim_coalescer *c, uint64_t now,
+    uint8_t *ch_out, uint8_t **data_out, uint32_t *len_out, uint64_t *next_deadline_out);
+extern "C" uint32_t hakios_bb_test_uim_coal_reset_drain(bb_uim_coalescer *c,
+    uint8_t **out_data, uint32_t *out_len, uint32_t cap);
+
+extern "C" void
+hakios_bb_test_uim_coal_init(bb_uim_coalescer *c)
+{
+	bb_uim_coal_init(c);
+}
+
+extern "C" bool
+hakios_bb_test_uim_parse_sdu_pres(const uint8_t *sdu, uint32_t len,
+    uint8_t *kind_out, bool *is_ind_out, uint8_t *pres_out, uint8_t *abs_out)
+{
+	return bb_uim_parse_sdu_pres(sdu, len, kind_out, is_ind_out, pres_out, abs_out);
+}
+
+extern "C" void
+hakios_bb_test_uim_coal_observe_resp(bb_uim_coalescer *c, uint8_t channel, uint8_t cid,
+    uint8_t kind, uint8_t pres, uint8_t **drop_data_out, uint32_t *drop_len_out)
+{
+	bb_uim_coal_observe_resp(c, channel, cid, kind, pres, drop_data_out, drop_len_out);
+}
+
+extern "C" int
+hakios_bb_test_uim_coal_on_ind(bb_uim_coalescer *c, uint8_t channel, uint8_t cid,
+    uint8_t kind, uint8_t pres, uint8_t *frame_data, uint32_t frame_len,
+    uint64_t new_deadline, uint8_t **drop_data_out, uint32_t *drop_len_out,
+    bool *arm_timer_out, uint64_t *arm_deadline_out)
+{
+	return (int)bb_uim_coal_on_ind(c, channel, cid, kind, pres, frame_data, frame_len,
+	    new_deadline, drop_data_out, drop_len_out, arm_timer_out, arm_deadline_out);
+}
+
+extern "C" bool
+hakios_bb_test_uim_coal_pop_expired(bb_uim_coalescer *c, uint64_t now,
+    uint8_t *ch_out, uint8_t **data_out, uint32_t *len_out, uint64_t *next_deadline_out)
+{
+	return bb_uim_coal_pop_expired(c, now, ch_out, data_out, len_out, next_deadline_out);
+}
+
+extern "C" uint32_t
+hakios_bb_test_uim_coal_reset_drain(bb_uim_coalescer *c,
+    uint8_t **out_data, uint32_t *out_len, uint32_t cap)
+{
+	return bb_uim_coal_reset_drain(c, out_data, out_len, cap);
+}
 
 extern "C" void
 hakios_bb_test_wake_observe_rx(bb_wake_obs *w, uint8_t svc, uint8_t flags,
@@ -946,6 +1297,7 @@ struct bb_appender_state {
 struct hakios_bb_runtime {
 	IOLock                       *lock;
 	thread_call_t                 complete_call;
+	thread_call_t                 uim_coal_call;
 	struct hakios_bb_qmux         qmux;
 	struct hakios_bb_sahara_state sahara;
 	struct hakios_bb_ctrl_state   ctrl;
@@ -1005,6 +1357,7 @@ struct hakios_bb_runtime {
 	bb_recent_qmi_ring            recent_qmi;
 	bb_dsds_guard                 dsds;
 	bb_wake_obs                   wake_obs;
+	bb_uim_coalescer              uim_coal;
 
 	/* Owned service pointers (retained on publish) */
 	AppleBaseband                *svc_bb;
@@ -1270,6 +1623,61 @@ bb_complete_reads_call(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/)
 		if (frame.data != nullptr) {
 			IOFreeData(frame.data, frame.len);
 		}
+	}
+}
+
+static void
+bb_uim_coal_flush_call(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	uint64_t now = 0ULL;
+	clock_get_uptime(&now);
+
+	uint8_t *drop_bufs[BB_UIM_COAL_SLOTS];
+	uint32_t drop_lens[BB_UIM_COAL_SLOTS];
+	uint32_t ndrop = 0U;
+	uint64_t next_deadline = 0ULL;
+	uint32_t flushed_q1 = 0U;
+	uint32_t flushed_q2 = 0U;
+
+	IOLockLock(g_bb->lock);
+	for (uint32_t round = 0U; round < BB_UIM_COAL_SLOTS; round++) {
+		uint8_t qch = 0U;
+		uint8_t *data = nullptr;
+		uint32_t len = 0U;
+		if (!bb_uim_coal_pop_expired(&g_bb->uim_coal, now, &qch, &data, &len, &next_deadline)) {
+			break;
+		}
+		uint32_t ch_idx = bb_qmux_to_ch(qch);
+		if (bb_ch_push_owned_locked(ch_idx, data, len)) {
+			if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX1) {
+				flushed_q1++;
+			} else if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX2) {
+				flushed_q2++;
+			}
+		} else if (ndrop < BB_UIM_COAL_SLOTS) {
+			drop_bufs[ndrop] = data;
+			drop_lens[ndrop] = len;
+			ndrop++;
+		}
+	}
+	IOLockUnlock(g_bb->lock);
+
+	for (uint32_t i = 0U; i < ndrop; i++) {
+		if (drop_bufs[i] != nullptr) {
+			IOFreeData(drop_bufs[i], drop_lens[i]);
+		}
+	}
+	if (flushed_q1 > 0U) {
+		(void)__atomic_fetch_add(&g_bb->stat_qmux1_rx, flushed_q1, __ATOMIC_RELAXED);
+	}
+	if (flushed_q2 > 0U) {
+		(void)__atomic_fetch_add(&g_bb->stat_qmux2_rx, flushed_q2, __ATOMIC_RELAXED);
+	}
+	if (next_deadline != 0ULL && g_bb->uim_coal_call != nullptr) {
+		thread_call_enter_delayed(g_bb->uim_coal_call, next_deadline);
 	}
 }
 
@@ -3020,7 +3428,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 		    "ims(1007=0,a1=0,e4=0) wms20=0 nasmux(bind=0,e03=0,v=0) "
 		    "a1pt(tx=0,ok=0,er=0,e4n=0,e4s=0,e6=0,4b=0) "
 		    "dsds(p=0,sim=0x0/0x0,srv=255/255,tgt=0x0,t=0,d=0,em=0) "
-		    "wk(v=0,s=0,dv=0,g=0)");
+		    "wk(v=0,s=0,dv=0,g=0) pbm=0 uimc=0/0 c7=0/0");
 		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
 	}
 	uint32_t tx[HAKIOS_BB_BKT_COUNT];
@@ -3031,7 +3439,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	uint32_t nas24, nas4d, nas1007, nasa1, nase4, nas_bc, nas_e03, nas_vp, wms20, dms2d, dad5561;
 	uint32_t a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx;
 	uint32_t ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em;
-	uint32_t wk_v, wk_s, wk_dv, wk_g;
+	uint32_t wk_v, wk_s, wk_dv, wk_g, pbm_fo, uimc_d, uimc_f, wds_c7_tr, wds_c7_id;
 
 	IOLockLock(g_bb->lock);
 	memcpy(tx, g_bb->qmux.svc_tx, sizeof(tx));
@@ -3085,6 +3493,11 @@ bb_format_qmi_stats(char *out, size_t cap)
 	wk_s = g_bb->wake_obs.wms_ind_cnt;
 	wk_dv = g_bb->wake_obs.dark_voice_wakes;
 	wk_g = g_bb->wake_obs.dark_voice_gap_max_ms;
+	pbm_fo = g_bb->qmux.pbm_000d_fanout;
+	uimc_d = g_bb->uim_coal.coalesced_cnt;
+	uimc_f = g_bb->uim_coal.flushed_cnt;
+	wds_c7_tr = g_bb->qmux.wds_00c7_translated;
+	wds_c7_id = g_bb->qmux.wds_00c7_idemp;
 	IOLockUnlock(g_bb->lock);
 
 	uint32_t app_uc = __atomic_load_n(&g_bb->stat_appender_uc, __ATOMIC_RELAXED);
@@ -3098,7 +3511,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    "ims(1007=%u,a1=%u,e4=%u) wms20=%u nasmux(bind=%u,e03=%u,v=%u) "
 	    "a1pt(tx=%u,ok=%u,er=%u,e4n=%u,e4s=%u,e6=%u,4b=%u) "
 	    "dsds(p=%u,sim=0x%x/0x%x,srv=%u/%u,tgt=0x%x,t=%u,d=%u,em=%u) "
-	    "wk(v=%u,s=%u,dv=%u,g=%u)",
+	    "wk(v=%u,s=%u,dv=%u,g=%u) pbm=%u uimc=%u/%u c7=%u/%u",
 	    tx[HAKIOS_BB_BKT_WDS], rx[HAKIOS_BB_BKT_WDS], er[HAKIOS_BB_BKT_WDS],
 	    tx[HAKIOS_BB_BKT_DMS], rx[HAKIOS_BB_BKT_DMS], er[HAKIOS_BB_BKT_DMS],
 	    tx[HAKIOS_BB_BKT_NAS], rx[HAKIOS_BB_BKT_NAS], er[HAKIOS_BB_BKT_NAS],
@@ -3118,7 +3531,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    nas1007, nasa1, nase4, wms20, nas_bc, nas_e03, nas_vp,
 	    a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx,
 	    ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em,
-	    wk_v, wk_s, wk_dv, wk_g);
+	    wk_v, wk_s, wk_dv, wk_g, pbm_fo, uimc_d, uimc_f, wds_c7_tr, wds_c7_id);
 	if (n < 0) {
 		out[0] = '\0';
 		return 0U;
@@ -3159,7 +3572,11 @@ hakios_bb_bridge_start(void)
 	memset(rt, 0, sizeof(*rt));
 	rt->lock = IOLockAlloc();
 	rt->complete_call = thread_call_allocate(bb_complete_reads_call, nullptr);
-	if (rt->lock == nullptr || rt->complete_call == nullptr) {
+	rt->uim_coal_call = thread_call_allocate(bb_uim_coal_flush_call, nullptr);
+	if (rt->lock == nullptr || rt->complete_call == nullptr || rt->uim_coal_call == nullptr) {
+		if (rt->uim_coal_call != nullptr) {
+			thread_call_free(rt->uim_coal_call);
+		}
 		if (rt->complete_call != nullptr) {
 			thread_call_free(rt->complete_call);
 		}
@@ -3197,6 +3614,7 @@ hakios_bb_bridge_start(void)
 	hakios_bb_qmux_set_nas_callstate_pt(&rt->qmux, nas_a1_pt != 0U);
 	hakios_bb_qmux_set_active_subs(&rt->qmux, (uint8_t)active_subs);
 	bb_dsds_init(&rt->dsds, (uint8_t)active_subs);
+	bb_uim_coal_init(&rt->uim_coal);
 
 	g_bb = rt;
 
@@ -3350,6 +3768,13 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 	uint32_t ndad = 0U;
 	struct hakios_bb_nas_target nas_tgts[HAKIOS_BB_NAS_FANOUT_MAX];
 	uint32_t nnas = 0U;
+	struct hakios_bb_nas_target pbm_tgts[HAKIOS_BB_PBM_FANOUT_MAX];
+	uint32_t npbm = 0U;
+	bool uim_coal_ind_ready = false;
+	uint8_t uim_coal_kind = 0U;
+	uint8_t uim_coal_pres = 0U;
+	uint8_t *coal_drop_data = nullptr;
+	uint32_t coal_drop_len = 0U;
 
 	IOLockLock(g_bb->lock);
 	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_modem(&g_bb->qmux,
@@ -3378,8 +3803,26 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 			    (uint8_t)(r.evt_nas_fanout_sub - 1U), r.host_ch[0], r.cid,
 			    nas_tgts, HAKIOS_BB_NAS_FANOUT_MAX);
 		}
+		if (r.evt_pbm_fanout != 0U && r.host_count > 0U &&
+		    r.host_len[0] >= HAKIOS_BB_QMUX_HDR_LEN && r.host_len[0] <= HAKIOS_BB_FRAME_MAX) {
+			npbm = hakios_bb_qmux_pbm_ind_targets(&g_bb->qmux,
+			    r.host_ch[0], r.cid, pbm_tgts, HAKIOS_BB_PBM_FANOUT_MAX);
+			g_bb->qmux.pbm_000d_fanout += npbm;
+		}
 		if (r.service == HAKIOS_BB_SVC_UIM) {
-			(void)bb_dsds_observe_uim_sdu(&g_bb->dsds, sb, len);
+			uint8_t uk = 0U, up = 0U, ua = 0U;
+			bool uind = false;
+			if (bb_uim_parse_sdu_pres(sb, len, &uk, &uind, &up, &ua)) {
+				bb_dsds_record_uim_sample(&g_bb->dsds, up, ua);
+				if (!uind) {
+					bb_uim_coal_observe_resp(&g_bb->uim_coal, r.channel, r.cid,
+					    uk, up, &coal_drop_data, &coal_drop_len);
+				} else if (r.host_count == 1U) {
+					uim_coal_ind_ready = true;
+					uim_coal_kind = uk;
+					uim_coal_pres = up;
+				}
+			}
 		} else if (r.service == HAKIOS_BB_SVC_NAS) {
 			if (dst_port == HAKIOS_BB_NAS_POOL_PORT(0U)) {
 				(void)bb_dsds_observe_nas_sdu(&g_bb->dsds, 0U, sb, len);
@@ -3392,13 +3835,18 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 	bool want_4b_wake = dsds_armed || hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux);
 	IOLockUnlock(g_bb->lock);
 
+	if (coal_drop_data != nullptr) {
+		IOFreeData(coal_drop_data, coal_drop_len);
+		coal_drop_data = nullptr;
+		coal_drop_len = 0U;
+	}
 	if (want_4b_wake) {
 		bb_notify_tx_wake_unlocked();
 	}
 
-	uint8_t *hbufs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX];
-	uint32_t hlens[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX];
-	uint32_t hchs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX];
+	uint8_t *hbufs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX + HAKIOS_BB_PBM_FANOUT_MAX];
+	uint32_t hlens[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX + HAKIOS_BB_PBM_FANOUT_MAX];
+	uint32_t hchs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX + HAKIOS_BB_PBM_FANOUT_MAX];
 	uint32_t nhost = 0U;
 
 	if (r.action == HAKIOS_BB_ACT_TO_HOST) {
@@ -3440,11 +3888,41 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 				nhost++;
 			}
 		}
+		for (uint32_t i = 0U; i < npbm && i < HAKIOS_BB_PBM_FANOUT_MAX; i++) {
+			if (pbm_tgts[i].channel < HAKIOS_BB_QMUX_CHANNELS &&
+			    r.host_len[0] >= HAKIOS_BB_QMUX_HDR_LEN &&
+			    r.host_len[0] <= HAKIOS_BB_FRAME_MAX) {
+				hchs[nhost] = bb_qmux_to_ch(pbm_tgts[i].channel);
+				hlens[nhost] = r.host_len[0];
+				hbufs[nhost] = static_cast<uint8_t *>(IOMallocData(hlens[nhost]));
+				if (hbufs[nhost] != nullptr) {
+					memcpy(hbufs[nhost], stage->host[0], hlens[nhost]);
+					hbufs[nhost][5] = pbm_tgts[i].cid;
+				}
+				nhost++;
+			}
+		}
 	}
 	IOFreeData(stage, sizeof(*stage));
 
 	if (nhost > 0U) {
+		uint64_t uim_new_deadline = 0ULL;
+		bool arm_uim_timer = false;
+		uint64_t arm_uim_deadline = 0ULL;
+		if (uim_coal_ind_ready && nhost == 1U && hbufs[0] != nullptr) {
+			clock_interval_to_deadline(BB_UIM_COAL_WINDOW_MS,
+			    kMillisecondScale, &uim_new_deadline);
+		}
 		IOLockLock(g_bb->lock);
+		if (uim_coal_ind_ready && nhost == 1U && hbufs[0] != nullptr) {
+			if (bb_uim_coal_on_ind(&g_bb->uim_coal, r.host_ch[0], r.cid,
+			    uim_coal_kind, uim_coal_pres, hbufs[0], hlens[0], uim_new_deadline,
+			    &coal_drop_data, &coal_drop_len,
+			    &arm_uim_timer, &arm_uim_deadline) == BB_UIM_COAL_HELD) {
+				hbufs[0] = nullptr;
+				nhost = 0U;
+			}
+		}
 		for (uint32_t i = 0U; i < nhost; i++) {
 			if (hbufs[i] == nullptr) {
 				if (hchs[i] < (uint32_t)HAKIOS_BB_CH_COUNT) {
@@ -3458,6 +3936,14 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 		}
 		IOLockUnlock(g_bb->lock);
 
+		if (coal_drop_data != nullptr) {
+			IOFreeData(coal_drop_data, coal_drop_len);
+			coal_drop_data = nullptr;
+			coal_drop_len = 0U;
+		}
+		if (arm_uim_timer && g_bb->uim_coal_call != nullptr) {
+			thread_call_enter_delayed(g_bb->uim_coal_call, arm_uim_deadline);
+		}
 		for (uint32_t i = 0U; i < nhost; i++) {
 			if (hbufs[i] != nullptr) {
 				IOFreeData(hbufs[i], hlens[i]);
@@ -3471,10 +3957,12 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 				    (unsigned)r.cid, (unsigned)ndad);
 			}
 		}
-		if (hchs[0] == (uint32_t)HAKIOS_BB_CH_QMUX1) {
-			(void)__atomic_fetch_add(&g_bb->stat_qmux1_rx, 1U, __ATOMIC_RELAXED);
-		} else if (hchs[0] == (uint32_t)HAKIOS_BB_CH_QMUX2) {
-			(void)__atomic_fetch_add(&g_bb->stat_qmux2_rx, 1U, __ATOMIC_RELAXED);
+		if (nhost > 0U) {
+			if (hchs[0] == (uint32_t)HAKIOS_BB_CH_QMUX1) {
+				(void)__atomic_fetch_add(&g_bb->stat_qmux1_rx, 1U, __ATOMIC_RELAXED);
+			} else if (hchs[0] == (uint32_t)HAKIOS_BB_CH_QMUX2) {
+				(void)__atomic_fetch_add(&g_bb->stat_qmux2_rx, 1U, __ATOMIC_RELAXED);
+			}
 		}
 	}
 	if (r.action == HAKIOS_BB_ACT_DROP &&
@@ -3692,10 +4180,18 @@ hakios_bb_bridge_ssr_notify(void)
 	}
 	uint8_t sync_bufs[HAKIOS_BB_QMUX_CHANNELS][32];
 	uint32_t sync_lens[HAKIOS_BB_QMUX_CHANNELS] = { 0U, 0U };
+	uint8_t *coal_stale[BB_UIM_COAL_SLOTS];
+	uint32_t coal_stale_lens[BB_UIM_COAL_SLOTS];
+	uint32_t ncoal_stale = 0U;
+
+	if (g_bb->uim_coal_call != nullptr) {
+		(void)thread_call_cancel(g_bb->uim_coal_call);
+	}
 
 	IOLockLock(g_bb->lock);
 	(void)hakios_bb_qmux_ssr_reset(&g_bb->qmux, sync_bufs, sync_lens);
 	bb_dsds_on_ssr(&g_bb->dsds);
+	ncoal_stale = bb_uim_coal_reset_drain(&g_bb->uim_coal, coal_stale, coal_stale_lens, BB_UIM_COAL_SLOTS);
 	g_bb->wake_obs.last_rx_ms = 0ULL;
 	g_bb->appender.pdp_blocked_mask = 0U;
 	memset(&g_bb->recent_qmi, 0, sizeof(g_bb->recent_qmi));
@@ -3719,6 +4215,13 @@ hakios_bb_bridge_ssr_notify(void)
 	bb_log_dedup_reset(g_bb->dedup_wms_probe, HAKIOS_BB_DEDUP_WMS_PROBE_CAP);
 	bb_log_dedup_reset(g_bb->dedup_qmi_ms, HAKIOS_BB_DEDUP_QMI_MS_CAP);
 	IOLockUnlock(g_bb->lock);
+
+	for (uint32_t i = 0U; i < ncoal_stale; i++) {
+		if (coal_stale[i] != nullptr) {
+			IOFreeData(coal_stale[i], coal_stale_lens[i]);
+			coal_stale[i] = nullptr;
+		}
+	}
 
 	/* Bounded drain of stale pre-SSR txq frames (IOFreeData strictly outside g_bb->lock) */
 	for (uint32_t round = 0U; round < (HAKIOS_BB_TX_QUEUE_CAP + 15U) / 16U; round++) {

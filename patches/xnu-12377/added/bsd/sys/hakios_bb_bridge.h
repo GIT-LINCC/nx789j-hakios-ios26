@@ -244,6 +244,7 @@ uint32_t hakios_bb_sahara_rx(struct hakios_bb_sahara_state *st, const uint8_t *i
 #define HAKIOS_BB_SVC_WMS               0x05U
 #define HAKIOS_BB_SVC_VOICE             0x09U
 #define HAKIOS_BB_SVC_UIM               0x0BU
+#define HAKIOS_BB_SVC_PBM               0x0CU
 #define HAKIOS_BB_SVC_WDA               0x1AU
 #define HAKIOS_BB_SVC_COEX              0x22U
 #define HAKIOS_BB_SVC_PDC               0x24U
@@ -285,6 +286,7 @@ uint32_t hakios_bb_sahara_rx(struct hakios_bb_sahara_state *st, const uint8_t *i
 #define HAKIOS_BB_NAS_POOL_SLOT_BASE    (HAKIOS_BB_MAX_CLIENTS - HAKIOS_BB_NAS_POOL_SUBS)
 #define HAKIOS_BB_NAS_POOL_PORT(sub)    (HAKIOS_BB_QRTR_PORT_BASE + HAKIOS_BB_NAS_POOL_SLOT_BASE + (uint32_t)(sub))
 #define HAKIOS_BB_NAS_FANOUT_MAX        32U
+#define HAKIOS_BB_PBM_FANOUT_MAX        8U
 
 #define HAKIOS_BB_SIM_SLOTS             2U
 #define HAKIOS_BB_ICCID_BCD_LEN         10U
@@ -373,6 +375,7 @@ struct hakios_bb_qmux {
 	uint8_t  act_cid;
 	uint8_t  iccid_valid_mask; /* bit0=Slot1, bit1=Slot2 */
 	uint8_t  imsi_valid_mask;  /* bit0=Slot1, bit1=Slot2 */
+	uint8_t  uim_pres_mask;    /* passive 2-slot physical presence bitmask (zero PII) */
 	uint8_t  iccid_bcd[HAKIOS_BB_SIM_SLOTS][HAKIOS_BB_ICCID_BCD_LEN];
 	uint8_t  imsi_bcd[HAKIOS_BB_SIM_SLOTS][HAKIOS_BB_IMSI_BCD_LEN];
 
@@ -397,6 +400,7 @@ struct hakios_bb_qmux {
 	uint32_t tlvs_stripped;
 	uint32_t ep_rewrites;
 	uint32_t wds_00c7_translated;
+	uint32_t wds_00c7_idemp;
 	uint32_t bsp_files_acked;
 	uint32_t uim_006e_mapped;
 	uint32_t dropped;
@@ -441,6 +445,7 @@ struct hakios_bb_qmux {
 	uint32_t wms_0020_tx;
 	uint32_t dms_002d_tx;
 	uint32_t wds_5561_tx;
+	uint32_t pbm_000d_fanout;
 
 	/* Live observed modem DMS operating mode (host 0x002E TX + modem 0x002D/0x0001 RX) */
 	uint8_t  last_dms_op_mode;
@@ -479,6 +484,7 @@ struct hakios_bb_qmux_result {
 	uint8_t  evt_has_err;
 	uint8_t  evt_local_err; /* 1=bridge-synthesized error, 0=modem-returned error */
 	uint8_t  evt_nas_fanout_sub; /* 0=none, 1=fanout NAS IND to sub=0, 2=fanout to sub=1 */
+	uint8_t  evt_pbm_fanout;     /* 1=fanout PBM ALL_PB_INIT_DONE_IND (0x000D) to all svc=0x0C clients */
 	uint8_t  evt_ms_kind;   /* enum hakios_bb_ms_event */
 	uint8_t  evt_ms_a;      /* mux_id / iccid_valid_mask / dms_op_mode / nas_ims_act / wms_tlv13 / sys_mode */
 	uint8_t  evt_ms_b;      /* ip_ver / imsi_valid_mask / cid / ims_pref_mask */
@@ -571,6 +577,9 @@ uint32_t hakios_bb_qmux_replay_ipv6_dad(struct hakios_bb_qmux *q,
     uint8_t *out_chs, uint32_t max_out);
 uint32_t hakios_bb_qmux_nas_ind_targets(const struct hakios_bb_qmux *q,
     uint8_t sub, uint8_t skip_channel, uint8_t skip_cid,
+    struct hakios_bb_nas_target *out, uint32_t max_out);
+uint32_t hakios_bb_qmux_pbm_ind_targets(const struct hakios_bb_qmux *q,
+    uint8_t skip_channel, uint8_t skip_cid,
     struct hakios_bb_nas_target *out, uint32_t max_out);
 
 /* ---- Kernel IOKit bridge entry points (implemented in iokit/Kernel/HakiosBaseband.cpp) ---- */

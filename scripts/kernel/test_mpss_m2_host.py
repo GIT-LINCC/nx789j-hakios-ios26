@@ -1763,6 +1763,7 @@ test_p0_ims_quiesce_codecs_and_sm(void)
 		assert(mpss_ims_quiesce_on_rsp(&sm, false, sm.pending_txn, QMI_IMSS_GET_SVC_ENABLE,
 		    pre_off, sizeof(pre_off), 130ULL, NULL, NULL, NULL, NULL));
 		assert(!sm.set_needed);
+		assert(sm.imss_after.valid && sm.imss_after.ims_en == 0 && sm.imss_after.volte == 1);
 		assert(mpss_ims_quiesce_eval(&sm, true, true, false, 140ULL) == MPSS_IMS_ACT_DONE_SKIPPED);
 		assert(sm.phase == MPSS_IMS_P_DONE && !sm.set_done);
 	}
@@ -2658,6 +2659,215 @@ test_w22_tftp_log_filter_compact_and_errors(void)
 	printf("  [PASS] Wave 22 mpss-tftp bounded log filter (keeps 100%% real errors + SSR reset, cuts routine/err9 spam)\n");
 }
 
+static void
+test_w104_pdc_guard_codecs_and_sm(void)
+{
+	uint8_t pkt[64], tlvs[128];
+	uint32_t plen = 0U, pos = 0U;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+
+	/* 1. Strictly gated to bb=1 + modem_ready + DMS ONLINE + IMS settled (NEVER bb=0!) */
+	assert(!mpss_pdc_should_step(true,  true,  false, false, true,  true,  true,  true,  false));
+	assert(!mpss_pdc_should_step(false, true,  false, true,  true,  true,  true,  true,  false));
+	assert(!mpss_pdc_should_step(true,  false, false, true,  true,  true,  true,  true,  false));
+	assert(!mpss_pdc_should_step(true,  true,  true,  true,  true,  true,  true,  true,  false));
+	assert(!mpss_pdc_should_step(true,  true,  false, true,  false, true,  true,  true,  false));
+	assert(!mpss_pdc_should_step(true,  true,  false, true,  true,  false, true,  true,  false));
+	assert(!mpss_pdc_should_step(true,  true,  false, true,  true,  true,  false, true,  false));
+	assert(!mpss_pdc_should_step(true,  true,  false, true,  true,  true,  true,  false, false));
+	assert(!mpss_pdc_should_step(true,  true,  false, true,  true,  true,  true,  true,  true));
+	assert( mpss_pdc_should_step(true,  true,  false, true,  true,  true,  true,  true,  false));
+
+	/* 2. Golden wire vectors: QMI_PDC_GET_FEATURE (0x002D) & SET_FEATURE (0x002E) */
+	assert(mpss_pdc_encode_get_feature(0U, 0x50440001U, pkt, sizeof(pkt), &plen));
+	assert(plen == 21U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x01U, &v, &vl) && vl == 4U && m4_le32(v) == 0U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x10U, &v, &vl) && vl == 4U && m4_le32(v) == 0x50440001U);
+	assert(!mpss_pdc_encode_get_feature(2U, 1U, pkt, sizeof(pkt), &plen));
+	assert(!mpss_pdc_encode_get_feature(0U, 1U, pkt, 20U, &plen));
+
+	/* 2-TLV SET_FEATURE (flex=0, ref=0): BOTH TLV 0x11 (selection_mode) & 0x12 (carrier) MUST NEVER be present! */
+	assert(mpss_pdc_encode_set_feature_disable(1U, 0x50440002U, true, pkt, sizeof(pkt), &plen));
+	assert(plen == 32U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x01U, &v, &vl) && vl == 4U && m4_le32(v) == 1U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x10U, &v, &vl) && vl == 4U && m4_le32(v) == 0x50440002U);
+	assert(!m1_tlv_find(pkt + 7U, plen - 7U, 0x11U, &v, &vl));
+	assert(!m1_tlv_find(pkt + 7U, plen - 7U, 0x12U, &v, &vl));
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x13U, &v, &vl) && vl == 1U && v[0] == 0U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x14U, &v, &vl) && vl == 4U && m4_le32(v) == 0U);
+
+	/* 1-TLV fallback SET_FEATURE (flex=0): TLV 0x11, 0x12 AND 0x14 MUST be absent */
+	assert(mpss_pdc_encode_set_feature_disable(0U, 0x50440003U, false, pkt, sizeof(pkt), &plen));
+	assert(plen == 25U);
+	assert(!m1_tlv_find(pkt + 7U, plen - 7U, 0x11U, &v, &vl));
+	assert(!m1_tlv_find(pkt + 7U, plen - 7U, 0x12U, &v, &vl));
+	assert(!m1_tlv_find(pkt + 7U, plen - 7U, 0x14U, &v, &vl));
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x13U, &v, &vl) && vl == 1U && v[0] == 0U);
+	assert(!mpss_pdc_encode_set_feature_disable(2U, 1U, true, pkt, sizeof(pkt), &plen));
+
+	/* 3. GET_FEATURE / SET_FEATURE IND parsers (2-byte u16 & 4-byte u32 TLV 0x01 + truncation fuzz) */
+	uint8_t err2[2] = { 0U, 0U };
+	uint8_t u4[4];
+	uint8_t b1 = 1U;
+	struct mpss_pdc_feat pf;
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err2, 2U));
+	m4_wr_le32(u4, 0x50440001U); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	m4_wr_le32(u4, 3U);          assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x11U, u4, 4U));
+	m4_wr_le32(u4, 12U);         assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x12U, u4, 4U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, &b1, 1U));
+	m4_wr_le32(u4, 1U);          assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, u4, 4U));
+	assert(mpss_pdc_parse_get_feature_ind(tlvs, pos, &pf));
+	assert(pf.valid && pf.err == 0U && pf.has_token && pf.ind_token == 0x50440001U);
+	assert(pf.sel == 3 && pf.car == 12 && pf.flex == 1 && pf.ref == 1);
+	assert(mpss_pdc_feat_needs_set(&pf));
+	for (uint32_t cut = 0U; cut < pos; cut++) {
+		struct mpss_pdc_feat tmp;
+		if (cut == 5U || cut == 12U || cut == 19U || cut == 26U || cut == 30U) {
+			/* Valid complete prefix of TLVs after mandatory 0x01 */
+			assert(mpss_pdc_parse_get_feature_ind(tlvs, cut, &tmp));
+		} else {
+			assert(!mpss_pdc_parse_get_feature_ind(tlvs, cut, &tmp));
+		}
+	}
+
+	/* 4. End-to-end dual-slot state machine (Slot 0: 3/1/1->0/0/0 incl. IND-before-RESP; Slot 1: already 0/0/0) */
+	struct mpss_pdc_guard st;
+	mpss_pdc_guard_reset(&st);
+	assert(mpss_pdc_guard_eval(&st, true, false, 1000ULL) == MPSS_PDC_ACT_NONE);
+	assert(mpss_pdc_guard_eval(&st, true, true,  1000ULL) == MPSS_PDC_ACT_PRE_GET);
+	uint16_t txn0 = st.pending_txn;
+	uint32_t tok0 = st.pending_tok;
+	uint16_t res = 1U, err = 1U;
+	uint8_t slot = 9U;
+	bool sdone = false;
+	/* RESP OK */
+	pos = 0U; assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(mpss_pdc_guard_on_rsp(&st, txn0, QMI_PDC_GET_FEATURE, tlvs, pos, 1010ULL, &res, &err));
+	assert(res == 0U && st.inflight && st.resp_rx);
+	/* IND 0x002D for slot 0: sel=3, flex=1, ref=1 -> moves to SET */
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err2, 2U));
+	m4_wr_le32(u4, tok0); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	m4_wr_le32(u4, 3U);   assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x11U, u4, 4U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, &b1, 1U));
+	m4_wr_le32(u4, 1U);   assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, u4, 4U));
+	assert(mpss_pdc_guard_on_ind(&st, QMI_PDC_GET_FEATURE, tlvs, pos, 1020ULL, &slot, &err, &sdone));
+	assert(slot == 0U && err == 0U && !sdone && st.phase == MPSS_PDC_P_SET);
+
+	/* SET slot 0: out-of-order IND arrives BEFORE RESP; subsequent RESP is ignored cleanly */
+	assert(mpss_pdc_guard_eval(&st, true, true, 1025ULL) == MPSS_PDC_ACT_SET);
+	uint16_t txn1 = st.pending_txn;
+	uint32_t tok1 = st.pending_tok;
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err2, 2U));
+	m4_wr_le32(u4, tok1); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	assert(mpss_pdc_guard_on_ind(&st, QMI_PDC_SET_FEATURE, tlvs, pos, 1030ULL, &slot, &err, &sdone));
+	assert(slot == 0U && err == 0U && st.set_done[0] && st.phase == MPSS_PDC_P_POST_GET);
+	pos = 0U; assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(!mpss_pdc_guard_on_rsp(&st, txn1, QMI_PDC_SET_FEATURE, tlvs, pos, 1035ULL, &res, &err));
+
+	/* POST_GET slot 0 -> 3/0/0 (sel=3 preserved!) -> advances to slot 1 PRE_GET */
+	assert(mpss_pdc_guard_eval(&st, true, true, 1040ULL) == MPSS_PDC_ACT_POST_GET);
+	uint32_t tok2 = st.pending_tok;
+	uint8_t b0 = 0U;
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err2, 2U));
+	m4_wr_le32(u4, tok2); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	m4_wr_le32(u4, 3U);   assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x11U, u4, 4U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, &b0, 1U));
+	m4_wr_le32(u4, 0U);   assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, u4, 4U));
+	assert(mpss_pdc_guard_on_ind(&st, QMI_PDC_GET_FEATURE, tlvs, pos, 1050ULL, &slot, &err, &sdone));
+	assert(slot == 0U && sdone && st.slot_idx == 1U && st.phase == MPSS_PDC_P_PRE_GET);
+
+	/* Slot 1 PRE_GET returns 3/0/0 (flex/ref already off -> skips SET!) -> DONE */
+	assert(mpss_pdc_guard_eval(&st, true, true, 1060ULL) == MPSS_PDC_ACT_PRE_GET);
+	uint32_t tok3 = st.pending_tok;
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err2, 2U));
+	m4_wr_le32(u4, tok3); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	m4_wr_le32(u4, 3U);   assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x11U, u4, 4U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, &b0, 1U));
+	m4_wr_le32(u4, 0U);   assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, u4, 4U));
+	assert(mpss_pdc_guard_on_ind(&st, QMI_PDC_GET_FEATURE, tlvs, pos, 1070ULL, &slot, &err, &sdone));
+	assert(slot == 1U && sdone && !st.set_needed[1] && st.phase == MPSS_PDC_P_DONE);
+
+	/* Snapshot & hw.nx789j_mpss_m2 formatting */
+	struct mpss_m2_state m2;
+	memset(&m2, 0, sizeof(m2));
+	mpss_pdc_fill_snap(&st, true, &m2.pdc);
+	char mbuf[896];
+	mpss_m2_format_summary(&m2, mbuf, sizeof(mbuf));
+	assert(strstr(mbuf, "pdc(st=done,s0=3/1/1->3/0/0,s1=3/0/0->3/0/0,fb=0x0,r=0)") != NULL);
+	mpss_pdc_fill_snap(&st, false, &m2.pdc);
+	mpss_m2_format_summary(&m2, mbuf, sizeof(mbuf));
+	assert(strstr(mbuf, "pdc(st=off)") != NULL);
+
+	/* 5. 3-TLV -> 2-TLV fallback on INVALID_ARG + Slot 1 non-fatal skip + timeout/SSR reset */
+	mpss_pdc_guard_reset(&st);
+	assert(mpss_pdc_guard_eval(&st, true, true, 2000ULL) == MPSS_PDC_ACT_PRE_GET);
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err2, 2U));
+	m4_wr_le32(u4, st.pending_tok); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	m4_wr_le32(u4, 3U);             assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x11U, u4, 4U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, &b1, 1U));
+	m4_wr_le32(u4, 1U);             assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, u4, 4U));
+	assert(mpss_pdc_guard_on_ind(&st, QMI_PDC_GET_FEATURE, tlvs, pos, 2010ULL, &slot, &err, &sdone));
+	assert(mpss_pdc_guard_eval(&st, true, true, 2020ULL) == MPSS_PDC_ACT_SET);
+	uint8_t err_inv[2] = { 0x10U, 0x00U };
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err_inv, 2U));
+	m4_wr_le32(u4, st.pending_tok); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	assert(mpss_pdc_guard_on_ind(&st, QMI_PDC_SET_FEATURE, tlvs, pos, 2030ULL, &slot, &err, &sdone));
+	assert(st.refresh_fallback[0] && st.phase == MPSS_PDC_P_SET && !st.inflight);
+	assert(mpss_pdc_guard_eval(&st, true, true, 2030ULL) == MPSS_PDC_ACT_SET);
+	uint8_t err_ne[2] = { 0x1AU, 0x00U }; /* NO_EFFECT -> accepted as OK */
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err_ne, 2U));
+	m4_wr_le32(u4, st.pending_tok); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	assert(mpss_pdc_guard_on_ind(&st, QMI_PDC_SET_FEATURE, tlvs, pos, 2040ULL, &slot, &err, &sdone));
+	assert(st.set_done[0] && st.phase == MPSS_PDC_P_POST_GET);
+	/* POST_GET timeout must NOT fail the guard; advances cleanly to Slot 1 */
+	assert(mpss_pdc_guard_eval(&st, true, true, 2050ULL) == MPSS_PDC_ACT_POST_GET);
+	assert(mpss_pdc_guard_eval(&st, true, true, 2050ULL + MPSS_PDC_STEP_TMO_MS) == MPSS_PDC_ACT_NONE);
+	assert(st.slot_idx == 1U && st.phase == MPSS_PDC_P_PRE_GET);
+	/* Slot 1 NOT_SUPPORTED -> skipped cleanly -> DONE */
+	assert(mpss_pdc_guard_eval(&st, true, true, 5000ULL) == MPSS_PDC_ACT_PRE_GET);
+	uint8_t err_ns[2] = { 0x5EU, 0x00U };
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, err_ns, 2U));
+	m4_wr_le32(u4, st.pending_tok); assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, u4, 4U));
+	assert(mpss_pdc_guard_on_ind(&st, QMI_PDC_GET_FEATURE, tlvs, pos, 5010ULL, &slot, &err, &sdone));
+	assert(st.slot_skipped[1] && st.phase == MPSS_PDC_P_DONE);
+
+	/* Bounded retry -> non-fatal GIVE_UP on persistent timeout + SSR reset */
+	mpss_pdc_guard_reset(&st);
+	uint64_t t = 10000ULL;
+	for (uint32_t r = 0U; r < MPSS_PDC_MAX_RETRIES; r++) {
+		assert(mpss_pdc_guard_eval(&st, true, true, t) == MPSS_PDC_ACT_PRE_GET);
+		t += MPSS_PDC_STEP_TMO_MS;
+		assert(mpss_pdc_guard_eval(&st, true, true, t) == MPSS_PDC_ACT_TIMEOUT_RETRY);
+		t += MPSS_PDC_RETRY_BACKOFF_MS;
+	}
+	assert(mpss_pdc_guard_eval(&st, true, true, t) == MPSS_PDC_ACT_PRE_GET);
+	t += MPSS_PDC_STEP_TMO_MS;
+	assert(mpss_pdc_guard_eval(&st, true, true, t) == MPSS_PDC_ACT_GIVE_UP);
+	assert(st.phase == MPSS_PDC_P_FAILED);
+	mpss_pdc_guard_reset(&st);
+	assert(st.phase == MPSS_PDC_P_PRE_GET && st.slot_idx == 0U && st.retries == 0U);
+	/* TX error backoff on PRE_GET & graceful slot advance on POST_GET */
+	assert(mpss_pdc_guard_eval(&st, true, true, 20000ULL) == MPSS_PDC_ACT_PRE_GET);
+	mpss_pdc_guard_on_tx_err(&st, 20005ULL);
+	assert(!st.inflight && st.retries == 1U && st.next_try_ms == 20005ULL + MPSS_PDC_RETRY_BACKOFF_MS);
+	st.phase = MPSS_PDC_P_POST_GET;
+	st.slot_idx = 0U;
+	mpss_pdc_guard_on_tx_err(&st, 21100ULL);
+	assert(st.slot_idx == 1U && st.phase == MPSS_PDC_P_PRE_GET);
+
+	printf("  [PASS] Wave 104 QMI_PDC guard (0x002D/0x002E codecs, NO TLV 0x12, bb=0 gate, fallback, SSR reset)\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2680,6 +2890,7 @@ main(int argc, char **argv)
 	test_w17_4thread_tsan_concurrent_m2_ro();
 	test_w20_bb_passive_dms_uim_observer();
 	test_w22_tftp_log_filter_compact_and_errors();
+	test_w104_pdc_guard_codecs_and_sm();
 	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -2786,6 +2997,15 @@ def check_static_invariants() -> None:
     assert "memset(m2_stats.uim.card.slot1_first_usim.aid, 0," in code
     assert "QMI_IMS_ERR_INVALID_TLV" in code and "mpss_ims_encode_imss_set_disable_keep_volte_ex(" in code
     assert "mpss_ims_should_step(" in in_loop
+    # Wave-104 invariants: zero-LUN5 QMI_PDC guard gated to bb=1, outside yield, NEVER encodes TLV 0x12 (carrier)
+    assert "QMI_SVC_PDC" in code and "QMI_PDC_GET_FEATURE" in code and "QMI_PDC_SET_FEATURE" in code
+    assert "mpss_pdc_should_step(" in in_loop and "mpss_pdc_guard_step(" in in_loop
+    assert in_loop.index("mpss_pdc_guard_step(") < in_loop.index("mpss_m2_bb_should_yield_qmi(")
+    pdc_enc_idx = code.index("mpss_pdc_encode_set_feature_disable(")
+    pdc_enc_end = code.index("mpss_pdc_parse_get_feature_ind(", pdc_enc_idx)
+    assert "0x11U" not in code[pdc_enc_idx:pdc_enc_end] and "0x12U" not in code[pdc_enc_idx:pdc_enc_end], (
+        "Wave-104 CRITICAL invariant: QMI_PDC_SET_FEATURE must NEVER encode TLV 0x11 (selection_mode) or 0x12 (carrier)!"
+    )
     assert "passive DMS id observed: ok=0x%x mfr=%s model=%s rev=%s" in code
     ipa_blk = in_loop[in_loop.index("if (ctx->ipa_hw_started) {"):]
     assert ipa_blk.index("m1_ipa_sync_pdp_state(ctx);") < ipa_blk.index("hakios_ipa_poll();"), (

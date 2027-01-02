@@ -6077,6 +6077,7 @@ struct mpss_m1_ssreq {
 	uint32_t          last_client_id;
 	uint32_t          last_reason;
 	uint16_t          ind_txn;
+	uint64_t          rx_elapsed_ms;
 };
 
 static void
@@ -6142,9 +6143,9 @@ mpss_m1_ssreq_handle_req(struct mpss_m1_ssreq *s, uint32_t src_node, uint32_t sr
 		s->periph_restart_req = true;
 		ind_status = QMI_SSREQ_STATUS_SERVED;
 		snprintf(lbuf, sizeof(lbuf),
-		    "mpss-m1:   ssreq PERIPHERAL_RESTART (src=%u:%u cid=%u reason=0x%x has_res=%u tlv=%u hex=%s) -> SERVED (queuing bounded SSR)\n",
-		    src_node, src_port, ss_cid, res_code, has_res_tlv ? 1U : 0U, tlv_len,
-		    hexbuf[0] != '\0' ? hexbuf : "-");
+		    "mpss-m1:   ssreq PERIPHERAL_RESTART (+%llu ms, src=%u:%u cid=%u reason=0x%x has_res=%u tlv=%u hex=%s) -> SERVED (queuing bounded SSR)\n",
+		    (unsigned long long)s->rx_elapsed_ms, src_node, src_port, ss_cid, res_code,
+		    has_res_tlv ? 1U : 0U, tlv_len, hexbuf[0] != '\0' ? hexbuf : "-");
 		m1_log_line(s->log, s->ctx, lbuf);
 	} else {
 		(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 1U);
@@ -7643,6 +7644,33 @@ mpss_m2_sub1_phase_short(const struct mpss_m2_selfcheck *h)
 	}
 }
 
+struct mpss_pdc_snap {
+	bool    valid;
+	uint8_t phase;
+	uint8_t retries;
+	uint8_t fallback_mask;
+	int8_t  b_sel[2];
+	int8_t  b_flex[2];
+	int8_t  b_ref[2];
+	int8_t  a_sel[2];
+	int8_t  a_flex[2];
+	int8_t  a_ref[2];
+};
+
+static inline const char *
+mpss_pdc_phase_short(uint8_t p)
+{
+	switch (p) {
+	case 0U: return "idle";
+	case 1U: return "pre";
+	case 2U: return "set";
+	case 3U: return "post";
+	case 4U: return "done";
+	case 5U: return "fail";
+	default: return "unk";
+	}
+}
+
 struct mpss_m2_state {
 	bool                             active;
 	bool                             bb_bridge_active;
@@ -7655,6 +7683,7 @@ struct mpss_m2_state {
 	struct mpss_m2_uim_state         uim;
 	struct mpss_m2_nas_state         nas;
 	struct mpss_m2_selfcheck         health;
+	struct mpss_pdc_snap             pdc;
 };
 
 static const char *
@@ -8785,8 +8814,23 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 	}
 
 	const struct mpss_m2_selfcheck *h = &m2->health;
+	const struct mpss_pdc_snap *p = &m2->pdc;
 	uint32_t leak_cnt = mpss_m2_selfcheck_leak_count(h);
 	uint32_t chk_ok = mpss_m2_selfcheck_is_ok(h) ? 1U : 0U;
+	char pdc_s[72];
+
+	if (p->valid) {
+		snprintf(pdc_s, sizeof(pdc_s),
+		    "st=%s,s0=%d/%d/%d->%d/%d/%d,s1=%d/%d/%d->%d/%d/%d,fb=0x%x,r=%u",
+		    mpss_pdc_phase_short(p->phase),
+		    (int)p->b_sel[0], (int)p->b_flex[0], (int)p->b_ref[0],
+		    (int)p->a_sel[0], (int)p->a_flex[0], (int)p->a_ref[0],
+		    (int)p->b_sel[1], (int)p->b_flex[1], (int)p->b_ref[1],
+		    (int)p->a_sel[1], (int)p->a_flex[1], (int)p->a_ref[1],
+		    (unsigned)p->fallback_mask, (unsigned)p->retries);
+	} else {
+		m1_strlcpy(pdc_s, "st=off", sizeof(pdc_s));
+	}
 
 	snprintf(buf, cap,
 	    "active=%u prov_en=%u dms_on=%u/%u/%d bb=%u "
@@ -8794,7 +8838,7 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 	    "nas(ok=%u,reg=%u/%s,cs=%u,ps=%u,rat=%s,plmn=%s,oper=%s,srv=g%u/w%u/l%u/n%u,dom=%u,endc=%u/%u,lte=%s,nr=%s,rx=%u/%u/%u) "
 	    "chk(ok=%u,proxy=0x%x/ho%u/fb%u/r%u/ce0=%u,sub1=%s/%d->%d/sk%u,ssr=%u/%u/hr%u,dark=%u/ipm%u,leak=%u/glq%u/glf%u/glt%u/glr%u/rmt%u/%u/tftp%u/%u/%u) "
 	    "guard(efs_fsg_ro=%u,efs_rollbacks=%u,efs_rb_err=%u,efs_fsg_ro_rejects=%u,gl_starve_recov=%u,gl_stale_evict=%u) "
-	    "hs(re=%u,ok=%u,er=%u)",
+	    "hs(re=%u,ok=%u,er=%u) pdc(%s)",
 	    m2->active ? 1U : 0U, u->prov_enabled ? 1U : 0U,
 	    m2->dms_online_enabled ? 1U : 0U, m2->dms_online_attempted ? 1U : 0U, m2->dms_online_rc,
 	    m2->bb_bridge_active ? 1U : 0U,
@@ -8825,7 +8869,7 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 	    h->rmtfs_open, h->rmtfs_reaps, h->tftp_active, h->tftp_pend_err, h->tftp_stall_resets,
 	    h->efs_fsg_ro ? 1U : 0U, h->efs_rollbacks, h->efs_rb_err,
 	    h->efs_fsg_ro_rejects, h->gl_starve_recov, h->gl_stale_evict,
-	    u->hotswap_rearm_cnt, u->prov_ok_cnt, u->prov_err_cnt);
+	    u->hotswap_rearm_cnt, u->prov_ok_cnt, u->prov_err_cnt, pdc_s);
 }
 
 /* ---- M4 DPM/WDA/WDS QMAP sync, standalone cellular smoke & M3 readiness pure-logic helpers ---- */
@@ -9888,9 +9932,9 @@ mpss_ims_encode_imss_set_disable_keep_volte_ex(bool disable_sms, uint8_t *out, u
 	/*
 	 * Explicitly keep TLV 0x10 (VoLTE) = 1 so carrier_policy.xml never drops to CS_ONLY,
 	 * set TLV 0x18 (IMS Service Enabled) = 0 to deregister Modem ims_task and remove
-	 * qpdplnet DL IPA filters so AP CommCenter/libIPTelephony owns pdp_ip1 SIP/RTP, and
-	 * when disable_sms is true also set TLV 0x1A (IMS SMS Service Enable) = 0 so SM8750
-	 * MPSS WMS stops rejecting 3GPP NAS WMS 0x0020 sends with err=0x0038.
+	 * qpdplnet DL IPA filters so AP CommCenter / libIPTelephony owns pdp_ip1 SIP/RTP,
+	 * and when disable_sms is true also set TLV 0x1A (IMS SMS Service Enable) = 0 so
+	 * SM8750 MPSS WMS stops rejecting 3GPP NAS WMS 0x0020.
 	 */
 	if (!m1_tlv_put(out, cap, &pos, 0x10U, &volte_on, 1U) ||
 	    !m1_tlv_put(out, cap, &pos, 0x18U, &ims_off, 1U)) {
@@ -10340,6 +10384,9 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 		st->imss_before = info;
 		if (parsed && info.valid) {
 			st->set_needed = (info.ims_en != 0 || info.sms > 0);
+			if (!st->set_needed) {
+				st->imss_after = info;
+			}
 			if (st->skip_imsa) {
 				st->phase = st->set_needed ? MPSS_IMS_P_IMSS_SET : MPSS_IMS_P_DONE;
 			} else {
@@ -10394,6 +10441,9 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 		parsed = mpss_ims_parse_imsa_svc_rsp(tlvs, tlv_len, &st->imsa_before);
 		res = st->imsa_before.svc_res;
 		err = st->imsa_before.svc_err;
+		if (!st->set_needed) {
+			st->imsa_after = st->imsa_before;
+		}
 		st->phase = st->set_needed ? MPSS_IMS_P_IMSS_SET : MPSS_IMS_P_DONE;
 		break;
 	case MPSS_IMS_P_IMSS_SET:
@@ -10828,6 +10878,598 @@ mpss_m2_bb_passive_observe_rx(struct mpss_bb_passive_obs *obs, bool is_dms, bool
 		*changed_mask_out = chg;
 	}
 	return chg != 0U;
+}
+
+/* ---- Wave-104: Zero-LUN5 Runtime QMI_PDC Guard (svc=36 / 0x24, disable MCFG hot-swap SSR) ---- */
+
+#define QMI_SVC_PDC                    36U     /* 0x24 Persistent Device Configuration (ver=1, inst=0) */
+#define QRTR_LOCAL_PORT_PDC            0x401CU
+
+#define QMI_PDC_GET_FEATURE            0x002DU
+#define QMI_PDC_SET_FEATURE            0x002EU
+
+#define QMI_PDC_ERR_NONE               0x0000U
+#define QMI_PDC_ERR_INTERNAL           0x0003U
+#define QMI_PDC_ERR_INVALID_ARG        0x0010U
+#define QMI_PDC_ERR_INVALID_TLV        0x0011U
+#define QMI_PDC_ERR_NO_EFFECT          0x001AU
+#define QMI_PDC_ERR_INVALID_ID         0x0029U
+#define QMI_PDC_ERR_NOT_SUPPORTED      0x005EU
+
+#define QMI_PDC_SEL_DISABLED           0U
+#define QMI_PDC_REFRESH_DISABLED       0U
+#define MPSS_PDC_MAX_SLOTS             2U
+#define MPSS_PDC_STEP_TMO_MS           2500ULL
+#define MPSS_PDC_RETRY_BACKOFF_MS      1000ULL
+#define MPSS_PDC_MAX_RETRIES           3U
+
+struct mpss_pdc_feat {
+	bool     valid;
+	bool     has_token;
+	uint16_t err;
+	uint32_t ind_token;
+	int32_t  sel;   /* -1 absent, 0=DISABLED, 1=IIN, 2=IMSI, 3=HYBRID */
+	int32_t  car;   /* -1 absent, carrier enum (telemetry only; NEVER written back) */
+	int8_t   flex;  /* -1 absent, 0=DISABLED, 1=ENABLED */
+	int32_t  ref;   /* -1 absent, 0=DISABLED, 1=ENABLED */
+};
+
+enum mpss_pdc_phase {
+	MPSS_PDC_P_IDLE = 0,
+	MPSS_PDC_P_PRE_GET,
+	MPSS_PDC_P_SET,
+	MPSS_PDC_P_POST_GET,
+	MPSS_PDC_P_DONE,
+	MPSS_PDC_P_FAILED,
+};
+
+enum mpss_pdc_action {
+	MPSS_PDC_ACT_NONE = 0,
+	MPSS_PDC_ACT_PRE_GET,
+	MPSS_PDC_ACT_SET,
+	MPSS_PDC_ACT_POST_GET,
+	MPSS_PDC_ACT_TIMEOUT_RETRY,
+	MPSS_PDC_ACT_DONE_OK,
+	MPSS_PDC_ACT_GIVE_UP,
+};
+
+struct mpss_pdc_guard {
+	enum mpss_pdc_phase  phase;
+	uint8_t              slot_idx;
+	bool                 inflight;
+	bool                 resp_rx;
+	bool                 set_needed[MPSS_PDC_MAX_SLOTS];
+	bool                 set_done[MPSS_PDC_MAX_SLOTS];
+	bool                 slot_skipped[MPSS_PDC_MAX_SLOTS];
+	bool                 refresh_fallback[MPSS_PDC_MAX_SLOTS];
+	uint8_t              retries;
+	uint16_t             pending_txn;
+	uint16_t             next_txn;
+	uint32_t             pending_tok;
+	uint32_t             next_tok;
+	uint64_t             step_sent_ms;
+	uint64_t             next_try_ms;
+	struct mpss_pdc_feat before[MPSS_PDC_MAX_SLOTS];
+	struct mpss_pdc_feat after[MPSS_PDC_MAX_SLOTS];
+};
+
+static void
+mpss_pdc_feat_init(struct mpss_pdc_feat *f)
+{
+	if (f == NULL) {
+		return;
+	}
+	memset(f, 0, sizeof(*f));
+	f->err = 0xFFFFU;
+	f->sel = -1;
+	f->car = -1;
+	f->flex = -1;
+	f->ref = -1;
+}
+
+static void
+mpss_pdc_guard_reset(struct mpss_pdc_guard *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+	st->phase = MPSS_PDC_P_PRE_GET;
+	st->slot_idx = 0U;
+	for (uint8_t s = 0U; s < MPSS_PDC_MAX_SLOTS; s++) {
+		mpss_pdc_feat_init(&st->before[s]);
+		mpss_pdc_feat_init(&st->after[s]);
+	}
+}
+
+static inline bool
+mpss_pdc_should_step(bool pdc_guard_en, bool glink_open, bool glink_broken,
+    bool bb_bridge_active, bool ready_published, bool dms_online, bool ims_settled,
+    bool pdc_found, bool ssr_online_hold)
+{
+	/*
+	 * Strictly gated to bb=1 (never runs in bb=0 standalone read-only mode) AND
+	 * deferred until modem_ready=1, DMS ONLINE, and cold-boot IMS quiesce have
+	 * completed so factory TFTP MBN loading and VoLTE/IMSS setup are never disturbed.
+	 */
+	if (!pdc_guard_en || !glink_open || glink_broken || !bb_bridge_active ||
+	    !ready_published || !dms_online || !ims_settled || !pdc_found || ssr_online_hold) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+mpss_pdc_feat_needs_set(const struct mpss_pdc_feat *f)
+{
+	if (f == NULL || !f->valid || f->err != QMI_PDC_ERR_NONE) {
+		return false;
+	}
+	/* Only disable flex_mapping (0x13) and refresh_mode (0x14); NEVER disable selection_mode (0x11) */
+	return (f->flex > 0) || (f->ref > 0);
+}
+
+static inline bool
+mpss_pdc_is_nonfatal_slot1_err(uint16_t err)
+{
+	return err == QMI_PDC_ERR_INVALID_ARG || err == QMI_PDC_ERR_NOT_SUPPORTED ||
+	    err == QMI_PDC_ERR_INVALID_ID;
+}
+
+static inline bool
+mpss_pdc_is_refresh_fallback_err(uint16_t err)
+{
+	return err == QMI_PDC_ERR_INVALID_ARG || err == QMI_PDC_ERR_INVALID_TLV ||
+	    err == QMI_PDC_ERR_NOT_SUPPORTED || err == QMI_PDC_ERR_INTERNAL;
+}
+
+static bool
+mpss_pdc_encode_get_feature(uint32_t slot_id, uint32_t ind_token,
+    uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t u4[4];
+
+	if (out == NULL || len_out == NULL || cap < 21U || slot_id >= MPSS_PDC_MAX_SLOTS) {
+		return false;
+	}
+	m4_wr_le32(u4, slot_id);
+	if (!m1_tlv_put(out, cap, &pos, 0x01U, u4, 4U)) {
+		return false;
+	}
+	m4_wr_le32(u4, ind_token);
+	if (!m1_tlv_put(out, cap, &pos, 0x10U, u4, 4U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_pdc_encode_set_feature_disable(uint32_t slot_id, uint32_t ind_token, bool disable_refresh,
+    uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t u4[4];
+	uint8_t flex_off = 0U;
+	uint32_t need = disable_refresh ? 32U : 25U;
+
+	if (out == NULL || len_out == NULL || cap < need || slot_id >= MPSS_PDC_MAX_SLOTS) {
+		return false;
+	}
+	/*
+	 * Disable ONLY flex-mapping (0x13=0) and slot refresh (0x14=0) in volatile RAM EFS
+	 * (ZERO physical LUN 5 writes).
+	 * CRITICAL (real-silicon & qdsp6m.qdb mcfg_setting.c:L1239 + mcfg_utils.c:L1987 verified):
+	 *   NX789J factory NV carries carrier=0 (OPEN_MARKET); sending selection_mode=0 (TLV 0x11)
+	 *   or carrier=0 (TLV 0x12) hits "selection disable with openmkt selection, remove remote mbns",
+	 *   which deactivates active CN VoLTE/hVoLTE MBNs (breaking IMSS err=54, pdp_ip1 & SUB 1).
+	 *   Omitting BOTH TLV 0x11 and TLV 0x12 preserves 100% of factory carrier MBNs while routing
+	 *   hot-swap through mcfg_stm_mcentric.c:L780/L1024 ("flex mapping/refresh disabled, send continue").
+	 */
+	m4_wr_le32(u4, slot_id);
+	if (!m1_tlv_put(out, cap, &pos, 0x01U, u4, 4U)) {
+		return false;
+	}
+	m4_wr_le32(u4, ind_token);
+	if (!m1_tlv_put(out, cap, &pos, 0x10U, u4, 4U)) {
+		return false;
+	}
+	if (!m1_tlv_put(out, cap, &pos, 0x13U, &flex_off, 1U)) {
+		return false;
+	}
+	if (disable_refresh) {
+		m4_wr_le32(u4, QMI_PDC_REFRESH_DISABLED);
+		if (!m1_tlv_put(out, cap, &pos, 0x14U, u4, 4U)) {
+			return false;
+		}
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_pdc_parse_get_feature_ind(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_pdc_feat *out)
+{
+	uint32_t off = 0U;
+	bool saw_err = false;
+
+	if (out == NULL) {
+		return false;
+	}
+	mpss_pdc_feat_init(out);
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL)) {
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (t == 0x01U && (l == 2U || l == 4U)) {
+			saw_err = true;
+			out->err = (l == 2U) ? m2_le16(tlvs + off + 3U) :
+			    (uint16_t)(m4_le32(tlvs + off + 3U) & 0xFFFFU);
+		} else if (t == 0x10U && l == 4U) {
+			out->has_token = true;
+			out->ind_token = m4_le32(tlvs + off + 3U);
+		} else if (t == 0x11U && l == 4U) {
+			out->sel = (int32_t)m4_le32(tlvs + off + 3U);
+		} else if (t == 0x12U && l == 4U) {
+			out->car = (int32_t)m4_le32(tlvs + off + 3U);
+		} else if (t == 0x13U && l == 1U) {
+			out->flex = (int8_t)(tlvs[off + 3U] != 0U ? 1 : 0);
+		} else if (t == 0x14U && l == 4U) {
+			out->ref = (int32_t)m4_le32(tlvs + off + 3U);
+		}
+		off += 3U + (uint32_t)l;
+	}
+	out->valid = saw_err;
+	return saw_err;
+}
+
+static bool
+mpss_pdc_parse_set_feature_ind(const uint8_t *tlvs, uint32_t tlv_len,
+    uint16_t *err_out, bool *has_tok_out, uint32_t *tok_out)
+{
+	uint32_t off = 0U;
+	bool saw_err = false;
+	uint16_t err = 0xFFFFU;
+	bool has_tok = false;
+	uint32_t tok = 0U;
+
+	if (err_out != NULL) *err_out = 0xFFFFU;
+	if (has_tok_out != NULL) *has_tok_out = false;
+	if (tok_out != NULL) *tok_out = 0U;
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL)) {
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (t == 0x01U && (l == 2U || l == 4U)) {
+			saw_err = true;
+			err = (l == 2U) ? m2_le16(tlvs + off + 3U) :
+			    (uint16_t)(m4_le32(tlvs + off + 3U) & 0xFFFFU);
+		} else if (t == 0x10U && l == 4U) {
+			has_tok = true;
+			tok = m4_le32(tlvs + off + 3U);
+		}
+		off += 3U + (uint32_t)l;
+	}
+	if (err_out != NULL) *err_out = err;
+	if (has_tok_out != NULL) *has_tok_out = has_tok;
+	if (tok_out != NULL) *tok_out = tok;
+	return saw_err;
+}
+
+static void
+mpss_pdc_advance_slot(struct mpss_pdc_guard *st)
+{
+	st->inflight = false;
+	st->resp_rx = false;
+	st->pending_txn = 0U;
+	st->pending_tok = 0U;
+	if (st->slot_idx + 1U < MPSS_PDC_MAX_SLOTS) {
+		st->slot_idx++;
+		st->phase = MPSS_PDC_P_PRE_GET;
+	} else {
+		st->phase = MPSS_PDC_P_DONE;
+	}
+}
+
+static enum mpss_pdc_action
+mpss_pdc_issue_step(struct mpss_pdc_guard *st, enum mpss_pdc_action act, uint64_t now)
+{
+	st->inflight = true;
+	st->resp_rx = false;
+	st->step_sent_ms = now;
+	st->pending_txn = (uint16_t)(0x5400U + (++st->next_txn & 0x00FFU));
+	st->pending_tok = 0x50440000U | (++st->next_tok & 0xFFFFU);
+	return act;
+}
+
+static enum mpss_pdc_action
+mpss_pdc_guard_eval(struct mpss_pdc_guard *st, bool enabled, bool pdc_found, uint64_t now)
+{
+	if (st == NULL || !enabled || st->phase == MPSS_PDC_P_IDLE ||
+	    st->phase == MPSS_PDC_P_DONE || st->phase == MPSS_PDC_P_FAILED) {
+		return MPSS_PDC_ACT_NONE;
+	}
+	if (st->inflight) {
+		if (now >= st->step_sent_ms && (now - st->step_sent_ms) >= MPSS_PDC_STEP_TMO_MS) {
+			st->inflight = false;
+			st->resp_rx = false;
+			st->pending_txn = 0U;
+			st->pending_tok = 0U;
+			if (st->phase == MPSS_PDC_P_POST_GET) {
+				/* SET already succeeded; never let telemetry readback fail the guard */
+				mpss_pdc_advance_slot(st);
+				return (st->phase == MPSS_PDC_P_DONE) ? MPSS_PDC_ACT_DONE_OK : MPSS_PDC_ACT_NONE;
+			}
+			if (st->retries < MPSS_PDC_MAX_RETRIES) {
+				st->retries++;
+				st->next_try_ms = now + MPSS_PDC_RETRY_BACKOFF_MS;
+				return MPSS_PDC_ACT_TIMEOUT_RETRY;
+			}
+			if (st->slot_idx > 0U && st->phase == MPSS_PDC_P_PRE_GET) {
+				st->slot_skipped[st->slot_idx] = true;
+				st->phase = MPSS_PDC_P_DONE;
+				return MPSS_PDC_ACT_DONE_OK;
+			}
+			st->phase = MPSS_PDC_P_FAILED;
+			return MPSS_PDC_ACT_GIVE_UP;
+		}
+		return MPSS_PDC_ACT_NONE;
+	}
+	if (!pdc_found || now < st->next_try_ms) {
+		return MPSS_PDC_ACT_NONE;
+	}
+	switch (st->phase) {
+	case MPSS_PDC_P_PRE_GET:
+		return mpss_pdc_issue_step(st, MPSS_PDC_ACT_PRE_GET, now);
+	case MPSS_PDC_P_SET:
+		return mpss_pdc_issue_step(st, MPSS_PDC_ACT_SET, now);
+	case MPSS_PDC_P_POST_GET:
+		return mpss_pdc_issue_step(st, MPSS_PDC_ACT_POST_GET, now);
+	default:
+		return MPSS_PDC_ACT_NONE;
+	}
+}
+
+static void
+mpss_pdc_guard_on_tx_err(struct mpss_pdc_guard *st, uint64_t now)
+{
+	if (st == NULL) {
+		return;
+	}
+	st->inflight = false;
+	st->resp_rx = false;
+	st->pending_txn = 0U;
+	st->pending_tok = 0U;
+	if (st->phase == MPSS_PDC_P_POST_GET) {
+		mpss_pdc_advance_slot(st);
+		st->next_try_ms = now;
+		return;
+	}
+	if (st->retries < MPSS_PDC_MAX_RETRIES) {
+		st->retries++;
+		st->next_try_ms = now + MPSS_PDC_RETRY_BACKOFF_MS;
+	} else if (st->slot_idx > 0U && st->phase == MPSS_PDC_P_PRE_GET) {
+		st->slot_skipped[st->slot_idx] = true;
+		st->phase = MPSS_PDC_P_DONE;
+	} else {
+		st->phase = MPSS_PDC_P_FAILED;
+	}
+}
+
+static bool
+mpss_pdc_guard_on_rsp(struct mpss_pdc_guard *st, uint16_t txn, uint16_t msg_id,
+    const uint8_t *tlvs, uint32_t tlv_len, uint64_t now,
+    uint16_t *res_out, uint16_t *err_out)
+{
+	uint16_t res = 1U, err = 0U;
+	uint16_t expect_msg = 0U;
+
+	if (res_out != NULL) *res_out = 1U;
+	if (err_out != NULL) *err_out = 0U;
+	if (st == NULL || !st->inflight || txn != st->pending_txn) {
+		return false;
+	}
+	if (st->phase == MPSS_PDC_P_PRE_GET || st->phase == MPSS_PDC_P_POST_GET) {
+		expect_msg = QMI_PDC_GET_FEATURE;
+	} else if (st->phase == MPSS_PDC_P_SET) {
+		expect_msg = QMI_PDC_SET_FEATURE;
+	} else {
+		return false;
+	}
+	if (msg_id != expect_msg) {
+		return false;
+	}
+	bool ok = m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+	if (res_out != NULL) *res_out = res;
+	if (err_out != NULL) *err_out = err;
+
+	if (ok && res == 0U) {
+		st->resp_rx = true;
+		return true;
+	}
+
+	/* RESP returned error: no async IND will follow */
+	uint8_t s = st->slot_idx;
+	st->inflight = false;
+	st->resp_rx = false;
+	st->pending_txn = 0U;
+	st->pending_tok = 0U;
+	if (st->phase == MPSS_PDC_P_SET && s < MPSS_PDC_MAX_SLOTS &&
+	    !st->refresh_fallback[s] && mpss_pdc_is_refresh_fallback_err(err)) {
+		st->refresh_fallback[s] = true;
+		st->next_try_ms = now;
+		return true;
+	}
+	if (st->phase == MPSS_PDC_P_PRE_GET && s > 0U && mpss_pdc_is_nonfatal_slot1_err(err)) {
+		st->slot_skipped[s] = true;
+		st->phase = MPSS_PDC_P_DONE;
+		return true;
+	}
+	if (st->phase == MPSS_PDC_P_POST_GET) {
+		mpss_pdc_advance_slot(st);
+		return true;
+	}
+	if (st->retries < MPSS_PDC_MAX_RETRIES) {
+		st->retries++;
+		st->next_try_ms = now + MPSS_PDC_RETRY_BACKOFF_MS;
+	} else {
+		st->phase = MPSS_PDC_P_FAILED;
+	}
+	return true;
+}
+
+static bool
+mpss_pdc_guard_on_ind(struct mpss_pdc_guard *st, uint16_t msg_id,
+    const uint8_t *tlvs, uint32_t tlv_len, uint64_t now,
+    uint8_t *slot_out, uint16_t *err_out, bool *slot_finished_out)
+{
+	if (slot_out != NULL) *slot_out = 0U;
+	if (err_out != NULL) *err_out = 0xFFFFU;
+	if (slot_finished_out != NULL) *slot_finished_out = false;
+	if (st == NULL || !st->inflight || st->slot_idx >= MPSS_PDC_MAX_SLOTS) {
+		return false;
+	}
+	uint8_t s = st->slot_idx;
+
+	if ((st->phase == MPSS_PDC_P_PRE_GET || st->phase == MPSS_PDC_P_POST_GET) &&
+	    msg_id == QMI_PDC_GET_FEATURE) {
+		struct mpss_pdc_feat f;
+		if (!mpss_pdc_parse_get_feature_ind(tlvs, tlv_len, &f)) {
+			return false;
+		}
+		if (f.has_token && st->pending_tok != 0U && f.ind_token != st->pending_tok) {
+			return false;
+		}
+		if (slot_out != NULL) *slot_out = s;
+		if (err_out != NULL) *err_out = f.err;
+		st->inflight = false;
+		st->resp_rx = false;
+		st->pending_txn = 0U;
+		st->pending_tok = 0U;
+		if (st->phase == MPSS_PDC_P_PRE_GET) {
+			st->before[s] = f;
+			if (f.err == QMI_PDC_ERR_NONE) {
+				if (mpss_pdc_feat_needs_set(&f)) {
+					st->set_needed[s] = true;
+					st->phase = MPSS_PDC_P_SET;
+				} else {
+					st->set_needed[s] = false;
+					st->after[s] = f;
+					if (slot_finished_out != NULL) *slot_finished_out = true;
+					mpss_pdc_advance_slot(st);
+				}
+			} else if (s > 0U && mpss_pdc_is_nonfatal_slot1_err(f.err)) {
+				st->slot_skipped[s] = true;
+				if (slot_finished_out != NULL) *slot_finished_out = true;
+				st->phase = MPSS_PDC_P_DONE;
+			} else if (st->retries < MPSS_PDC_MAX_RETRIES) {
+				st->retries++;
+				st->next_try_ms = now + MPSS_PDC_RETRY_BACKOFF_MS;
+			} else {
+				st->phase = MPSS_PDC_P_FAILED;
+			}
+		} else {
+			st->after[s] = f;
+			if (slot_finished_out != NULL) *slot_finished_out = true;
+			mpss_pdc_advance_slot(st);
+		}
+		return true;
+	}
+
+	if (st->phase == MPSS_PDC_P_SET && msg_id == QMI_PDC_SET_FEATURE) {
+		uint16_t err = 0xFFFFU;
+		bool has_tok = false;
+		uint32_t tok = 0U;
+		if (!mpss_pdc_parse_set_feature_ind(tlvs, tlv_len, &err, &has_tok, &tok)) {
+			return false;
+		}
+		if (has_tok && st->pending_tok != 0U && tok != st->pending_tok) {
+			return false;
+		}
+		if (slot_out != NULL) *slot_out = s;
+		if (err_out != NULL) *err_out = err;
+		st->inflight = false;
+		st->resp_rx = false;
+		st->pending_txn = 0U;
+		st->pending_tok = 0U;
+		if (err == QMI_PDC_ERR_NONE || err == QMI_PDC_ERR_NO_EFFECT) {
+			st->set_done[s] = true;
+			st->phase = MPSS_PDC_P_POST_GET;
+		} else if (!st->refresh_fallback[s] && mpss_pdc_is_refresh_fallback_err(err)) {
+			/* Fallback to 1-TLV (flex_mapping=0 only) if refresh_mode=0 is rejected */
+			st->refresh_fallback[s] = true;
+			if (st->before[s].flex <= 0) {
+				st->after[s] = st->before[s];
+				if (slot_finished_out != NULL) *slot_finished_out = true;
+				mpss_pdc_advance_slot(st);
+			} else {
+				st->next_try_ms = now;
+			}
+		} else if (st->retries < MPSS_PDC_MAX_RETRIES) {
+			st->retries++;
+			st->next_try_ms = now + MPSS_PDC_RETRY_BACKOFF_MS;
+		} else {
+			st->phase = MPSS_PDC_P_FAILED;
+		}
+		return true;
+	}
+	return false;
+}
+
+static inline int8_t
+mpss_pdc_clamp_i8(int32_t v)
+{
+	if (v < -1) {
+		return -1;
+	}
+	if (v > 127) {
+		return 127;
+	}
+	return (int8_t)v;
+}
+
+static void
+mpss_pdc_fill_snap(const struct mpss_pdc_guard *st, bool active, struct mpss_pdc_snap *snap)
+{
+	if (snap == NULL) {
+		return;
+	}
+	memset(snap, 0, sizeof(*snap));
+	for (uint8_t s = 0U; s < MPSS_PDC_MAX_SLOTS; s++) {
+		snap->b_sel[s] = -1;
+		snap->b_flex[s] = -1;
+		snap->b_ref[s] = -1;
+		snap->a_sel[s] = -1;
+		snap->a_flex[s] = -1;
+		snap->a_ref[s] = -1;
+	}
+	if (st == NULL || !active) {
+		snap->valid = false;
+		snap->phase = (uint8_t)MPSS_PDC_P_IDLE;
+		return;
+	}
+	snap->valid = true;
+	snap->phase = (uint8_t)st->phase;
+	snap->retries = st->retries;
+	snap->fallback_mask = (uint8_t)((st->refresh_fallback[0] ? 1U : 0U) |
+	    (st->refresh_fallback[1] ? 2U : 0U));
+	for (uint8_t s = 0U; s < MPSS_PDC_MAX_SLOTS; s++) {
+		if (st->before[s].valid) {
+			snap->b_sel[s] = mpss_pdc_clamp_i8(st->before[s].sel);
+			snap->b_flex[s] = st->before[s].flex;
+			snap->b_ref[s] = mpss_pdc_clamp_i8(st->before[s].ref);
+		}
+		if (st->after[s].valid) {
+			snap->a_sel[s] = mpss_pdc_clamp_i8(st->after[s].sel);
+			snap->a_flex[s] = st->after[s].flex;
+			snap->a_ref[s] = mpss_pdc_clamp_i8(st->after[s].ref);
+		}
+	}
 }
 
 #endif /* !HAKIOS_MODEM_M1_HOST_TEST || HAKIOS_MODEM_M2_HOST_TEST */
@@ -11291,6 +11933,11 @@ struct mpss_m1_ctx {
 	uint32_t                 imsa_port;
 	struct mpss_ims_quiesce  ims;
 	struct mpss_ims_quiesce  ims_sub1;
+	bool                     pdc_guard_en;
+	bool                     pdc_found;
+	uint32_t                 pdc_node;
+	uint32_t                 pdc_port;
+	struct mpss_pdc_guard    pdc;
 	struct mpss_proxy_tracker proxy_tr;
 	struct mpss_ssr_tracker  ssr_tr;
 	struct mpss_tftp_guard   tftp_guard;
@@ -13591,6 +14238,159 @@ mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uin
 	}
 }
 
+/* ---- Wave-104: Zero-LUN5 Runtime QMI_PDC Guard runtime driver (svc=36, Slot 0 -> Slot 1) ---- */
+
+static void
+mpss_pdc_log_slot_done(const struct mpss_pdc_guard *st, uint8_t s)
+{
+	const struct mpss_pdc_feat *b = &st->before[s];
+	const struct mpss_pdc_feat *a = &st->after[s];
+
+	if (st->slot_skipped[s]) {
+		say("mpss-pdc:  slot=%u skipped (unavail err=0x%x)\n", (unsigned)s, (unsigned)b->err);
+		return;
+	}
+	say("mpss-pdc:  slot=%u %s: sel %d->%d flex %d->%d ref %d->%d car=%d fb=%u\n",
+	    (unsigned)s, st->set_done[s] ? "guarded" : "already_off",
+	    b->sel, a->sel, (int)b->flex, (int)a->flex, b->ref, a->ref,
+	    b->car, st->refresh_fallback[s] ? 1U : 0U);
+}
+
+static void
+mpss_pdc_guard_step(struct mpss_m1_ctx *ctx, uint64_t now)
+{
+	struct mpss_pdc_guard *st = &ctx->pdc;
+	uint8_t pkt[48];
+	uint32_t plen = 0U;
+	uint16_t msg_id = 0U;
+	enum mpss_pdc_phase prev_phase = st->phase;
+	uint8_t prev_slot = st->slot_idx;
+	enum mpss_pdc_action act = mpss_pdc_guard_eval(st, ctx->pdc_guard_en, ctx->pdc_found, now);
+
+	if (act == MPSS_PDC_ACT_NONE) {
+		return;
+	}
+	if (act == MPSS_PDC_ACT_TIMEOUT_RETRY) {
+		say("mpss-pdc:  slot=%u step=%s timeout -> retry #%u in %llu ms\n",
+		    (unsigned)prev_slot, mpss_pdc_phase_short((uint8_t)prev_phase),
+		    (unsigned)st->retries, (unsigned long long)MPSS_PDC_RETRY_BACKOFF_MS);
+		return;
+	}
+	if (act == MPSS_PDC_ACT_DONE_OK) {
+		if (prev_slot < MPSS_PDC_MAX_SLOTS) {
+			mpss_pdc_log_slot_done(st, prev_slot);
+		}
+		return;
+	}
+	if (act == MPSS_PDC_ACT_GIVE_UP) {
+		say("mpss-pdc:  give_up slot=%u step=%s after %u retries (non-fatal)\n",
+		    (unsigned)prev_slot, mpss_pdc_phase_short((uint8_t)prev_phase),
+		    (unsigned)st->retries);
+		return;
+	}
+
+	memset(pkt, 0, sizeof(pkt));
+	switch (act) {
+	case MPSS_PDC_ACT_PRE_GET:
+	case MPSS_PDC_ACT_POST_GET:
+		msg_id = QMI_PDC_GET_FEATURE;
+		if (!mpss_pdc_encode_get_feature((uint32_t)st->slot_idx, st->pending_tok,
+		    pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_pdc_guard_on_tx_err(st, now);
+			return;
+		}
+		break;
+	case MPSS_PDC_ACT_SET:
+		msg_id = QMI_PDC_SET_FEATURE;
+		if (!mpss_pdc_encode_set_feature_disable((uint32_t)st->slot_idx, st->pending_tok,
+		    !st->refresh_fallback[st->slot_idx], pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_pdc_guard_on_tx_err(st, now);
+			return;
+		}
+		break;
+	default:
+		return;
+	}
+
+	int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_PDC, ctx->pdc_node, ctx->pdc_port,
+	    QMI_FLAG_REQ, st->pending_txn, msg_id, pkt, plen);
+	if (rc != 0) {
+		say("mpss-pdc:  tx err slot=%u step=%s msg=0x%04x rc=%d\n",
+		    (unsigned)st->slot_idx, mpss_pdc_phase_short((uint8_t)st->phase),
+		    (unsigned)msg_id, rc);
+		mpss_pdc_guard_on_tx_err(st, now);
+	}
+}
+
+static void
+mpss_pdc_handle_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t src_port,
+    uint8_t flags, uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len, uint64_t now)
+{
+	struct mpss_pdc_guard *st = &ctx->pdc;
+
+	if (!ctx->pdc_found || src_node != ctx->pdc_node || src_port != ctx->pdc_port) {
+		return;
+	}
+	if (flags == QMI_FLAG_RESP) {
+		enum mpss_pdc_phase prev_phase = st->phase;
+		uint8_t prev_slot = st->slot_idx;
+		bool prev_fb = (prev_slot < MPSS_PDC_MAX_SLOTS) ? st->refresh_fallback[prev_slot] : false;
+		uint16_t res = 1U, err = 0U;
+		if (!mpss_pdc_guard_on_rsp(st, txn, msg_id, tlvs, tlv_len, now, &res, &err)) {
+			return;
+		}
+		if (res != 0U) {
+			say("mpss-pdc:  slot=%u rsp msg=0x%04x res=%u err=0x%x%s\n",
+			    (unsigned)prev_slot, (unsigned)msg_id, (unsigned)res, (unsigned)err,
+			    (!prev_fb && prev_slot < MPSS_PDC_MAX_SLOTS && st->refresh_fallback[prev_slot]) ?
+			    " -> fallback_2tlv" : "");
+			if (prev_phase != MPSS_PDC_P_FAILED && st->phase == MPSS_PDC_P_FAILED) {
+				say("mpss-pdc:  give_up slot=%u after %u retries (non-fatal)\n",
+				    (unsigned)prev_slot, (unsigned)st->retries);
+			}
+		}
+		return;
+	}
+	if (flags == QMI_FLAG_IND) {
+		if (msg_id != QMI_PDC_GET_FEATURE && msg_id != QMI_PDC_SET_FEATURE) {
+			static const char k_phx[] = "0123456789abcdef";
+			char phex[52];
+			uint32_t hlim = (tlvs != NULL) ? ((tlv_len < 24U) ? tlv_len : 24U) : 0U;
+			uint32_t hp = 0U;
+			for (uint32_t hi = 0U; hi < hlim && hp + 2U < sizeof(phex); hi++) {
+				phex[hp++] = k_phx[tlvs[hi] >> 4];
+				phex[hp++] = k_phx[tlvs[hi] & 0x0FU];
+			}
+			phex[hp] = '\0';
+			say("mpss-pdc:  unsolicited IND msg=0x%04x len=%u hex=%s\n",
+			    (unsigned)msg_id, (unsigned)tlv_len, phex[0] ? phex : "-");
+			return;
+		}
+		enum mpss_pdc_phase prev_phase = st->phase;
+		uint8_t slot = 0U;
+		uint16_t err = 0xFFFFU;
+		bool slot_done = false;
+		bool prev_fb = (st->slot_idx < MPSS_PDC_MAX_SLOTS) ? st->refresh_fallback[st->slot_idx] : false;
+		if (!mpss_pdc_guard_on_ind(st, msg_id, tlvs, tlv_len, now, &slot, &err, &slot_done)) {
+			return;
+		}
+		if (err != QMI_PDC_ERR_NONE && err != QMI_PDC_ERR_NO_EFFECT) {
+			say("mpss-pdc:  slot=%u ind msg=0x%04x step=%s err=0x%x%s\n",
+			    (unsigned)slot, (unsigned)msg_id, mpss_pdc_phase_short((uint8_t)prev_phase),
+			    (unsigned)err,
+			    (!prev_fb && slot < MPSS_PDC_MAX_SLOTS && st->refresh_fallback[slot]) ?
+			    " -> fallback_2tlv" : "");
+		}
+		if (slot_done && slot < MPSS_PDC_MAX_SLOTS) {
+			mpss_pdc_log_slot_done(st, slot);
+		}
+		if (prev_phase != MPSS_PDC_P_FAILED && st->phase == MPSS_PDC_P_FAILED) {
+			say("mpss-pdc:  give_up slot=%u after %u retries (non-fatal)\n",
+			    (unsigned)slot, (unsigned)st->retries);
+		}
+	}
+}
+
 static void
 mpss_m1_bb_passive_tap_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t src_port,
     const uint8_t *body, uint32_t len, uint64_t t_boot)
@@ -13637,12 +14437,15 @@ mpss_m1_bb_passive_tap_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t s
 		}
 		redwood_gps_on_dms_op_mode(q->dms_op_mode);
 		if (prev_op != q->dms_op_mode) {
+			uint8_t dflags = (len >= 1U) ? body[0] : 0U;
+			uint16_t dmsg = (len >= 5U) ? m2_le16(body + 3U) : 0U;
 			ctx->dms_transitions++;
 			if (q->dms_op_mode == 0 || prev_op == 0) {
-				say("mpss-m1:   passive DMS op_mode %d(%s) -> %d(%s) (+%llu ms)\n",
+				say("mpss-m1:   passive DMS op_mode %d(%s) -> %d(%s) (+%llu ms, f=%u msg=0x%04x)\n",
 				    prev_op, mpss_m1_dms_op_name(prev_op),
 				    q->dms_op_mode, mpss_m1_dms_op_name(q->dms_op_mode),
-				    (unsigned long long)(now_ms() - t_boot));
+				    (unsigned long long)(now_ms() - t_boot),
+				    (unsigned)dflags, (unsigned)dmsg);
 			}
 		}
 	}
@@ -13776,6 +14579,8 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		} else if (h.dst_port == QRTR_LOCAL_PORT_DHMS && flags == QMI_FLAG_REQ) {
 			mpss_m1_dhms_handle_req(&ctx->dhms, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
 		} else if (h.dst_port == QRTR_LOCAL_PORT_SSREQ && flags == QMI_FLAG_REQ) {
+			uint64_t now_ss = now_ms();
+			ctx->ssreq.rx_elapsed_ms = (now_ss >= t_boot) ? (now_ss - t_boot) : 0ULL;
 			mpss_m1_ssreq_handle_req(&ctx->ssreq, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
 		} else if (h.dst_port == QRTR_LOCAL_PORT_SERVREG) {
 			mpss_m1_servreg_handle_rx(&ctx->servreg, h.src_node, h.src_port, flags, msg_id, tlvs, tlv_len);
@@ -13793,6 +14598,8 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			mpss_ims_handle_rx(ctx, false, h.src_node, h.src_port, flags, txn, msg_id, tlvs, tlv_len, now_ms());
 		} else if (h.dst_port == QRTR_LOCAL_PORT_IMSA) {
 			mpss_ims_handle_rx(ctx, true, h.src_node, h.src_port, flags, txn, msg_id, tlvs, tlv_len, now_ms());
+		} else if (h.dst_port == QRTR_LOCAL_PORT_PDC) {
+			mpss_pdc_handle_rx(ctx, h.src_node, h.src_port, flags, txn, msg_id, tlvs, tlv_len, now_ms());
 		}
 		return;
 	}
@@ -13865,6 +14672,10 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			ctx->imsa_found = true;
 			ctx->imsa_node = node;
 			ctx->imsa_port = port;
+		} else if (svc == QMI_SVC_PDC && node == 0U && !ctx->pdc_found) {
+			ctx->pdc_found = true;
+			ctx->pdc_node = node;
+			ctx->pdc_port = port;
 		}
 		if (mpss_m4_ipa_is_mpss_qmi_server(ctx->ipa_hw_started, svc, inst, node)) {
 			ctx->ipa_mpss_found = true;
@@ -13904,6 +14715,9 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		}
 		if (svc == QMI_SVC_IMSA && ctx->imsa_found && node == ctx->imsa_node && port == ctx->imsa_port) {
 			ctx->imsa_found = false;
+		}
+		if (svc == QMI_SVC_PDC && ctx->pdc_found && node == ctx->pdc_node && port == ctx->pdc_port) {
+			ctx->pdc_found = false;
 		}
 		if (mpss_m2_bb_should_forward_server(ctx->bb_bridge_active, node)) {
 			hakios_bb_bridge_server_del(svc, node, port);
@@ -14083,6 +14897,7 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 		l2_stats.mode = ctx->m2_enabled ? 6U : 5U;
 		if (ctx->m2_enabled || ctx->bb_bridge_active) {
 			m2_stats = ctx->m2;
+			mpss_pdc_fill_snap(&ctx->pdc, ctx->pdc_guard_en, &m2_stats.pdc);
 			memset(m2_stats.uim.card.gw_pri_app.aid, 0, sizeof(m2_stats.uim.card.gw_pri_app.aid));
 			memset(m2_stats.uim.card.gw_sec_app.aid, 0, sizeof(m2_stats.uim.card.gw_sec_app.aid));
 			memset(m2_stats.uim.card.slot0_first_usim.aid, 0, sizeof(m2_stats.uim.card.slot0_first_usim.aid));
@@ -14180,6 +14995,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	uint32_t bb_ipa_arg = 0U;
 	uint32_t bb_ipa_pm = 1U;
 	uint32_t bb_ims_quiesce = 1U;
+	uint32_t bb_pdc_guard = 1U;
 	uint32_t assign_en = 1U, rails_en = 1U, allow_again = 0U, dadawifi = 0U, dadampss = 0U;
 	bool m2_en = (mode == 6U);
 	bool bb_bridge = hakios_bb_bridge_enabled();
@@ -14244,14 +15060,16 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	ipa_en = (bb_ipa_arg != 0U);
 	(void)PE_parse_boot_argn("bb_ipa_pm", &bb_ipa_pm, sizeof(bb_ipa_pm));
 	(void)PE_parse_boot_argn("bb_ims_quiesce", &bb_ims_quiesce, sizeof(bb_ims_quiesce));
+	(void)PE_parse_boot_argn("bb_pdc_guard", &bb_pdc_guard, sizeof(bb_pdc_guard));
 
-	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, bb_dms_online=%u, bb=%u, bb_ipa=%u, bb_ims_q=%u, ZERO LUN5 writes) ===\n",
+	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, bb_dms_online=%u, bb=%u, bb_ipa=%u, bb_ims_q=%u, bb_pdc_g=%u, ZERO LUN5 writes) ===\n",
 	    m2_en ? "M1+M2 RESIDENT+UIM/NAS" : "M1 RESIDENT",
 	    mode, keep, keep ? 0U : timeout_s, ssr_max, dms_poll_s,
 	    uim_prov_eff ? 1U : 0U,
 	    (m2_en && !bb_bridge) ? (dms_online ? 1U : 0U) : 0U,
 	    bb_bridge ? 1U : 0U, ipa_en ? 1U : 0U,
-	    (bb_bridge && bb_ims_quiesce != 0U) ? 1U : 0U);
+	    (bb_bridge && bb_ims_quiesce != 0U) ? 1U : 0U,
+	    (bb_bridge && bb_pdc_guard != 0U) ? 1U : 0U);
 
 	if (PE_parse_boot_argn("dadampss", &dadampss, sizeof(dadampss)) && dadampss != 0U) {
 		say("mpss-m1: ABORT: conflicting dadampss=%u is active\n", dadampss);
@@ -14324,6 +15142,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	ctx->ipa_enabled = ipa_en;
 	ctx->ipa_pm_enabled = (ipa_en && bb_ipa_pm != 0U);
 	ctx->ims_quiesce_en = (bb_bridge && bb_ims_quiesce != 0U);
+	ctx->pdc_guard_en = (bb_bridge && bb_pdc_guard != 0U);
 
 	/* Initialize LUN 4 modem_b/modem_a read-only FAT16 reader (subdirectories + VFAT LFN) */
 	if (hakios_tftp_modem_fat_init(&ctx->fat, part, sizeof(part)) != 0 ||
@@ -14546,8 +15365,10 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		ctx->wds_found = false;
 		ctx->imss_found = false;
 		ctx->imsa_found = false;
+		ctx->pdc_found = false;
 		mpss_ims_quiesce_reset(&ctx->ims);
 		mpss_ims_quiesce_reset_sub(&ctx->ims_sub1, QMI_IMS_SUB_SECONDARY);
+		mpss_pdc_guard_reset(&ctx->pdc);
 		memset(&ctx->smoke_wda_get_fmt, 0, sizeof(ctx->smoke_wda_get_fmt));
 		memset(&ctx->bb_ready_gate, 0, sizeof(ctx->bb_ready_gate));
 		ctx->bb_ssr_online_sent = false;
@@ -15102,6 +15923,20 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				    ctx->bb_ready_gate.core_seen, ctx->imss_found, ctx->imsa_found,
 				    ssr_online_hold)) {
 					mpss_ims_quiesce_step(ctx, now);
+				}
+
+				/* Wave-104: zero-LUN5 runtime QMI_PDC guard (disable MCFG flex/refresh after cold-boot IMS settles) */
+				{
+					bool ims_settled = !ctx->ims_quiesce_en ||
+					    (!ctx->ims.inflight && !ctx->ims_sub1.inflight &&
+					     mpss_ims_sub1_should_start(&ctx->ims) &&
+					     mpss_ims_sub1_should_start(&ctx->ims_sub1));
+					if (mpss_pdc_should_step(ctx->pdc_guard_en, glp->open, glp->broken,
+					    ctx->bb_bridge_active, ctx->bb_ready_gate.published,
+					    qmip->dms_op_mode == 0, ims_settled,
+					    ctx->pdc_found, ssr_online_hold)) {
+						mpss_pdc_guard_step(ctx, now);
+					}
 				}
 
 				/* Register SERVREG_NOTIF listener once MPSS svc=66 is discovered */
