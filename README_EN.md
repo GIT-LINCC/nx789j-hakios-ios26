@@ -13,20 +13,20 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 ## 1. Status & Highlights
 
-Latest pre-built Release: **[`v78`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** (`2026-12-27`). On `main` (buildable from source), highlights include **`12.69 GiB` usable RAM, NativeMetal A830 default-ON (with P3 XR10 & CoreImage extern shaders), on-demand full CPU headroom & non-SME family parity (fixing WeChat scan SIGILL), self-healing multitasking anti-flash GPU sync, 100% zero-VM iMessage / FaceTime bidirectional A/V & Call History, multi-region App Store switcher (`RedwoodStoreSwitch`) & native squircle icons, non-SEP Self-2FA, built-in Apple apps parity (Photos markup, Preview, Reminders, Home, Find My, Watch Gallery, Games/Podcasts/Books), ADSP 9-axis fused Compass, Wi-Fi firmware auto-recovery, landscape Liquid Glass fixes, and 3rd-party neural IME stability**. Full engineering logs live in [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md).
+Latest pre-built Release: **[`v79`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v79)** (`2027-01-02`), shipping **`12.69 GiB` usable RAM, NativeMetal A830 default-ON (with P3 XR10 & CoreImage extern shaders), on-demand full CPU headroom & non-SME family parity (fixing WeChat scan SIGILL), self-healing multitasking anti-flash GPU sync, zero-SSR 5G NR SA / VoNR cold-boot & physical SIM hot-swap recovery (with SIM phone number display & 2h+ stability), 100% zero-VM iMessage / FaceTime bidirectional A/V & Call History, multi-region App Store switcher (`RedwoodStoreSwitch`) & native squircle icons, non-SEP Self-2FA, smooth 120 Hz Settings & full features (Screen Time/Search/Wallet/Storage/Battery Health/iCloud Backup/Dictionaries), built-in Apple apps parity (Photos markup, Preview, Reminders, Home, Find My, Watch Gallery, Games/Podcasts/Books), ADSP 9-axis fused Compass, Wi-Fi firmware auto-recovery, landscape Liquid Glass fixes, and 3rd-party neural IME stability**. Full engineering logs live in [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md).
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
 | Display & Touch | Working | 1216×2688 @ 120 Hz zero-copy DPU scanout, flicker-free `120/60/30 Hz` drop, outdoor HBM, smooth dimming & 0-nit sleep; GT9916 20 MHz GSI DMA + stock THP (~449 Hz); landscape Liquid Glass, rotation half-black & swipe-up multitasking flash fixes |
-| GPU (Adreno 830) | Working | Up to 1100 MHz; `main` defaults to pure native **NativeMetal A830** (zero-reflash Turnip fallback) with P3 XR10, CoreImage extern shaders, OpenGL ES video & per-ring GPU hang self-heal; Wuthering Waves 60 FPS / RE4 30+ FPS; GB5 Compute ~24,200 / GB7 GPU ~20,100 |
+| GPU (Adreno 830) | Working | Up to 1100 MHz; defaults to pure native **NativeMetal A830** (zero-reflash Turnip fallback) with P3 XR10, CoreImage extern shaders, OpenGL ES video & per-ring GPU hang self-heal; Wuthering Waves 60 FPS / RE4 30+ FPS; GB5 Compute ~24,200 / GB7 GPU ~20,100 |
 | Hardware Video Codec | Working | System-wide Iris VPU v3.5 (`libredwood-vt.dylib`), H.264/HEVC 4K & 10-bit P010/HLG |
 | CPU, RAM & Charging | Working | **`12.69 GiB` usable RAM** (64 GiB dedicated kernel heap); 7-core Oryon on-demand full headroom (GB7 SC ~2,450 / MC ~8,250) + non-SME A17 Pro CPU family parity (fixes WeChat scan `SIGILL`) + 6-tier thermal slew & PWM fan; 2S PD/PPS thermal FCC, charge cap & bypass charging |
-| 5G/LTE & Calls | Working | 5G/LTE data, VoLTE calls, SMS, earpiece + voice mic; `LUN 5` permanently read-only |
+| 5G/LTE & Calls | Working | 5G NR SA / LTE data, VoNR / VoLTE calls, SMS, automatic SIM phone number display, earpiece + voice mic; zero-SSR physical SIM hot-swap with instant recovery, 2h+ stable camp; `LUN 5` permanently read-only |
 | Wi-Fi 7 & Bluetooth 5.4 | Working | WCN7860 80 MHz 2SS (HW checksum offload, L1.1 power saving, instant toggle/scan, firmware RDDM hot-reset auto-recovery), QCC2072 BT & BT audio |
-| Storage & Persistence | Working | Native 31-slot UFSHCI 4.0; RO APFS `/` + writable HFSX `/private/var` (dynamic single/dual partition & lossless online expansion, FPFS / `clonefile`) + full `/private/var/mobile` USB MTP |
+| Storage & Persistence | Working | Native 31-slot UFSHCI 4.0; RO APFS `/` + writable HFSX `/private/var` (dynamic single/dual partition & lossless online expansion, FPFS / `clonefile`, software Data Protection metadata unblocking `MobileAsset`) + full `/private/var/mobile` USB MTP |
 | Audio, Haptics & Sensors | Working | Dual 1115K SmartPA acoustic parity & auto low-latency game audio, AW86927 haptics (CoreHaptics sharpness), ADSP sensors & native 9-axis fused Compass (`rotv`/`mag_cal`), L1+L5 GNSS, ST21NFC, mute slider |
-| Apple Services & Built-in Apps | Working (non-ADP) | Zero Mac / zero VM: Apple ID sign-in, App Store native squircle icons & in-kernel FairPlay page decryption, **`RedwoodStoreSwitch` multi-region switcher**, iCloud / Drive, standalone APNs, **Self-2FA**, **iMessage (email) & FaceTime bidirectional A/V + Recents**; Photos markup, Preview create/scan, Watch Face Gallery, Find My (non-SEP), Reminders, Home, Games, Podcasts & Books working ([App Store Guide](docs/fairplay_appstore_guide.md) · [iCloud/APNs/2FA Guide](docs/icloud_apns_guide.md)) |
-| Jailbreak & USB Debug | Working | `/var/jb` rootless jailbreak (Procursus / Sileo / OpenSSH), Dual-CDC console + `hotd` high-speed tunnel & DWC3 USB self-heal, 512 MiB budget for 3rd-party neural keyboards (e.g. WeType) |
+| Apple Services & Built-in Apps | Working (non-ADP) | Zero Mac / zero VM: Apple ID sign-in (zero cold-boot re-auth prompt), App Store native squircle icons & in-kernel FairPlay page decryption, **`RedwoodStoreSwitch` multi-region switcher**, iCloud / Drive, standalone APNs, **Self-2FA**, **iMessage (email) & FaceTime bidirectional A/V + Recents**; smooth 120 Hz Settings with working Screen Time & widget, search bar, Wallet, Storage, Battery Health, instant iCloud Backup & Dictionary downloads, plus Photos markup, Preview create/scan, Watch Face Gallery, Find My (non-SEP), Reminders, Home, Games, Podcasts & Books ([App Store Guide](docs/fairplay_appstore_guide.md) · [iCloud/APNs/2FA Guide](docs/icloud_apns_guide.md)) |
+| Jailbreak & USB Debug | Working | `/var/jb` rootless jailbreak (Procursus / Sileo / OpenSSH), Dual-CDC console + `hotd` high-speed tunnel (output-cap deadlock hardened) & DWC3 USB self-heal, 512 MiB budget for 3rd-party neural keyboards (e.g. WeType) |
 | Multi-Camera (4 Lenses) | Usable (Tuning) | Main / UW / 2x ISZ / Front UDC running stock MFNR/HDR libs; outdoor backlit & extreme low-light still differ from stock Android |
 | Limits & TODOs | Limited / Open | No Face ID / Touch ID, iCloud ADP (no SEP), or Apple Intelligence (no ANE); SIM phone-number iMessage PNR (`P3-8c`), shoulder triggers (`P3-8`), close-proximity dual-phone howling tuning (`P3-8f`), and full 8-core boot (`P3-8g`, long-term) remain open |
 
@@ -62,7 +62,7 @@ Open an issue at **[GitHub Issues](https://github.com/GIT-LINCC/nx789j-hakios-io
 
 ## 3. Deployment & Flashing Guide (Cross-Platform)
 
-> **Upgrading from `v77` / `v76` / `v58-*` / `v24-*`**: `boot.img`, `hkfont01.bin`, and `system-full-t119.apfs` are unchanged. Download and extract `v78-boot-images.zip` and jump straight to **Step 5** (preserves all `/private/var` data and jailbreak state).
+> **Upgrading from `v78` / `v77` / `v76` / `v58-*` / `v24-*`**: `boot.img`, `hkfont01.bin`, and `system-full-t119.apfs` are unchanged. Download and extract `v79-boot-images.zip` and jump straight to **Step 5** (preserves all `/private/var` data and jailbreak state).
 
 ### 1. Prerequisites & Assets
 
@@ -73,11 +73,11 @@ Open an issue at **[GitHub Issues](https://github.com/GIT-LINCC/nx789j-hakios-io
   cd nx789j-hakios-ios26
   pip install pyserial Pillow
   ```
-- **Download Release & stage your rootfs**: Grab `v78-boot-images.zip` and `hkfont01.bin` (+ `.sha256`) from **[Releases (`v78`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** into `./release/`:
+- **Download Release & stage your rootfs**: Grab `v79-boot-images.zip` and `hkfont01.bin` (+ `.sha256`) from **[Releases (`v79`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v79)** into `./release/`:
   ```bash
   mkdir release
-  gh release download v78 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-  python -m zipfile -e ./release/v78-boot-images.zip ./release/v78
+  gh release download v79 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+  python -m zipfile -e ./release/v79-boot-images.zip ./release/v79
   ```
   Build `system-full-t119.apfs` (+ `.sha256`) locally from your own `iPhone18,1_26.6.2_23G90_Restore.ipsw` (Section 4) and place them into `./release/`.
 
@@ -126,7 +126,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### 5. Single-Trial Flash & Boot into iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir ./work/backup --run-dir ./work/run-v78
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v79 --backup-dir ./work/backup --run-dir ./work/run-v79
 ```
 > Append `--allow-any-prior-a` if Slot A already holds an earlier test `vendor_boot_a`.
 
@@ -144,7 +144,7 @@ Verifies Slot B against `./work/backup/`, flashes & verifies `boot_a`/`vendor_bo
   ```
 - **One-Command Stock Slot A Restore** (from Android `_b`):
   ```bash
-  python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
+  python scripts/host/run_stage1_trial.py --trial-dir ./release/v79 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
   ```
 - **Jailbreak Safe Mode**: Run `python scripts/host/hot.py run /var/jb/bin/sh -c "touch /var/jb/.tweaks_disabled"` then `python scripts/host/hot.py respring`.
 
@@ -174,7 +174,7 @@ Requires **Ubuntu 24.04 (Linux / WSL2)** with `≥ 16 GB` RAM and `≥ 60 GB` fr
 
 | Path | Description |
 | :--- | :--- |
-| [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md) | Full stock-parity roadmap, Waves 60–99 & NativeMetal A830 benchmarks |
+| [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md) | Full stock-parity roadmap, Waves 60–105 & NativeMetal A830 benchmarks |
 | [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md) | Zero-VM App Store FairPlay enrollment & `RedwoodStoreSwitch` multi-region switcher |
 | [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md) | Non-SEP iCloud, zero-VM standalone APNs, Self-2FA, iMessage & FaceTime guide |
 | [docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md) | Dynamic partitioning & lossless expansion guide (256 GB / 512 GB / 1 TB) |

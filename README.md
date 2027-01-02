@@ -13,20 +13,20 @@
 
 ## 一、功能状态与近期进展
 
-最新预编译 Release 为 **[`v78`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)**（`2026-12-27`）。`main` 分支（可从源码构建）在此基础上新增了 **可用内存扩至 `12.69 GiB`、NativeMetal A830 默认启用（含 P3 XR10 与 CoreImage 着色器支持）、通用 CPU 按需满血与非 SME 家族对齐（修微信扫码闪退）、多任务防闪屏自愈、零虚拟机 iMessage / FaceTime 双向音视频与通话记录、多地区 App Store「商店分身」与原生圆角图标、免 SEP 自充 2FA、系统内置 App 全面打通（照片标记/预览/提醒/家庭/查找/Watch 表盘/游戏/播客/图书）、ADSP 9 轴融合指南针、Wi-Fi 固件异常自愈、横屏液态玻璃修复及第三方输入法防掉线** 等更新，完整技术细节见 [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md)。
+最新预编译 Release 为 **[`v79`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v79)**（`2027-01-02`），涵盖 **可用内存扩至 `12.69 GiB`、NativeMetal A830 默认启用（含 P3 XR10 与 CoreImage 着色器支持）、通用 CPU 按需满血与非 SME 家族对齐（修微信扫码闪退）、多任务防闪屏自愈、5G NR SA / VoNR 冷启与物理 SIM 热插拔零 SSR 秒恢复（附本机号码自动显示与 2 小时不断信号）、零虚拟机 iMessage / FaceTime 双向音视频与通话记录、多地区 App Store「商店分身」与原生圆角图标、免 SEP 自充 2FA、设置 120 Hz 丝滑滚动与全功能打通（屏幕使用时间/搜索/钱包/储存空间/电池健康/云备份/词典）、系统内置 App 全面可用（照片标记/预览/提醒/家庭/查找/Watch 表盘/游戏/播客/图书）、ADSP 9 轴融合指南针、Wi-Fi 固件异常自愈、横屏液态玻璃修复及第三方输入法防掉线** 等更新，完整技术细节见 [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md)。
 
 | 模块 | 状态 | 说明 |
 | :--- | :---: | :--- |
 | 显示与触控 | 正常 | 1216×2688 @ 120 Hz 单层直扫，支持 `120/60/30 Hz` 动态降刷、户外 HBM、护眼调光与 0-nit 息屏；GT9916 20 MHz GSI DMA + 原厂 THP（~449 Hz），已修横屏控制中心液态玻璃错位、横切竖半边黑屏与上滑多任务闪屏 |
-| GPU（Adreno 830） | 正常 | 最高 1100 MHz；`main` 默认纯原生 **NativeMetal A830**（保留 Turnip 零重刷回退），支持 P3 广色域 XR10、CoreImage 外部着色器、OpenGL ES 视频与按环挂起自愈；《鸣潮》60 FPS / 《生化危机 4》30+ FPS，Geekbench 5 Compute ~24,200 / Geekbench 7 GPU ~20,100 |
+| GPU（Adreno 830） | 正常 | 最高 1100 MHz；默认纯原生 **NativeMetal A830**（保留 Turnip 零重刷回退），支持 P3 广色域 XR10、CoreImage 外部着色器、OpenGL ES 视频与按环挂起自愈；《鸣潮》60 FPS / 《生化危机 4》30+ FPS，Geekbench 5 Compute ~24,200 / Geekbench 7 GPU ~20,100 |
 | 视频硬编解码 | 正常 | Iris VPU v3.5 系统级 `libredwood-vt.dylib`，支持 H.264/HEVC 4K 与 10-bit P010/HLG |
 | CPU、内存与充电 | 正常 | **`12.69 GiB` 可用内存**（64 GiB 独立内核堆）；7 核 Oryon 按需满血（Geekbench 7 单核 ~2,450 / 多核 ~8,250）+ 非 SME A17 Pro CPU 家族对齐（修复微信扫码 `SIGILL`）+ 6 档温控与 PWM 风扇；2S PD/PPS 温控、充电上限与旁路供电 |
-| 5G/LTE 与通话 | 正常 | 5G/LTE 数据、VoLTE 通话、短信、听筒与主麦，`LUN 5` 永久只读 |
+| 5G/LTE 与通话 | 正常 | 5G NR SA / LTE 数据、VoNR / VoLTE 通话、短信、本机号码自动显示、听筒与主麦；物理 SIM 热插拔零基带重启秒恢复，长时驻网不断信号，`LUN 5` 永久只读 |
 | Wi-Fi 7 与蓝牙 5.4 | 正常 | WCN7860 80 MHz 2SS（硬件校验卸载、L1.1 省电、秒级开关扫描、固件异常热复位自愈），QCC2072 蓝牙与蓝牙音频 |
-| 存储与持久化 | 正常 | UFSHCI 4.0 原生 31 槽并发；只读 APFS 系统卷 + 可写 HFSX `/private/var`（支持自定义单/双分区及无损在线扩容、FPFS / `clonefile`）+ 完整 `/private/var/mobile` USB MTP |
+| 存储与持久化 | 正常 | UFSHCI 4.0 原生 31 槽并发；只读 APFS 系统卷 + 可写 HFSX `/private/var`（动态单/双分区与无损在线扩容、FPFS / `clonefile` 与软件数据保护元数据支持 `MobileAsset`）+ 完整 `/private/var/mobile` USB MTP |
 | 音频、马达与传感器 | 正常 | 双 1115K SmartPA 对称声学与游戏低延迟音频、AW86927 线性马达（CoreHaptics 锐度分化）、ADSP 传感器与原生 9 轴融合指南针（`rotv`/`mag_cal`）、L1+L5 GNSS、ST21NFC、静音滑块 |
-| Apple 生态与内置 App | 正常（非 ADP） | 全程零 Mac/虚拟机：Apple ID 登录、App Store 原生圆角图标与按页透明 FairPlay 解密、**「商店分身」多区无痛热切**、iCloud / 云盘、独立 APNs、**自充 2FA**、**iMessage（邮箱）与 FaceTime 双向音视频/通话记录**；照片画笔标记、预览新建/扫描、Watch 表盘图库、查找（非 SEP）、提醒事项、家庭、游戏、播客、图书均已打通（[App Store 指南](docs/fairplay_appstore_guide.md) · [iCloud/APNs/2FA 指南](docs/icloud_apns_guide.md)） |
-| 越狱与 USB 调试 | 正常 | `/var/jb` 无根越狱（Procursus / Sileo / OpenSSH）、Dual-CDC 串口 + `hotd` 高速通道与 USB 自愈、第三方神经网络输入法（如微信输入法）512 MiB 防掉线 |
+| Apple 生态与内置 App | 正常（非 ADP） | 全程零 Mac/虚拟机：Apple ID 登录（无冷启反复验证弹窗）、App Store 原生圆角图标与按页透明 FairPlay 解密、**「商店分身」多区无痛热切**、iCloud / 云盘、独立 APNs、**自充 2FA**、**iMessage（邮箱）与 FaceTime 双向音视频/通话记录**；设置 120 Hz 流畅与全项可用（屏幕使用时间与小组件、搜索栏、钱包、储存空间、电池健康、iCloud 云备份、词典下载）及照片画笔标记、预览新建/扫描、Watch 表盘图库、查找（非 SEP）、提醒、家庭、游戏、播客、图书均已打通（[App Store 指南](docs/fairplay_appstore_guide.md) · [iCloud/APNs/2FA 指南](docs/icloud_apns_guide.md)） |
+| 越狱与 USB 调试 | 正常 | `/var/jb` 无根越狱（Procursus / Sileo / OpenSSH）、Dual-CDC 串口 + `hotd` 高速通道（防输出上限死锁加固）与 USB 自愈、第三方神经网络输入法（如微信输入法）512 MiB 防掉线 |
 | 相机（四摄） | 可用（调优中） | 主摄 / 超广角 / 2x ISZ / 前置 UDC 已接入原厂多帧与 HDR 库，户外逆光/极暗夜景与原厂仍有差距 |
 | 受限与待办项 | 受限 / 待办 | 不支持 Face ID / Touch ID、iCloud 高级数据保护（缺 SEP）、Apple Intelligence（无 ANE）；SIM 手机号 iMessage 绑定（`P3-8c`）、游戏肩键（`P3-8`）、极近距双机免提防啸叫（`P3-8f`）、全 8 核启用（`P3-8g`，远期）仍在待办 |
 
@@ -62,7 +62,7 @@
 
 ## 三、部署与刷机教程（跨平台通用）
 
-> **老用户增量升级（从 `v77` / `v76` / `v58-*` / `v24-*`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压新版 `v78-boot-images.zip` 后直接跳到**第 5 步**（保留全部 `/private/var` 数据与越狱环境）。
+> **老用户增量升级（从 `v78` / `v77` / `v76` / `v58-*` / `v24-*`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压新版 `v79-boot-images.zip` 后直接跳到**第 5 步**（保留全部 `/private/var` 数据与越狱环境）。
 
 ### 1. 准备环境与镜像
 
@@ -73,11 +73,11 @@
   cd nx789j-hakios-ios26
   pip install pyserial Pillow
   ```
-- **下载 Release 并放入自建系统卷**：从 **[Releases (`v78`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v78)** 下载 `v78-boot-images.zip`、`hkfont01.bin`（含 `.sha256`）至 `./release/` 并解压启动镜像：
+- **下载 Release 并放入自建系统卷**：从 **[Releases (`v79`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v79)** 下载 `v79-boot-images.zip`、`hkfont01.bin`（含 `.sha256`）至 `./release/` 并解压启动镜像：
   ```bash
   mkdir release
-  gh release download v78 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-  python -m zipfile -e ./release/v78-boot-images.zip ./release/v78
+  gh release download v79 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+  python -m zipfile -e ./release/v79-boot-images.zip ./release/v79
   ```
   再按第四节基于合法自备的 `iPhone18,1_26.6.2_23G90_Restore.ipsw` 构建 `system-full-t119.apfs`（与 `.sha256`）放入 `./release/`。
 
@@ -126,7 +126,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### 5. 单次试启进入 iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir ./work/backup --run-dir ./work/run-v78
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v79 --backup-dir ./work/backup --run-dir ./work/run-v79
 ```
 > 若 Slot A 之前刷过测试版 `vendor_boot_a`，可追加 `--allow-any-prior-a`。
 
@@ -144,7 +144,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir .
   ```
 - **一键恢复原厂 Slot A**（在 Android `_b` 执行）：
   ```bash
-  python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
+  python scripts/host/run_stage1_trial.py --trial-dir ./release/v79 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
   ```
 - **越狱安全模式**：`python scripts/host/hot.py run /var/jb/bin/sh -c "touch /var/jb/.tweaks_disabled"` 后执行 `python scripts/host/hot.py respring`。
 
@@ -174,7 +174,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v78 --backup-dir .
 
 | 路径 | 内容 |
 | :--- | :--- |
-| [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md) | 全平台原厂对齐路线图、Waves 60–99 与 NativeMetal A830 实测记录 |
+| [docs/stock_parity_roadmap.md](docs/stock_parity_roadmap.md) | 全平台原厂对齐路线图、Waves 60–105 与 NativeMetal A830 实测记录 |
 | [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md) | App Store 零虚拟机 FairPlay 自动签发与「商店分身」多区热切指南 |
 | [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md) | 免 SEP iCloud、零虚拟机 APNs、自充 2FA、iMessage 与 FaceTime 指南 |
 | [docs/storage_expand_unixnu_var.md](docs/storage_expand_unixnu_var.md) | 全动态分区与无损扩容教程（256 GB / 512 GB / 1 TB） |
