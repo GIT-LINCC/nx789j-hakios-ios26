@@ -442,9 +442,14 @@ struct hakios_bb_qmux {
 	uint32_t dms_002d_tx;
 	uint32_t wds_5561_tx;
 
-	/* Preserved across SSR reset: last CommCenter DMS SetOperatingMode target (0=ONLINE, 1/3/5=LPM/off) */
+	/* Live observed modem DMS operating mode (host 0x002E TX + modem 0x002D/0x0001 RX) */
 	uint8_t  last_dms_op_mode;
 	uint8_t  dms_op_mode_valid;
+
+	/* Preserved across SSR reset: last CommCenter DMS SetOperatingMode target (0=ONLINE, 1/6/7=LPM/Airplane).
+	 * Immune to modem-initiated SHUTTING_DOWN(5)/OFFLINE(3)/RESETTING(4) indications before SSREQ SSR. */
+	uint8_t  host_dms_op_mode;
+	uint8_t  host_dms_op_valid;
 };
 
 enum hakios_bb_qmux_action {

@@ -1740,6 +1740,37 @@ test_dual_sim_bsp_vinyl_and_qmi_stats(void)
 	v = find_tlv(it, il, 0x46U, &vl); assert(v && vl == 10U && memcmp(v, q.iccid_bcd[1], 10U) == 0);
 	v = find_tlv(it, il, 0x47U, &vl); assert(v && vl == 8U && memcmp(v, q.imsi_bcd[1], 8U) == 0);
 
+	/* Wave-103: UIM STATUS_CHANGE_IND (0x0032) with Slot 2 ABSENT clears stale Slot 2 ICCID/IMSI
+	 * while preserving Slot 1, and re-reading Slot 2 EF_ICCID re-triggers BSP 0xb00c IND! */
+	{
+		/* Legacy Card Status TLV 0x10: gw_pri=0x0000, 1x_pri=0xFFFF, gw_sec=0xFFFF, 1x_sec=0xFFFF,
+		 * num_cards=2, card0=PRESENT(1)/0 apps, card1=ABSENT(0)/0 apps */
+		uint8_t u32_val[21] = {
+			0x00U, 0x00U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+			2U,
+			1U, 0U, 0U, 0U, 0U, 0U, /* Slot 1 PRESENT */
+			0U, 0U, 0U, 0U, 0U, 0U, /* Slot 2 ABSENT */
+		};
+		rw = put_tlv(tlvs, 0x10U, u32_val, sizeof(u32_val));
+		sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0032U, tlvs, (uint16_t)rw);
+		r = hakios_bb_qmux_from_modem(&q, uim_p, 0U, sdu, sl, h0, h1, sizeof(h0));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+		assert(q.iccid_valid_mask == 0x01U && q.imsi_valid_mask == 0x01U);
+		uint8_t z10[10] = { 0 }, z8[8] = { 0 };
+		assert(memcmp(q.iccid_bcd[1], z10, 10U) == 0 && memcmp(q.imsi_bcd[1], z8, 8U) == 0);
+		assert(memcmp(q.iccid_bcd[0], saved_s1_iccid, 10U) == 0);
+		/* Re-insert & re-read identical Slot 2 EF_ICCID -> changed==true -> emits fresh BSP 0xb00c! */
+		w = put_tlv(tlvs, 0x01U, sess_s2_card, 2U);
+		w += put_tlv(tlvs + w, 0x02U, ef_iccid_fid, 5U);
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_UIM, uim_cid, 0x203U, 0x0020U, tlvs, (uint16_t)w);
+		(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		rw = put_tlv(tlvs, 0x02U, res_ok, 4U);
+		rw += put_tlv(tlvs + rw, 0x11U, ef_iccid_s2, sizeof(ef_iccid_s2));
+		sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x203U, 0x0020U, tlvs, (uint16_t)rw);
+		r = hakios_bb_qmux_from_modem(&q, uim_p, 0U, sdu, sl, h0, h1, sizeof(h0));
+		assert(r.host_count == 2U && q.iccid_valid_mask == 0x03U && q.bsp_b00c_ind == 6U);
+	}
+
 	/* 5. VINYL (0xe5) error code 0x0204 + bucket stats */
 	uint8_t vin_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_VINYL);
 	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_VINYL, vin_cid, 1U, 0x1000U, NULL, 0U);
@@ -1861,11 +1892,22 @@ test_dual_sim_bsp_vinyl_and_qmi_stats(void)
 		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_DMS, dcid, 2U, 0x002EU, tlvs, (uint16_t)w);
 		r = hakios_bb_qmux_from_host(&qd, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
 		assert(r.action == HAKIOS_BB_ACT_TO_MODEM && hakios_bb_qmux_want_online_after_ssr(&qd));
+		uint32_t dms_p = r.local_port;
+
+		/* Wave-103: Modem-initiated DMS_EVENT_REPORT_IND (op=5 / SHUTTING_DOWN) right before SSREQ
+		 * PERIPHERAL_RESTART (SIM hot-swap) updates live last_dms_op_mode=5, MUST NOT clobber
+		 * host_dms_op_mode=0 or disable want_online_after_ssr()! */
+		uint8_t op_shut = 5U;
+		uint32_t tw_ind = put_tlv(tlvs, 0x14U, &op_shut, 1U);
+		sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0001U, tlvs, (uint16_t)tw_ind);
+		r = hakios_bb_qmux_from_modem(&qd, dms_p, 0U, sdu, sl, h0, h1, sizeof(h0));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && qd.last_dms_op_mode == 5U);
+		assert(hakios_bb_qmux_want_online_after_ssr(&qd));
 
 		uint8_t sbufs[HAKIOS_BB_QMUX_CHANNELS][32];
 		uint32_t slens[HAKIOS_BB_QMUX_CHANNELS];
 		assert(hakios_bb_qmux_ssr_reset(&qd, sbufs, slens) == 2U);
-		assert(hakios_bb_qmux_want_online_after_ssr(&qd)); /* MUST survive SSR! */
+		assert(hakios_bb_qmux_want_online_after_ssr(&qd)); /* MUST survive pre-SSREQ op=5 + SSR! */
 
 		/* Re-register DMS post-SSR & toggle Airplane Mode (LPM=1 / PERSIST_LPM=5) -> want_online=false */
 		hakios_bb_qmux_server_new(&qd, HAKIOS_BB_SVC_DMS, 1U, 0U, 202U);

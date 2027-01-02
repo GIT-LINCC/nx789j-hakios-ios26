@@ -487,21 +487,133 @@ test_uim_provisioning_decision_table(void)
 	u.card.slot0_first_usim.app_state = QMI_UIM_APP_ST_PUK1_REQ;
 	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_PIN_BLOCKED);
 
-	/* Deny 12: empty AID */
+	/* Deny 12: empty or all-zero AID (prevents passive zero-PII AID from ever hitting MPSS 0x0038!) */
 	make_prov_allow_state(&u);
 	u.card.slot0_first_usim.aid_len = 0U;
 	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_BAD_AID);
+	make_prov_allow_state(&u);
+	memset(u.card.slot0_first_usim.aid, 0, sizeof(u.card.slot0_first_usim.aid));
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_BAD_AID);
 
-	/* Golden wire vector: UIM_CHANGE_PROVISIONING_SESSION (0x0038) */
+	/* Golden wire vector: UIM_CHANGE_PROVISIONING_SESSION (0x0038) — GW Primary & GW Secondary */
 	uint8_t pkt[64];
 	uint32_t plen = 0U;
 	const uint8_t *v = NULL;
 	uint16_t vl = 0U;
+	static const uint8_t ZERO_AID[16] = { 0 };
 	assert(mpss_m2_uim_encode_change_prov(1U, TEST_USIM_AID, 16U, pkt, sizeof(pkt), &plen));
 	assert(plen == 7U + (3U + 2U) + (3U + 2U + 16U));
 	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x01U, &v, &vl) && vl == 2U && v[0] == 0x00U && v[1] == 0x01U);
 	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x10U, &v, &vl) && vl == 18U &&
 	    v[0] == 1U && v[1] == 16U && memcmp(v + 2U, TEST_USIM_AID, 16U) == 0);
+	assert(mpss_m2_uim_encode_change_prov_sess(QMI_UIM_SESS_TYPE_GW_SEC, 2U, TEST_USIM_AID, 16U, pkt, sizeof(pkt), &plen));
+	assert(plen == 7U + (3U + 2U) + (3U + 2U + 16U));
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x01U, &v, &vl) && vl == 2U && v[0] == 0x02U && v[1] == 0x01U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x10U, &v, &vl) && vl == 18U &&
+	    v[0] == 2U && v[1] == 16U && memcmp(v + 2U, TEST_USIM_AID, 16U) == 0);
+	assert(!mpss_m2_uim_encode_change_prov_sess(QMI_UIM_SESS_TYPE_GW_PRI, 1U, ZERO_AID, 16U, pkt, sizeof(pkt), &plen));
+	assert(!mpss_m2_uim_encode_change_prov_sess(0x01U, 1U, TEST_USIM_AID, 16U, pkt, sizeof(pkt), &plen));
+	assert(!mpss_m2_uim_encode_change_prov_sess(QMI_UIM_SESS_TYPE_GW_PRI, 3U, TEST_USIM_AID, 16U, pkt, sizeof(pkt), &plen));
+
+	/* Wave-103: bb_uim_prov policy resolution (bb=0 stays strictly RO=0; bb=1 defaults ON, explicit =0 disables) */
+	assert(!mpss_m2_uim_resolve_prov_enabled(false, false, false, 0U));
+	assert(!mpss_m2_uim_resolve_prov_enabled(true,  false, false, 0U));
+	assert( mpss_m2_uim_resolve_prov_enabled(true,  false, true,  1U));
+	assert( mpss_m2_uim_resolve_prov_enabled(true,  true,  false, 0U));
+	assert( mpss_m2_uim_resolve_prov_enabled(false, true,  false, 0U));
+	assert(!mpss_m2_uim_resolve_prov_enabled(true,  true,  true,  0U));
+
+	/* Wave-103: Dual-SIM Slot 2 evaluation + hot-swap re-arm (ABSENT & coalesced READY->DETECTED) + no retry on error */
+	{
+		struct mpss_m2_uim_state hs;
+		struct mpss_m2_uim_card_status c;
+		memset(&hs, 0, sizeof(hs));
+		hs.active = true;
+		hs.prov_enabled = true;
+		hs.prov_in_flight_slot = 0xFFU;
+
+		memset(&c, 0, sizeof(c));
+		c.valid = true;
+		c.num_cards = 2U;
+		c.idx_gw_pri = 0xFFFFU;
+		c.idx_gw_sec = 0xFFFFU;
+		c.slot0_validity = 1; c.slot0_busy = 0; c.slot0_card_state = QMI_UIM_CARD_PRESENT;
+		c.slot0_first_usim.present = true; c.slot0_first_usim.slot_idx = 0U;
+		c.slot0_first_usim.app_type = QMI_UIM_APP_USIM; c.slot0_first_usim.app_state = QMI_UIM_APP_ST_DETECTED;
+		c.slot0_first_usim.effective_pin = QMI_UIM_PIN_DISABLED; c.slot0_first_usim.aid_len = 16U;
+		memcpy(c.slot0_first_usim.aid, TEST_USIM_AID, 16U);
+		c.slot1_validity = 1; c.slot1_busy = 0; c.slot1_card_state = QMI_UIM_CARD_PRESENT;
+		c.slot1_first_usim.present = true; c.slot1_first_usim.slot_idx = 1U;
+		c.slot1_first_usim.app_type = QMI_UIM_APP_USIM; c.slot1_first_usim.app_state = QMI_UIM_APP_ST_DETECTED;
+		c.slot1_first_usim.effective_pin = QMI_UIM_PIN_DISABLED; c.slot1_first_usim.aid_len = 16U;
+		memcpy(c.slot1_first_usim.aid, TEST_USIM_AID, 16U);
+
+		mpss_m2_uim_note_card_status(&hs, &c);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 0U) == M2_PROV_ALLOW);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 1U) == M2_PROV_ALLOW);
+
+		/* Mark both slots attempted; repeated DETECTED status MUST NOT re-arm (no error/PIN retry loop) */
+		hs.prov_attempted = true;
+		hs.slot_prov_attempted[0] = true;
+		hs.slot_prov_attempted[1] = true;
+		mpss_m2_uim_note_card_status(&hs, &c);
+		assert(hs.hotswap_rearm_cnt == 0U);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 0U) == M2_PROV_DENY_ALREADY_ATTEMPTED);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 1U) == M2_PROV_DENY_ALREADY_ATTEMPTED);
+
+		/* Physical eject of Slot 1 & Slot 2 (CARD_ABSENT) re-arms both slots & cancels in-flight txn cleanly */
+		struct mpss_m2_uim_card_status c_abs = c;
+		c_abs.slot0_card_state = QMI_UIM_CARD_ABSENT;
+		c_abs.slot1_card_state = QMI_UIM_CARD_ABSENT;
+		hs.slot_prov_in_flight[0] = true;
+		hs.prov_in_flight_slot = 0U;
+		hs.prov_txn = 0x2181U;
+		mpss_m2_uim_note_card_status(&hs, &c_abs);
+		assert(hs.hotswap_rearm_cnt == 2U);
+		assert(!hs.prov_attempted && !hs.slot_prov_attempted[0] && !hs.slot_prov_attempted[1]);
+		assert(!hs.slot_prov_in_flight[0] && hs.prov_in_flight_slot == 0xFFU && hs.prov_txn == 0U);
+
+		/* Re-insert -> both slots allowed again */
+		mpss_m2_uim_note_card_status(&hs, &c);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 0U) == M2_PROV_ALLOW);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 1U) == M2_PROV_ALLOW);
+
+		/* Cold-boot READY -> first eject (even before any 0x0038 was ever sent) increments rearm cleanly */
+		struct mpss_m2_uim_state hs_cold;
+		memset(&hs_cold, 0, sizeof(hs_cold));
+		hs_cold.active = true;
+		hs_cold.prov_enabled = true;
+		hs_cold.prov_in_flight_slot = 0xFFU;
+		struct mpss_m2_uim_card_status c_rdy = c;
+		c_rdy.idx_gw_pri = 0x0000U; c_rdy.slot0_first_usim.app_state = QMI_UIM_APP_ST_READY;
+		c_rdy.idx_gw_sec = 0x0100U; c_rdy.slot1_first_usim.app_state = QMI_UIM_APP_ST_READY;
+		mpss_m2_uim_note_card_status(&hs_cold, &c_rdy);
+		assert(hs_cold.slot_was_ready[0] && hs_cold.slot_was_ready[1]);
+		assert(mpss_m2_uim_eval_prov_slot(&hs_cold, 0U) == M2_PROV_DENY_ALREADY_ASSIGNED);
+		assert(mpss_m2_uim_eval_prov_slot(&hs_cold, 1U) == M2_PROV_DENY_ALREADY_ASSIGNED);
+		mpss_m2_uim_note_card_status(&hs_cold, &c_abs);
+		assert(hs_cold.hotswap_rearm_cnt == 2U && !hs_cold.slot_was_ready[0] && !hs_cold.slot_was_ready[1]);
+		mpss_m2_uim_note_card_status(&hs_cold, &c);
+		assert(mpss_m2_uim_eval_prov_slot(&hs_cold, 0U) == M2_PROV_ALLOW);
+		assert(mpss_m2_uim_eval_prov_slot(&hs_cold, 1U) == M2_PROV_ALLOW);
+
+		/* Coalesced hot-swap: cards become READY, then jump directly back to DETECTED + 0xFFFF -> re-arms! */
+		hs.prov_attempted = true;
+		hs.slot_prov_attempted[0] = true;
+		hs.slot_prov_attempted[1] = true;
+		mpss_m2_uim_note_card_status(&hs, &c_rdy);
+		assert(hs.slot_was_ready[0] && hs.slot_was_ready[1]);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 0U) == M2_PROV_DENY_ALREADY_ATTEMPTED);
+		mpss_m2_uim_note_card_status(&hs, &c);
+		assert(hs.hotswap_rearm_cnt == 4U);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 0U) == M2_PROV_ALLOW);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 1U) == M2_PROV_ALLOW);
+
+		/* Slot 2 PIN-lock safety: NEVER allow when PIN1 required */
+		c.slot1_first_usim.effective_pin = QMI_UIM_PIN_NOT_VERIFIED;
+		mpss_m2_uim_note_card_status(&hs, &c);
+		assert(mpss_m2_uim_eval_prov_slot(&hs, 1U) == M2_PROV_DENY_PIN_REQUIRED);
+	}
 
 	/* Golden wire vector: UIM_EVENT_REGISTRATION (0x002E) */
 	assert(mpss_m2_uim_encode_event_reg(QMI_UIM_EVENT_MASK_M2, pkt, sizeof(pkt), &plen));
@@ -2476,6 +2588,14 @@ test_w20_bb_passive_dms_uim_observer(void)
 	for (uint32_t k = 0U; k < sizeof(obs.uim_card.gw_pri_app.aid); k++) {
 		assert(obs.uim_card.gw_pri_app.aid[k] == 0U && obs.uim_card.slot0_first_usim.aid[k] == 0U);
 	}
+	/* Also verify live re-parse of the same SDU retains non-zero AID while obs stays zero-AID */
+	{
+		struct mpss_m2_uim_card_status live_c;
+		assert(mpss_m2_uim_parse_card_status(sdu + 7U, (uint32_t)(slen - 7U), false, &live_c));
+		assert(live_c.slot0_first_usim.aid_len == 5U && live_c.slot0_first_usim.aid[0] == 0xA0U);
+		assert(mpss_m2_uim_aid_is_valid(live_c.slot0_first_usim.aid, live_c.slot0_first_usim.aid_len));
+		assert(!mpss_m2_uim_aid_is_valid(obs.uim_card.slot0_first_usim.aid, obs.uim_card.slot0_first_usim.aid_len));
+	}
 
 	/* 7. Deterministic malformed TLV fuzz (2,000 steps, ASan+UBSan zero crash/UB) */
 	uint32_t rng = 0x20BBD055U;
@@ -2662,6 +2782,8 @@ def check_static_invariants() -> None:
     assert "gl_reap_stale_intents(" in in_loop and "mpss_tftp_guard_before_poll(" in in_loop
     # Wave 20-21 invariants: zero-TX passive DMS/UIM tap (+rev=%s), IMSS sms=0 + early-overlap gate, m1_ipa_sync_pdp_state BEFORE hakios_ipa_poll
     assert "mpss_m1_bb_passive_tap_rx(" in code and "mpss_m2_bb_passive_observe_rx(" in code
+    assert "mpss_m2_uim_aid_is_valid(" in code and "mpss_m2_uim_note_card_status(u, use_card)" in code
+    assert "memset(m2_stats.uim.card.slot1_first_usim.aid, 0," in code
     assert "QMI_IMS_ERR_INVALID_TLV" in code and "mpss_ims_encode_imss_set_disable_keep_volte_ex(" in code
     assert "mpss_ims_should_step(" in in_loop
     assert "passive DMS id observed: ok=0x%x mfr=%s model=%s rev=%s" in code

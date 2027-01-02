@@ -1870,7 +1870,30 @@ qmux_radio_parse_uim_cards_block(const uint8_t *v, uint16_t vl, uint32_t start_o
 }
 
 static void
-qmux_radio_observe_uim(uint8_t flags, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len)
+qmux_clear_absent_sim_identities(struct hakios_bb_qmux *q, uint32_t num_slots, uint32_t pres_mask)
+{
+	if (q == NULL) {
+		return;
+	}
+	uint32_t limit = (num_slots < HAKIOS_BB_SIM_SLOTS) ? num_slots : HAKIOS_BB_SIM_SLOTS;
+	for (uint32_t s = 0U; s < limit; s++) {
+		uint32_t bit = (1U << s);
+		if ((pres_mask & bit) == 0U) {
+			if ((q->iccid_valid_mask & bit) != 0U) {
+				q->iccid_valid_mask &= ~bit;
+				qmux_secure_zero(q->iccid_bcd[s], HAKIOS_BB_ICCID_BCD_LEN);
+			}
+			if ((q->imsi_valid_mask & bit) != 0U) {
+				q->imsi_valid_mask &= ~bit;
+				qmux_secure_zero(q->imsi_bcd[s], HAKIOS_BB_IMSI_BCD_LEN);
+			}
+		}
+	}
+}
+
+static void
+qmux_radio_observe_uim(struct hakios_bb_qmux *q, uint8_t flags, uint16_t msg_id,
+    const uint8_t *tlvs, uint32_t tlv_len)
 {
 	if (tlvs == NULL || !qmi_tlv_stream_valid(tlvs, tlv_len)) {
 		return;
@@ -1922,6 +1945,7 @@ qmux_radio_observe_uim(uint8_t flags, uint16_t msg_id, const uint8_t *tlvs, uint
 		__atomic_store_n(&g_bb_radio_obs.uim_pres_mask, pres_mask, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bb_radio_obs.uim_ready_mask, cur_ready & pres_mask, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&g_bb_radio_obs.uim_obs_cnt, 1U, __ATOMIC_RELAXED);
+		qmux_clear_absent_sim_identities(q, (uint32_t)nslots, pres_mask);
 		return;
 	}
 
@@ -1961,6 +1985,7 @@ qmux_radio_observe_uim(uint8_t flags, uint16_t msg_id, const uint8_t *tlvs, uint
 		__atomic_store_n(&g_bb_radio_obs.uim_pres_mask, pres_mask, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bb_radio_obs.uim_ready_mask, ready_mask, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&g_bb_radio_obs.uim_obs_cnt, 1U, __ATOMIC_RELAXED);
+		qmux_clear_absent_sim_identities(q, slots, pres_mask);
 	}
 }
 
@@ -2017,6 +2042,10 @@ qmux_radio_observe_dms(struct hakios_bb_qmux *q, uint8_t flags, uint16_t msg_id,
 	if (q != NULL) {
 		q->last_dms_op_mode = op;
 		q->dms_op_mode_valid = 1U;
+		if (q->host_dms_op_valid == 0U && op == 0U) {
+			q->host_dms_op_mode = 0U;
+			q->host_dms_op_valid = 1U;
+		}
 	}
 	__atomic_store_n(&g_bb_radio_obs.dms_op_mode, (int32_t)op, __ATOMIC_RELEASE);
 	__atomic_fetch_add(&g_bb_radio_obs.dms_obs_cnt, 1U, __ATOMIC_RELAXED);
@@ -3310,7 +3339,7 @@ hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 	q->active_subs_sent = 0U;
 	q->active_call_depth = 0U;
 	hakios_bb_qmux_reset_radio_stats();
-	/* Intentionally preserve last_dms_op_mode / dms_op_mode_valid / nas_callstate_pt / active_subs_mask across SSR. */
+	/* Intentionally preserve host_dms_op_mode / host_dms_op_valid / last_dms_op_mode / dms_op_mode_valid / nas_callstate_pt / active_subs_mask across SSR. */
 	if (sync_bufs != NULL && sync_lens != NULL) {
 		for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {
 			sync_lens[ch] = hakios_bb_qmux_build_ctl_sync_ind(sync_bufs[ch], 32U);
@@ -3325,7 +3354,7 @@ hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 bool
 hakios_bb_qmux_want_online_after_ssr(const struct hakios_bb_qmux *q)
 {
-	return q != NULL && q->dms_op_mode_valid != 0U && q->last_dms_op_mode == 0U;
+	return q != NULL && q->host_dms_op_valid != 0U && q->host_dms_op_mode == 0U;
 }
 
 uint32_t
@@ -4838,6 +4867,8 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 	if (has_dms_op) {
 		q->last_dms_op_mode = dms_op_val;
 		q->dms_op_mode_valid = 1U;
+		q->host_dms_op_mode = dms_op_val;
+		q->host_dms_op_valid = 1U;
 	}
 	/* Track WDS BindMuxDataPort (0x00a2), SetClientIpFamilyPref (0x004d), Start/Stop Net, 0x00c7->0x0028 */
 	if (service == HAKIOS_BB_SVC_WDS) {
@@ -5272,7 +5303,7 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 	     (sdu_flags == HAKIOS_BB_QMI_FLAG_IND &&
 	      (sdu_msg == QMUX_UIM_MSG_CARD_IND || sdu_msg == QMUX_UIM_MSG_SLOTS_IND))) &&
 	    qmi_tlv_stream_valid(sdu_tlvs, sdu_tlen)) {
-		qmux_radio_observe_uim(sdu_flags, sdu_msg, sdu_tlvs, sdu_tlen);
+		qmux_radio_observe_uim(q, sdu_flags, sdu_msg, sdu_tlvs, sdu_tlen);
 	} else if (c->service == HAKIOS_BB_SVC_DMS &&
 	    ((sdu_flags == HAKIOS_BB_QMI_FLAG_RESP && sdu_msg == QMUX_DMS_MSG_GET_OP) ||
 	     (sdu_flags == HAKIOS_BB_QMI_FLAG_IND && sdu_msg == QMUX_DMS_MSG_EVENT_IND)) &&
