@@ -44,7 +44,10 @@ different subdirectories carry explicit per-file `SPDX-License-Identifier` heade
    - `usbcdc/`, `libdeflate/`, and files explicitly marked `SPDX-License-Identifier: MIT`:
      **`MIT`**;
    - Upstream graphics stack patches under `patches/gpu2/` follow their respective
-     upstream licenses (`AdrenoMetal`, `metal2vulkan`, `Mesa Turnip`);
+     upstream licenses (`NativeMetal` `BSD-2-Clause-Patent` — upstream
+     [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal), NX789J A830 fork
+     [`GIT-LINCC/NativeMetal`](https://github.com/GIT-LINCC/NativeMetal);
+     `AdrenoMetal`; `metal2vulkan`; `Mesa Turnip`);
    - Zero-VM FairPlay & on-device NAC dependencies / upstream acknowledgements:
      - [`hyperion-cs/appleseum`](https://github.com/hyperion-cs/appleseum) (**`Apache-2.0`**, commit `9122070`) — type-2 Store machine-authorization `kbsync`, `keybag.Import`, and `SC Info.sidb` key extraction protocol & constant tables adapted in `userland/redwood_fp_enroll.{h,cpp}` and `userland/redwood_fp_enroll_assets.h`;
      - [`tiann/iauth`](https://github.com/tiann/iauth) (**`GPL-3.0-or-later`**) — on-device pure-`arm64` Unicorn W^X NAC daemon architecture (`idroid_nacd.mm`) adapted in `userland/redwood_nacd.mm` and clean Settings Sign-Out hooks adapted in `userland/inject_store26.m`;

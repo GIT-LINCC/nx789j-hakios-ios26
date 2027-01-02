@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Reproducible remote cross-builder for NX789J libNativeMetalA830.dylib (arm64e PAC00).
 
-Builds mainstream UniXNU/NativeMetal (AIR -> NIR -> IR3 -> PM4) against pinned
-Mesa 85fda3b36405 compiler static archives on remote build host `xiaoxin`
-(Ubuntu-24.04 WSL2) and verifies:
+Builds NX789J NativeMetal A830 (AIR -> NIR -> IR3 -> PM4) from the public fork
+https://github.com/GIT-LINCC/NativeMetal (branch `nx789j-a830-mainline`, based on
+UniXNU/NativeMetal `100be55` + PR #93/#108) against pinned Mesa 85fda3b36405
+compiler static archives on remote build host `xiaoxin` (Ubuntu-24.04 WSL2) and
+verifies:
   1. Host Rust unit tests (`cargo test -p backend-xnu-adreno --offline`)
   2. Arm64e PAC00 Rust FFI (`libnative_metal_v2_ffi.a`) + C++20 (`pm4-a740` with
      `-DNM_PM4_ENABLE_A8XX=1`, `compiler-shim`, `air-to-nir` with `-DNM_AIR_HAS_MESA=1`)
      + Objective-C++ (`NativeAdrenoMetalV2.mm`)
   3. Zero Vulkan / Turnip / metal2vulkan / libLLVM / PrivateFrameworks linkage
-  4. Exported `_NativeMetalV2CreateDevice` symbol and valid ad-hoc code signature
+  4. Exported `_nm_v2_create_device_for_port` symbol and valid ad-hoc code signature
   5. Stages `/root/hakios-nx789j-gpu/out/libNativeMetalA830.dylib` with SHA-256
 """
 from __future__ import annotations
@@ -17,12 +19,15 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tarfile
 
-DEFAULT_NM_SRC = Path(r"H:\unixnu-work\NativeMetal")
+NATIVEMETAL_REPO_URL = "https://github.com/GIT-LINCC/NativeMetal.git"
+NATIVEMETAL_BRANCH = "nx789j-a830-mainline"
+DEFAULT_NM_SRC = Path(os.environ.get("NX_NATIVEMETAL_SRC", r"H:\unixnu-work\NativeMetal"))
 DEFAULT_REMOTE_NM = "/root/hakios-nx789j-nm/NativeMetal"
 DEFAULT_REMOTE_OUT = "/root/hakios-nx789j-gpu/out/libNativeMetalA830.dylib"
 DEFAULT_REMOTE_MESA_SRC = "/root/hakios-nx789j-nm/mesa-nm"
@@ -397,7 +402,15 @@ printf 'NM_BUILD_JSON={{"path":"%s","bytes":%s,"sha256":"%s"}}\n' '{remote_out}'
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build NX789J arm64e PAC00 libNativeMetalA830.dylib on xiaoxin")
-    ap.add_argument("--nm-src", type=Path, default=DEFAULT_NM_SRC, help="Local NativeMetal repo path")
+    ap.add_argument(
+        "--nm-src",
+        type=Path,
+        default=DEFAULT_NM_SRC,
+        help=(
+            f"Local NativeMetal checkout path (clone {NATIVEMETAL_REPO_URL} "
+            f"-b {NATIVEMETAL_BRANCH}; or set NX_NATIVEMETAL_SRC)"
+        ),
+    )
     ap.add_argument("--remote-nm", default=DEFAULT_REMOTE_NM, help="Remote NativeMetal staging path on xiaoxin")
     ap.add_argument("--remote-out", default=DEFAULT_REMOTE_OUT, help="Remote output dylib path on xiaoxin")
     ap.add_argument("--mesa-src", default=DEFAULT_REMOTE_MESA_SRC, help="Remote Mesa source dir on xiaoxin")
