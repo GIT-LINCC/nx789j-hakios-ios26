@@ -74,6 +74,13 @@ EXPECTED_METAL_GPU40_SHA = "2b134ed2994ca2627e0fdf3e80c23483690a4ee7739b9446821c
 EXPECTED_METAL_GPU41_SHA = "3cf19bd25bbea8a7d97539613dd3830e06f417c69c6468150b10049cf6e13465"
 EXPECTED_METAL_GPU42_SHA = "88ca423a7b476bf68530df4b362716d0f74e52d16f4ea768a1a35fb553df9b19"
 EXPECTED_METAL_GPU43_SHA = "7cfb77ca91444075c3bfcbb1f47713d85c79b907820e867aeb60cd5ff4a1e52f"
+EXPECTED_TURNIP_GPU42_SHA = "b9e8593676b68eb3ec4af1188c827d0e347552a510cc78264310af750ed33df0"
+EXPECTED_METAL_GPU67_SHA = "c5d273b2c1c5a5917b0129fbba88c724167bfd588e444675e2502a88c60b6794"
+EXPECTED_NATIVEMETAL_A830_SHA = "6fbde9ef9db4082de7f8c295b52a268a526c955861a8d889dbb8b5dbe5074a2d"
+DEFAULT_GPU_TIER = "gpu67-tu42-nm830"
+DEFAULT_TURNIP_REMOTE_PATH = "/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu42.dylib"
+DEFAULT_METAL_REMOTE_PATH = "/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu67"
+DEFAULT_NATIVEMETAL_REMOTE_PATH = "/root/hakios-nx789j-gpu/out/libNativeMetalA830.dylib"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
 EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
@@ -832,17 +839,17 @@ def stage_v6_stable_bb_override() -> str:
 def build_remote_payload(
     epoch_val: int,
     bb_dylib_mode: str = "current",
-    turnip_remote_path: str = "/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu4.dylib",
-    turnip_expected_sha: str = EXPECTED_TURNIP_GPU4_SHA,
-    metal_remote_path: str = "/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu4",
-    metal_expected_sha: str = EXPECTED_METAL_GPU4_SHA,
-    gpu_tier: str = "gpu4",
+    turnip_remote_path: str = DEFAULT_TURNIP_REMOTE_PATH,
+    turnip_expected_sha: str = EXPECTED_TURNIP_GPU42_SHA,
+    metal_remote_path: str = DEFAULT_METAL_REMOTE_PATH,
+    metal_expected_sha: str = EXPECTED_METAL_GPU67_SHA,
+    gpu_tier: str = DEFAULT_GPU_TIER,
     nfcd_bridge_remote_path: str | None = None,
     nfcd_bridge_expected_sha: str | None = None,
     audiomxd_dylib_remote_path: str | None = None,
     audiomxd_dylib_expected_sha: str | None = None,
-    nativemetal_dylib_remote_path: str | None = None,
-    nativemetal_dylib_expected_sha: str | None = None,
+    nativemetal_dylib_remote_path: str | None = DEFAULT_NATIVEMETAL_REMOTE_PATH,
+    nativemetal_dylib_expected_sha: str | None = EXPECTED_NATIVEMETAL_A830_SHA,
     add_boot_args: list[str] | None = None,
     drop_boot_args: list[str] | None = None,
     reuse_remote_rootfs: bool = False,
@@ -3472,28 +3479,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--turnip-remote-path",
-        default="/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu27.dylib",
-        help="Read-only remote path on xiaoxin to libvulkan_freedreno dylib (default: gpu27)",
+        default=DEFAULT_TURNIP_REMOTE_PATH,
+        help="Read-only remote path on xiaoxin to libvulkan_freedreno dylib (default: gpu42 fallback)",
     )
     ap.add_argument(
         "--turnip-sha",
-        default=EXPECTED_TURNIP_GPU27_SHA,
+        default=EXPECTED_TURNIP_GPU42_SHA,
         help="Expected SHA-256 of libvulkan_freedreno dylib",
     )
     ap.add_argument(
         "--metal-remote-path",
-        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu43",
-        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu43)",
+        default=DEFAULT_METAL_REMOTE_PATH,
+        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu67)",
     )
     ap.add_argument(
         "--metal-sha",
-        default=EXPECTED_METAL_GPU43_SHA,
+        default=EXPECTED_METAL_GPU67_SHA,
         help="Expected SHA-256 of RedwoodMetal binary",
     )
     ap.add_argument(
         "--gpu-tier",
-        default="gpu43-tu27",
-        help="GPU tier label recorded in manifest (default: gpu43-tu27)",
+        default=DEFAULT_GPU_TIER,
+        help=f"GPU tier label recorded in manifest (default: {DEFAULT_GPU_TIER})",
     )
     ap.add_argument(
         "--nfcd-bridge-remote-path",
@@ -3517,13 +3524,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--nativemetal-dylib-remote-path",
-        default=None,
-        help="Optional verified prebuilt arm64e libNativeMetalA830.dylib path on xiaoxin",
+        default=DEFAULT_NATIVEMETAL_REMOTE_PATH,
+        help="Verified prebuilt arm64e libNativeMetalA830.dylib path on xiaoxin (default: NativeMetal A830; pass '' or --no-nativemetal for legacy Turnip-only)",
     )
     ap.add_argument(
         "--nativemetal-dylib-sha",
-        default=None,
+        default=EXPECTED_NATIVEMETAL_A830_SHA,
         help="Expected SHA-256 of prebuilt libNativeMetalA830.dylib",
+    )
+    ap.add_argument(
+        "--no-nativemetal",
+        action="store_true",
+        help="Disable default NativeMetal A830 bundling and pack a legacy Turnip-only image",
     )
     ap.add_argument(
         "--add-boot-arg",
@@ -3559,6 +3571,8 @@ def main(argv: list[str] | None = None) -> int:
         if not req.is_file():
             raise FileNotFoundError(f"Missing Windows host prerequisite: {req}")
 
+    nm_remote = None if args.no_nativemetal or not (args.nativemetal_dylib_remote_path or "").strip() else args.nativemetal_dylib_remote_path
+    nm_sha = None if nm_remote is None else args.nativemetal_dylib_sha
     epoch_val = args.epoch if args.epoch is not None else int(time.time())
     rmeta = build_remote_payload(
         epoch_val,
@@ -3572,8 +3586,8 @@ def main(argv: list[str] | None = None) -> int:
         nfcd_bridge_expected_sha=args.nfcd_bridge_sha,
         audiomxd_dylib_remote_path=args.audiomxd_dylib_remote_path,
         audiomxd_dylib_expected_sha=args.audiomxd_dylib_sha,
-        nativemetal_dylib_remote_path=args.nativemetal_dylib_remote_path,
-        nativemetal_dylib_expected_sha=args.nativemetal_dylib_sha,
+        nativemetal_dylib_remote_path=nm_remote,
+        nativemetal_dylib_expected_sha=nm_sha,
         add_boot_args=args.add_boot_arg,
         drop_boot_args=args.drop_boot_arg,
         reuse_remote_rootfs=args.reuse_remote_rootfs,

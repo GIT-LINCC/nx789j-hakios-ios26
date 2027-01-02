@@ -511,6 +511,16 @@ def gate3_cmdline_diet_e2e() -> None:
     assert "caenv=CA_DISABLE_FILTER_MERGING=1" not in nm_ov_drops
     assert "caenv=CA_DISABLE_FILTER_MERGING=1" in nm_ov_adds
 
+    # Verify pack_t155_full_platform.py defaults to NativeMetal A830 (gpu67-tu42-nm830)
+    assert pack.DEFAULT_GPU_TIER == "gpu67-tu42-nm830"
+    assert pack.DEFAULT_METAL_REMOTE_PATH.endswith("RedwoodMetal_gpu67")
+    assert pack.DEFAULT_TURNIP_REMOTE_PATH.endswith("libvulkan_freedreno_gpu42.dylib")
+    assert pack.DEFAULT_NATIVEMETAL_REMOTE_PATH.endswith("libNativeMetalA830.dylib")
+    assert pack.EXPECTED_METAL_GPU67_SHA == "c5d273b2c1c5a5917b0129fbba88c724167bfd588e444675e2502a88c60b6794"
+    assert pack.EXPECTED_TURNIP_GPU42_SHA == "b9e8593676b68eb3ec4af1188c827d0e347552a510cc78264310af750ed33df0"
+    assert pack.EXPECTED_NATIVEMETAL_A830_SHA == "6fbde9ef9db4082de7f8c295b52a268a526c955861a8d889dbb8b5dbe5074a2d"
+    assert "--no-nativemetal" in PACK_PY.read_text(encoding="utf-8")
+
     print(
         f"  [3/4] cmdline diet E2E PASS: {len(before_live)}->{len(after_live)} B raw "
         f"({eff_before}->{eff_after}/{pack.BOOT_LINE_MAX_EFFECTIVE} B effective, -{saved} B saved, "

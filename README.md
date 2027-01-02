@@ -18,7 +18,7 @@
 | 模块 | 状态 | 说明 |
 | :--- | :---: | :--- |
 | 显示与触控 | 正常 | 1216×2688 @ 120 Hz 单层直扫，支持 `120/60/30 Hz` 动态降刷、户外 HBM、护眼调光与 0-nit 息屏；GT9916 20 MHz GSI DMA + 原厂 THP（~449 Hz），已修横屏控制中心液态玻璃错位、横切竖半边黑屏与上滑多任务闪屏 |
-| GPU（Adreno 830） | 正常 | 最高 1100 MHz；默认纯原生 **NativeMetal A830**（保留 Turnip 零重刷回退），支持 P3 广色域 XR10、CoreImage 外部着色器、OpenGL ES 视频与按环挂起自愈；《鸣潮》60 FPS / 《生化危机 4》30+ FPS，Geekbench 5 Compute ~24,200 / Geekbench 7 GPU ~20,100 |
+| GPU（Adreno 830） | 正常 | 最高 1100 MHz；默认纯原生 **[NativeMetal A830](https://github.com/GIT-LINCC/NativeMetal)**（保留 Turnip 零重刷回退），支持 P3 广色域 XR10、CoreImage 外部着色器、OpenGL ES 视频与按环挂起自愈；《鸣潮》60 FPS / 《生化危机 4》30+ FPS，Geekbench 5 Compute ~24,200 / Geekbench 7 GPU ~20,100 |
 | 视频硬编解码 | 正常 | Iris VPU v3.5 系统级 `libredwood-vt.dylib`，支持 H.264/HEVC 4K 与 10-bit P010/HLG |
 | CPU、内存与充电 | 正常 | **`12.69 GiB` 可用内存**（64 GiB 独立内核堆）；7 核 Oryon 按需满血（Geekbench 7 单核 ~2,450 / 多核 ~8,250）+ 非 SME A17 Pro CPU 家族对齐（修复微信扫码 `SIGILL`）+ 6 档温控与 PWM 风扇；2S PD/PPS 温控、充电上限与旁路供电 |
 | 5G/LTE 与通话 | 正常 | 5G NR SA / LTE 数据、VoNR / VoLTE 通话、短信、本机号码自动显示、听筒与主麦；物理 SIM 热插拔零基带重启秒恢复，长时驻网不断信号，`LUN 5` 永久只读 |
@@ -165,7 +165,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v79 --backup-dir .
    - **上游与关联基线**：[UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng)（`66421cb`）、[xnu](https://github.com/apple-oss-distributions/xnu)（`12377.121.6`）、[hfs](https://github.com/apple-oss-distributions/hfs)（`715.120.4`）、[GIT-LINCC/NativeMetal](https://github.com/GIT-LINCC/NativeMetal)（`nx789j-a830-mainline` @ `dc1bba3`，基于 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) `100be55` + PR #93/#108）、[AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`a4f768f6`）、[metal2vulkan](https://github.com/UniXNU/metal2vulkan)（`87a869f7`）、[Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa)（`85fda3b`）、[apple-auth](https://github.com/apple-auth/apple-auth)（`v0.1.6`）、[MbedTLS](https://github.com/Mbed-TLS/mbedtls)（`v3.6.2`）。
    - **UEFI & Loader**：用 `scripts/uefi/extract-uefi-drivers.py` 从本机原厂 `uefi` 提取 `.efi` 驱动（清单见 [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)），再运行 `scripts/uefi/build_uefi_nx789j.sh` 与 `scripts/uefi/build_loader_nx789j.sh`。
    - **内核**：运行 `scripts/kernel/build_usbcdc_12377.py`、`scripts/kernel/build_ath12k_nx789j.sh` 与 `scripts/kernel/build_kernel_perf1.sh`。
-   - **GPU 与打包**：克隆 [GIT-LINCC/NativeMetal](https://github.com/GIT-LINCC/NativeMetal)（默认分支 `nx789j-a830-mainline`），配合 `patches/gpu2/nm-a830-mesa-85fda-opt.patch`（Mesa `85fda3b`）与 `scripts/gpu2/build_mesa_nm_a830.py`、`scripts/gpu2/build_nativemetal_a830.py`、`scripts/gpu2/build_metal_g67_w75_nm.py` 构建 `libNativeMetalA830.dylib` 与 `RedwoodMetal_gpu67`，再运行 `scripts/pack/pack_t155_full_platform.py` 产出 `vendor_boot.img`。
+   - **GPU 与打包**：克隆 [GIT-LINCC/NativeMetal](https://github.com/GIT-LINCC/NativeMetal)（默认分支 `nx789j-a830-mainline`），配合 `patches/gpu2/nm-a830-mesa-85fda-opt.patch`（Mesa `85fda3b`）与 `scripts/gpu2/build_mesa_nm_a830.py`、`scripts/gpu2/build_nativemetal_a830.py`、`scripts/gpu2/build_metal_g67_w75_nm.py` 构建 `libNativeMetalA830.dylib` 与 `RedwoodMetal_gpu67`，再直接运行 `scripts/pack/pack_t155_full_platform.py`（已默认按 NativeMetal A830 `gpu67-tu42-nm830` 打包，含 Turnip 回退；加 `--no-nativemetal` 可切回旧版纯 Turnip）产出 `vendor_boot.img`。
    - **可选脱机双系统菜单**：参见 [docs/dualboot.md](docs/dualboot.md) 调用 `dualboot/scripts/build_dualboot_boot_img.py`。
 
 ---
@@ -181,7 +181,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v79 --backup-dir .
 | [docs/dualboot.md](docs/dualboot.md) & `dualboot/` | 可选 120 Hz 触控双系统引导菜单构建与救砖教程 |
 | `loader/` & `patches/uefi-nx789j/` | NX789J UEFI Loader（14 GiB 写锁）与 UEFI 补丁 |
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` 补丁、外设驱动与 Dual-CDC USB 栈 |
-| `patches/gpu2/` & `scripts/gpu2/` | Adreno 830 NativeMetal / AdrenoMetal / Turnip 补丁与构建脚本 |
+| `patches/gpu2/` & `scripts/gpu2/` | Adreno 830 [NativeMetal](https://github.com/GIT-LINCC/NativeMetal) / AdrenoMetal / Turnip 补丁与构建脚本 |
 | `userland/` & `scripts/host/` | 用户态守护进程/注入库与跨平台备份、刷机、`hot.py` 工具 |
 
 ---

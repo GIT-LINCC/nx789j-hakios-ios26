@@ -18,7 +18,7 @@ Latest pre-built Release: **[`v79`](https://github.com/GIT-LINCC/nx789j-hakios-i
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
 | Display & Touch | Working | 1216×2688 @ 120 Hz zero-copy DPU scanout, flicker-free `120/60/30 Hz` drop, outdoor HBM, smooth dimming & 0-nit sleep; GT9916 20 MHz GSI DMA + stock THP (~449 Hz); landscape Liquid Glass, rotation half-black & swipe-up multitasking flash fixes |
-| GPU (Adreno 830) | Working | Up to 1100 MHz; defaults to pure native **NativeMetal A830** (zero-reflash Turnip fallback) with P3 XR10, CoreImage extern shaders, OpenGL ES video & per-ring GPU hang self-heal; Wuthering Waves 60 FPS / RE4 30+ FPS; GB5 Compute ~24,200 / GB7 GPU ~20,100 |
+| GPU (Adreno 830) | Working | Up to 1100 MHz; defaults to pure native **[NativeMetal A830](https://github.com/GIT-LINCC/NativeMetal)** (zero-reflash Turnip fallback) with P3 XR10, CoreImage extern shaders, OpenGL ES video & per-ring GPU hang self-heal; Wuthering Waves 60 FPS / RE4 30+ FPS; GB5 Compute ~24,200 / GB7 GPU ~20,100 |
 | Hardware Video Codec | Working | System-wide Iris VPU v3.5 (`libredwood-vt.dylib`), H.264/HEVC 4K & 10-bit P010/HLG |
 | CPU, RAM & Charging | Working | **`12.69 GiB` usable RAM** (64 GiB dedicated kernel heap); 7-core Oryon on-demand full headroom (GB7 SC ~2,450 / MC ~8,250) + non-SME A17 Pro CPU family parity (fixes WeChat scan `SIGILL`) + 6-tier thermal slew & PWM fan; 2S PD/PPS thermal FCC, charge cap & bypass charging |
 | 5G/LTE & Calls | Working | 5G NR SA / LTE data, VoNR / VoLTE calls, SMS, automatic SIM phone number display, earpiece + voice mic; zero-SSR physical SIM hot-swap with instant recovery, 2h+ stable camp; `LUN 5` permanently read-only |
@@ -165,7 +165,7 @@ Requires **Ubuntu 24.04 (Linux / WSL2)** with `≥ 16 GB` RAM and `≥ 60 GB` fr
    - **Upstream & companion baselines**: [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng) (`66421cb`), [xnu](https://github.com/apple-oss-distributions/xnu) (`12377.121.6`), [hfs](https://github.com/apple-oss-distributions/hfs) (`715.120.4`), [GIT-LINCC/NativeMetal](https://github.com/GIT-LINCC/NativeMetal) (`nx789j-a830-mainline` @ `dc1bba3`, forked from [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) `100be55` + PR #93/#108), [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) (`a4f768f6`), [metal2vulkan](https://github.com/UniXNU/metal2vulkan) (`87a869f7`), [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa) (`85fda3b`), [apple-auth](https://github.com/apple-auth/apple-auth) (`v0.1.6`), [MbedTLS](https://github.com/Mbed-TLS/mbedtls) (`v3.6.2`).
    - **UEFI & Loader**: Extract your stock `.efi` drivers via `scripts/uefi/extract-uefi-drivers.py` (list in [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)), then run `scripts/uefi/build_uefi_nx789j.sh` and `scripts/uefi/build_loader_nx789j.sh`.
    - **Kernel**: Run `scripts/kernel/build_usbcdc_12377.py`, `scripts/kernel/build_ath12k_nx789j.sh`, and `scripts/kernel/build_kernel_perf1.sh`.
-   - **GPU & Image Pack**: Clone [GIT-LINCC/NativeMetal](https://github.com/GIT-LINCC/NativeMetal) (default branch `nx789j-a830-mainline`), apply `patches/gpu2/nm-a830-mesa-85fda-opt.patch` on Mesa `85fda3b`, build `libNativeMetalA830.dylib` and `RedwoodMetal_gpu67` with `scripts/gpu2/build_mesa_nm_a830.py`, `scripts/gpu2/build_nativemetal_a830.py`, and `scripts/gpu2/build_metal_g67_w75_nm.py`, then run `scripts/pack/pack_t155_full_platform.py` to pack `vendor_boot.img`.
+   - **GPU & Image Pack**: Clone [GIT-LINCC/NativeMetal](https://github.com/GIT-LINCC/NativeMetal) (default branch `nx789j-a830-mainline`), apply `patches/gpu2/nm-a830-mesa-85fda-opt.patch` on Mesa `85fda3b`, build `libNativeMetalA830.dylib` and `RedwoodMetal_gpu67` with `scripts/gpu2/build_mesa_nm_a830.py`, `scripts/gpu2/build_nativemetal_a830.py`, and `scripts/gpu2/build_metal_g67_w75_nm.py`, then run `scripts/pack/pack_t155_full_platform.py` (now defaults to NativeMetal A830 `gpu67-tu42-nm830` with Turnip fallback; pass `--no-nativemetal` for legacy Turnip-only) to pack `vendor_boot.img`.
    - **Optional Dual-Boot Menu**: Run `dualboot/scripts/build_dualboot_boot_img.py` per [docs/dualboot.md](docs/dualboot.md).
 
 ---
@@ -181,7 +181,7 @@ Requires **Ubuntu 24.04 (Linux / WSL2)** with `≥ 16 GB` RAM and `≥ 60 GB` fr
 | [docs/dualboot.md](docs/dualboot.md) & `dualboot/` | Optional 120 Hz touch dual-boot menu build & rescue guide |
 | `loader/` & `patches/uefi-nx789j/` | NX789J UEFI Loader (14 GiB write lock) & UEFI patches |
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` patches, peripheral drivers & Dual-CDC USB stack |
-| `patches/gpu2/` & `scripts/gpu2/` | Adreno 830 NativeMetal / AdrenoMetal / Turnip patches & build scripts |
+| `patches/gpu2/` & `scripts/gpu2/` | Adreno 830 [NativeMetal](https://github.com/GIT-LINCC/NativeMetal) / AdrenoMetal / Turnip patches & build scripts |
 | `userland/` & `scripts/host/` | Userland daemons/hooks & cross-platform backup, flashing, and `hot.py` tools |
 
 ---
